@@ -162,7 +162,7 @@ test('both arms ask at the moment itself; "off" is counted and never shown, its 
   assert.equal(ask.split('recovery: ADS_RECOVERY_ASK').length - 1, 1)
   assert.match(ask, /\.\.\.\(adsRecovery \? \{ recovery: ADS_RECOVERY_ASK \} : \{\}\),\n(?:\s*\/\/[^\n]*\n)*\s+\}, trigger === 'gen3' \? GEN3_OFFER_TIMEOUT_MS : OFFER_TIMEOUT_MS/)
   // The "off" arm's moment is read as the "on" arm's: what would have dropped the row, and a popup waited for.
-  assert.match(ask, /const recoveryOff = adsRecovery && !!res && !res\.show && res\.arm === ADS_RECOVERY_OFF_ARM\n\s+const comes = recoveryOff \|\| \(!!res\?\.show && !!res\.message\)\n\s+let passed = !disposed && comes \? momentPassed\(trigger, before, askedTrip\) : null/)
+  assert.match(ask, /const recoveryOff = adsRecovery && !!res && !res\.show && res\.arm === ADS_RECOVERY_OFF_ARM\n\s+const comes = !taken && \(recoveryOff \|\| \(!!res\?\.show && !!res\.message\)\)\n\s+let passed = taken \? 'moment_taken' : !disposed && comes \? momentPassed\(trigger, before, askedTrip\) : null/)
   // Counted on both arms, with the server's arm, before anything is decided about the row.
   const eligible = ask.indexOf("posthog?.capture('proactive_eligible', {")
   const off = ask.indexOf('if (recoveryOff && !disposed && !passed) {')

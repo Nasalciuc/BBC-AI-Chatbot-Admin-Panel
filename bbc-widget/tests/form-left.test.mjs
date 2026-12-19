@@ -299,7 +299,7 @@ test('an answer still on its way when the visitor id changes is not shown, nor s
   // again after each wait: a popup's, and a prompt of the site the quote's card waits for (promptClock.ts).
   assert.match(hook, /const askedFor = ensureVisitorId\(\)\s+const res = await fetchProactiveOffer\(apiUrl, \{\s+visitor_id: askedFor,/)
   const ask = hook.slice(hook.indexOf('const askedFor = ensureVisitorId()'))
-  assert.match(ask, /const goneVisitor = \(\): boolean => \{\s+if \(!\(trigger === 'form_left' \|\| afterCard \|\| adsRecovery\) \|\| stillVisitor\(askedFor\)\) return false\s+giveBack\(\)\s+release\(\)\s+return true\s+\}\s+if \(goneVisitor\(\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(res\) noteSide\(res\.test\)/)
+  assert.match(ask, /const goneVisitor = \(\): boolean => \{\s+if \(!\(trigger === 'form_left' \|\| afterCard \|\| adsRecovery\) \|\| stillVisitor\(askedFor\)\) return false\s+giveBack\(\)\s+release\(\)\s+return true\s+\}\s+if \(goneVisitor\(\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(res && \(!isGen3 \|\| res\.test !== undefined\)\) noteSide\(res\.test\)/)
   assert.match(ask, /await untilPopupCloses\(ignore\)\s+passed = [^\n]+\n\s+if \(goneVisitor\(\)\) return/)
   assert.ok(ask.lastIndexOf('if (goneVisitor()) return') < ask.indexOf("posthog?.capture('proactive_eligible'"))
   const beforeEligible = ask.slice(0, ask.indexOf("posthog?.capture('proactive_eligible'"))

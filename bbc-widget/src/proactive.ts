@@ -31,8 +31,8 @@ import { rowField, type ChannelKind, type ChatButton, type RowField } from './ch
 import brand from './config'
 import { formLeftArm, formLeftCapOpen, noteFormLeftShown, stillVisitor } from './formLeftTest'
 import {
-  GEN3_ASKED_KEY, GEN3_OFFER_TIMEOUT_MS, gen3Band, gen3Due, gen3Payload, latestScore, readAskedT, readGen3,
-  readStream, type Gen3Share,
+  GEN3_ASKED_KEY, GEN3_OFFER_TIMEOUT_MS, askedMark, chatBand, gen3Due, gen3Payload, latestScore, readAskedT,
+  readGen3, readStream, type Gen3Share,
 } from './gen3'
 import {
   ADS_RECOVERY_ASK, ADS_RECOVERY_OFF_ARM, adsRecoveryArm, adsRecoveryAsked, noteAdsRecoveryAsked, onAdsRecoveryArm,
@@ -54,7 +54,8 @@ import { siteAsksQuiet } from './siteHold'
 import { hasContext, pickTrip, tripFromFields, tripFromTitle, tripFromUrl, type TripPayload } from './tripContext'
 import {
   OFFER_TIMEOUT_MS, PAUSE_AFTER_DISMISS_MS, SAME_SEND_MS, TRIGGER_OFF_ARM,
-  GEN3_OFF_ARM, cardForVisit, decidedWait,
+  AGENT_FIRST_ARM, DECIDER_NEVER_ARM, cardForVisit, decidedWait, gen3Logged, gen3Word, offAfterNever, quoteHeldByWord,
+  quoteWordAfter, type QuoteWord,
   adKeyword, adVisit, bingAdVisit, blockedPath, formLeftBlocks, givesMomentBack, pickFormLeft, givesRowBack, inViewBeforeStartMs, keywordNamesPlace,
   givesPromptBack, promptQuiet, decisionOf, decisionProps,
   offAfter, pauseRunning, pickTrigger, quietReasons, readOff, rowAgainOpen, rowMoment,
@@ -131,9 +132,6 @@ export function contactTestProps(
     ...(o?.yesStep ? { yes_step: o.yesStep } : {}),
   }
 }
-
-// The arm an offer answer names while the owner's agent-first test keeps Alex quiet (agent_first_test.HELD_ARM).
-const AGENT_FIRST_ARM = 'agent_first'
 
 // sessionStorage: this visit's moment was used ('asked', 'shown', or 'chat' when the visitor opened the
 // chat themselves first).
@@ -261,8 +259,9 @@ export function proactiveMetadata(): Record<string, string> {
   const utm = getUtm() as Record<string, string>
   let host = ''
   try { host = location.hostname } catch { /* no address: any referrer counts as another site's */ }
-  // gen 3 plus Claude: how close the visit is to a request on its own (gen3.ts gen3Band), for the chat's prompt.
-  const band = gen3Band(latestScore(readGen3(posthogSessionId()))?.p)
+  // gen 3 plus Claude: how close the visit is to a request on its own (gen3.ts chatBand), for the chat's prompt. The
+  // server keeps it only for a visitor whose moments Claude decides (proactive_decider.chat_words).
+  const band = chatBand(readGen3(posthogSessionId()))
   return {
     ...utm, ...sourceToAdd(utm, posthogSessionEntry(), host),
     site: brand.id, ...(lang ? { browser_lang: lang } : {}), ...(tz ? { tz } : {}),
@@ -768,6 +767,19 @@ export function useProactive({
     let promptHeldOnce = false
     // How many times this page asked again after a prompt of the site held an answer (triggers.ts givesPromptBack).
     let promptAskedAgain = 0
+    // gen 3 plus Claude. A gen3 moment asks apart from the visit's one moment: it reserves nothing while Claude decides
+    // (an ask with no card, or with no answer, must not cost the visit its card), and only one is on its way at a time.
+    let gen3Asking = false
+    // The latest score asked about on this page and the visit it was of, whatever the tab's storage kept (storage off:
+    // the same score would be asked every second).
+    let gen3AskedHere: { sid: string; t: number } | null = null
+    const gen3DueNow = (): boolean => {
+      const share = readGen3(posthogSessionId())
+      const here = share && gen3AskedHere?.sid === share.sid ? gen3AskedHere.t : -1
+      return gen3Due(share, Math.max(readAskedT(ssGet(GEN3_ASKED_KEY), share?.sid), here))
+    }
+    // Claude's word at the quote form's moment, for the press it was said about (triggers.ts quoteHeldByWord).
+    let quoteWord: QuoteWord | null = null
     // What this run's moment reserves while its answer is on the way: the visit's one moment, or the row's second
     // chance (rowOnly). An answer that gives it back frees only its own 'asked': a stop the site said meanwhile stays.
     const baseHeld = rowOnly ? ROW_AGAIN_KEY : DONE_KEY
@@ -1044,7 +1056,19 @@ export function useProactive({
       // the card that fits the visit (triggers.ts cardForVisit).
       const share: Gen3Share | null = readGen3(posthogSessionId())
       const lastScore = latestScore(share)
-      const card = trigger === 'gen3' ? cardForVisit(kayakVisit()) : undefined
+      const isGen3 = trigger === 'gen3'
+      const card = isGen3 ? cardForVisit(kayakVisit()) : undefined
+      // A gen3 moment's score is marked as asked before its answer comes: whatever becomes of the answer, the same
+      // score is not asked again (the next score is), but for the two answers that give it back (below).
+      const gen3Before = { kept: ssGet(GEN3_ASKED_KEY), here: gen3AskedHere }
+      const askGen3Again = () => {
+        ssSet(GEN3_ASKED_KEY, gen3Before.kept ?? '')
+        gen3AskedHere = gen3Before.here
+      }
+      if (isGen3 && share && lastScore) {
+        ssSet(GEN3_ASKED_KEY, askedMark(share.sid, lastScore.t))
+        gen3AskedHere = { sid: share.sid, t: lastScore.t }
+      }
       // The visit's own events and age as gen 3's tracker has them (gen3.ts readStream; with consent only).
       const stream = readStream(window)
       // The ads card asks with the trip that made it due (adsTrip): the words name that destination.
@@ -1100,13 +1124,28 @@ export function useProactive({
         return true
       }
       if (goneVisitor()) return
-      // The owner's agent-first test: the side this answer names is the visit's, on every event from here on.
-      if (res) noteSide(res.test)
+      // The owner's agent-first test: the side this answer names is the visit's, on every event from here on. A gen3
+      // moment's answer that names none (an older server) says nothing about the test: it never ends the side.
+      if (res && (!isGen3 || res.test !== undefined)) noteSide(res.test)
+      // gen 3 plus Claude: what the gen3 moment's answer is (triggers.ts gen3Word). It held nothing of the visit while
+      // Claude decided; a card to show takes the visit's one moment now, before any wait below, if the page still has
+      // it. Another moment asked or shown meanwhile keeps it: this answer is dropped, measured ('moment_taken').
+      const word = isGen3 ? gen3Word(res) : null
+      let taken = false
+      if (word === 'show') {
+        if (fired || formFired || pending || ssGet(baseHeld)) taken = true
+        else {
+          fired = true
+          pending = true
+          held = baseHeld
+          ssSet(held, 'asked')
+        }
+      }
       // The recovery test's "off" arm is asked and never shown. What would have dropped its row is read all the same
       // (and a popup waited for, below), so the two arms tell their moments alike.
       const recoveryOff = adsRecovery && !!res && !res.show && res.arm === ADS_RECOVERY_OFF_ARM
-      const comes = recoveryOff || (!!res?.show && !!res.message)
-      let passed = !disposed && comes ? momentPassed(trigger, before, askedTrip) : null
+      const comes = !taken && (recoveryOff || (!!res?.show && !!res.message))
+      let passed = taken ? 'moment_taken' : !disposed && comes ? momentPassed(trigger, before, askedTrip) : null
       // E1: a popup of the site opened while the answer was on its way — the card waits for it to close. The
       // quote card too, looking past the quote form's own modal as its moment did (CodeRabbit #270).
       const pressed = press?.form ?? null
@@ -1137,9 +1176,10 @@ export function useProactive({
       if (!passed && !disposed && comes && trigger !== 'quote' && (prompts.look() || promptQuiet(prompts.sinceS()))) {
         passed = 'prompt'
       }
-      // `site` on every proactive_* event (ADR 18): BBC and BCT are compared, never mixed. A gen3 moment answered
-      // GEN3_OFF_ARM (the decider off) decided nothing: it is not logged, so the log stays today's while it is off.
-      if (res?.arm !== GEN3_OFF_ARM) posthog?.capture('proactive_eligible', {
+      // `site` on every proactive_* event (ADR 18): BBC and BCT are compared, never mixed. A gen3 moment is logged only
+      // when Claude's word decided something (triggers.ts gen3Logged): with the decider off, or only logging on the
+      // server, or with no answer, the log stays today's.
+      if (!isGen3 || gen3Logged(res?.arm)) posthog?.capture('proactive_eligible', {
         trigger, arm: res ? res.arm : 'no_answer', device, has_context: hasContext(trip), site: brand.id,
         // The decision log (triggers.ts decisionProps, decisionOf): the page when it was decided, and what it decided.
         ...decided, decision: decisionOf(!!res, passed, !!res?.show && !!res.message),
@@ -1180,20 +1220,43 @@ export function useProactive({
         release()
         return
       }
-      if (res && !res.show && res.arm === GEN3_OFF_ARM) {
-        // gen 3 plus Claude is off on the server (or this visitor sees no card): the gen3 moment is not asked again in
-        // this visit, and the visit keeps its one moment for the others, as for a moment switched off (below).
-        offInPage = offAfter(offInPage, 'gen3')
-        ssSet(OFF_KEY, offMoments().join(','))
+      if (isGen3 && (word !== 'show' || taken)) {
+        // A gen3 moment with no card. It held nothing of the visit, so there is nothing to give back or to free: the
+        // visit's one moment is as it was, and this score stays asked (the next one asks again).
+        if (word === 'off') {
+          // The decider is off for this visitor: the gen3 moment is not asked again in this visit.
+          offInPage = offAfter(offInPage, 'gen3')
+          ssSet(OFF_KEY, offMoments().join(','))
+        } else if (word === 'never') {
+          // Claude said never: nothing more this visit but the quote form's moment.
+          offInPage = offAfterNever(offInPage)
+          ssSet(OFF_KEY, offMoments().join(','))
+        } else if (word === 'hold' && res?.retry_after_s) {
+          // Claude said now and the card waits for an agent (the agent-first test): asked again once the wait is over.
+          holdAlex(res.retry_after_s, res.alex_at)
+          askGen3Again()
+        }
+        return
+      }
+      if (res && !res.show && decidedWait(res.arm)) {
+        // Claude said wait: nothing now, and the visit keeps its moment. The moment is not asked again on this page;
+        // the quote form's is asked once more for the same press after a while (triggers.ts quoteHeldByWord).
+        if (trigger === 'quote') {
+          if (before.pressAt !== null) quoteWord = quoteWordAfter(quoteWord, before.pressAt, 'wait', Date.now())
+        } else waitedInPage = offAfter(waitedInPage, trigger)
         giveBack()
         release()
         return
       }
-      if (res && !res.show && decidedWait(res.arm)) {
-        // Claude said wait (or, in shadow mode, only logged its word at a gen3 moment): nothing now, and the visit
-        // keeps its moment. A gen3 moment waits for the visit's next score; any other is not asked again on this page.
-        if (trigger === 'gen3') ssSet(GEN3_ASKED_KEY, String(lastScore?.t ?? -1))
-        else waitedInPage = offAfter(waitedInPage, trigger)
+      if (res && !res.show && res.arm === DECIDER_NEVER_ARM) {
+        // Claude said never: nothing more this visit but the quote form's moment (a press of the form is news: the
+        // server asks Claude again there), which keeps the visit's one moment. Said at the quote form's moment, it
+        // holds for that press.
+        offInPage = offAfterNever(offInPage)
+        ssSet(OFF_KEY, offMoments().join(','))
+        if (trigger === 'quote' && before.pressAt !== null) {
+          quoteWord = quoteWordAfter(quoteWord, before.pressAt, 'never', Date.now())
+        }
         giveBack()
         release()
         return
@@ -1226,6 +1289,7 @@ export function useProactive({
         // would take the page's one give-back from a moment that can be. It is dropped below, used (CodeRabbit #321,
         // round 51).
         promptAskedAgain++
+        if (isGen3) askGen3Again()
         giveBack()
         release()
         return
@@ -1287,8 +1351,11 @@ export function useProactive({
         : res.trigger === 'kayak' || res.trigger === 'ads' ? res.trigger : 'reader'
       // Why Claude opened the chat now, when it did: the chat's prompt is told (Widget.tsx openProactive,
       // `opened_why`).
-      const why = res.decider?.by === 'claude' && res.decider.action === 'now' && res.decider.reason
-        && OPENED_WHY.includes(res.decider.reason) ? res.decider.reason : null
+      // Only while its word decides (mode "on"), and only a word that was Claude's (its own, or the one the bandit
+      // kept on a close call).
+      const said = res.decider?.mode === 'on' && (res.decider.by === 'claude' || res.decider.by === 'bandit')
+        ? res.decider : null
+      const why = said?.action === 'now' && said.reason && OPENED_WHY.includes(said.reason) ? said.reason : null
       const opening: ProactiveOpening = {
         trigger: shownAs, message: res.message, quickReplies: res.quick_replies, trip, surface,
         shownAt: Date.now(), ...(why ? { why } : {}),
@@ -1473,8 +1540,12 @@ export function useProactive({
         sinceQuoteFormS: quoteFormAt === null ? null : (now - quoteFormAt) / 1000,
         exitIntent: now - exitAt < 1500,
         off: offMoments(),
-        waited: readOff(waitedInPage),
-        gen3Due: gen3Due(readGen3(posthogSessionId()), readAskedT(ssGet(GEN3_ASKED_KEY))),
+        // The moments Claude said wait to: on this page, and the quote form's for the press it was said about.
+        waited: [
+          ...readOff(waitedInPage),
+          ...(quoteHeldByWord(quoteWord, press?.at ?? null, now) ? ['quote' as const] : []),
+        ],
+        gen3Due: !gen3Asking && gen3DueNow(),
         siteSignals: !!sitePage(),
         sincePromptS: prompts.sinceS(),
       }
@@ -1485,7 +1556,9 @@ export function useProactive({
       const due = !promptHeldOnce && !rowOnly && !formOnly && promptQuiet(state.sincePromptS)
         ? pickTrigger({ ...state, sincePromptS: null })
         : null
-      if (due && due !== 'quote') {
+      // Not for a gen3 moment: it is no card the rule holds (nothing comes of it until Claude says now), and it would
+      // take the page's one measurement from a card that is.
+      if (due && due !== 'quote' && due !== 'gen3') {
         promptHeldOnce = true
         const device = state.phone ? 'phone' : 'computer'
         const after = prompts.by() ?? 'site'
@@ -1508,12 +1581,19 @@ export function useProactive({
       const pressedForm = press?.form ?? null
       // A prompt of the site on screen holds the quote moment as a popup does (promptClock.ts): the others wait above.
       if (popups.open(trigger === 'quote' ? (el) => !!pressedForm && el.contains(pressedForm) : undefined) || siteOn) {
-        if (!popupHeldOnce) {
+        // A gen3 moment is not asked over a popup either, and is no card held by one: not measured as such.
+        if (trigger !== 'gen3' && !popupHeldOnce) {
           popupHeldOnce = true
           const device = state.phone ? 'phone' : 'computer'
           posthog?.capture('proactive_popup_held', { trigger, device, site: brand.id,
             ...(siteOn ? { site_prompt: true } : {}) })
         }
+        return
+      }
+      if (trigger === 'gen3') {
+        // Asked apart from the visit's one moment (above): nothing is reserved, and the others go on being asked.
+        gen3Asking = true
+        void ask('gen3', state.phone).finally(() => { gen3Asking = false })
         return
       }
       fired = true

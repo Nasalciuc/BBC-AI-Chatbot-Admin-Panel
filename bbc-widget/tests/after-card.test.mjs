@@ -346,7 +346,7 @@ test('E1: something fixed of the site over a third of the screen is a popup — 
   // (CodeRabbit #270: a site popup opened while the quote request was pending, and the card showed over it).
   assert.match(hook, /const ignore = trigger === 'quote' \? \(el: Element\) => !!pressed && el\.contains\(pressed\) : undefined/)
   // `comes`: an answer with words to show, or the recovery test's "off" arm, read as the "on" arm's (ads-recovery.test.mjs).
-  assert.match(hook, /const comes = recoveryOff \|\| \(!!res\?\.show && !!res\.message\)/)
+  assert.match(hook, /const comes = !taken && \(recoveryOff \|\| \(!!res\?\.show && !!res\.message\)\)/)
   assert.match(hook, /comes && popups\.open\(ignore\)\) \{\s+await untilPopupCloses\(ignore\)/)
   assert.doesNotMatch(hook, /trigger !== 'quote' && popups\.open\(\)/)
 })
@@ -774,8 +774,8 @@ test('the second chance is wired: its own reservation, given back as the first i
   // The four answers that give a moment back, the row's new press (round 8), the form gone, test 1's off arm, test 1's
   // answer for a visitor the browser no longer has, test 1's card whose 24 h another tab took (CodeRabbit #291),
   // an Ads panel that can no longer be retired, the recovery test's off arm (ads-recovery.test.mjs), an answer a
-  // prompt of the site held (promptClock.ts, prompt-clock.test.mjs), and gen 3 plus Claude's two: the decider off and a
-  // wait (gen3-chat.test.mjs).
+  // prompt of the site held (promptClock.ts, prompt-clock.test.mjs), and gen 3 plus Claude's two: a wait and a never at
+  // a card's own moment (gen3-chat.test.mjs; a gen3 moment holds nothing, so it gives nothing back).
   assert.equal(ask.split('giveBack()').length - 1, 14)
   assert.doesNotMatch(ask, /ssSet\(DONE_KEY, ''\)/)
   // Only the row may come of it: any other answer gives the chance back.

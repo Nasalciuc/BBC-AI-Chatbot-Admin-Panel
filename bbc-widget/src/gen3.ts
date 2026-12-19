@@ -10,13 +10,17 @@
  * at which Claude decides whether the card comes now. The chat's prompt gets the latest score as a band (gen3Band).
  * The moments are looked at every second (proactive.ts), so a score is read within a second of its arrival.
  *
- * A share of another visit (another PostHog session) or older than GEN3_FRESH_MS is none: it says nothing about now.
+ * A share of another visit (another PostHog session), older than GEN3_FRESH_MS or dated in the future is none: it says
+ * nothing about now.
  */
 
 export const GEN3_KEY = 'bbc_gen3_chat'
 /** The first score worth a moment of its own: at 0 s gen 3 tells little (AUC 0.60 on 18-19 Dec), from 15 s it does. */
 export const GEN3_FROM_S = 15
 export const GEN3_FRESH_MS = 30 * 60 * 1000
+/** A share dated later than now by more than this was not written by this visit's clock: none (a value written by
+ *  hand, far in the future, would otherwise stay "fresh" for good). */
+export const GEN3_AHEAD_MS = 60 * 1000
 const MOMENTS = [0, 15, 30, 60, 120]
 
 export interface Gen3Share {
@@ -28,13 +32,14 @@ export interface Gen3Share {
 }
 
 /** The share as the site wrote it, kept to the five moments and to scores in [0, 1]; null when it is another visit's
- *  (`sid` given and different), too old, or no share at all. */
+ *  (`sid` given and different, whatever the letters' case), too old, dated in the future, or no share at all. */
 export function parseShare(raw: unknown, sid: string | null | undefined, now: number): Gen3Share | null {
   if (!raw || typeof raw !== 'object') return null
   const r = raw as Record<string, unknown>
   if (typeof r.sid !== 'string' || !r.sid) return null
-  if (sid && r.sid !== sid) return null
-  if (typeof r.at !== 'number' || !Number.isFinite(r.at) || now - r.at > GEN3_FRESH_MS) return null
+  if (sid && r.sid.toLowerCase() !== sid.toLowerCase()) return null
+  if (typeof r.at !== 'number' || !Number.isFinite(r.at)) return null
+  if (now - r.at > GEN3_FRESH_MS || r.at - now > GEN3_AHEAD_MS) return null
   const given = r.scores && typeof r.scores === 'object' ? r.scores as Record<string, unknown> : {}
   const scores: Record<string, number> = {}
   for (const t of MOMENTS) {
@@ -83,9 +88,21 @@ export function gen3Band(p: number | null | undefined): 'low' | 'medium' | 'high
   return p < 0.1 ? 'low' : p < 0.4 ? 'medium' : 'high'
 }
 
-// sessionStorage: the latest gen 3 moment this visit's chat already asked about, so a page load does not ask the same
-// score again.
+/** The band of the visit's latest score, for the chat's prompt: only from a score at GEN3_FROM_S on (at 0 s gen 3
+ *  tells little, the same line gen3Due draws). */
+export function chatBand(share: Gen3Share | null): 'low' | 'medium' | 'high' | null {
+  const last = latestScore(share)
+  return last && last.t >= GEN3_FROM_S ? gen3Band(last.p) : null
+}
+
+// sessionStorage: the latest gen 3 moment this visit's chat already asked about (`sid:t`, askedMark), so a page load
+// does not ask the same score again.
 export const GEN3_ASKED_KEY = 'bbc_gen3_asked'
+
+/** What the tab keeps of a moment asked: the visit it was asked in (the share's `sid`) and the moment. */
+export function askedMark(sid: string | null | undefined, t: number): string {
+  return `${sid || ''}:${t}`
+}
 
 /** A gen3 moment's answer is waited for this long (the server's deeper model decides it, within its own 6 s): no card
  *  waits on it, the visit only keeps its moment meanwhile. Every other moment waits OFFER_TIMEOUT_MS (triggers.ts). */
@@ -117,8 +134,14 @@ export function readStream(win: Window): { codes: string[]; ageS: number | null 
   }
 }
 
-/** The latest moment asked about, as the tab keeps it (-1: none yet). */
-export function readAskedT(kept: string | null): number {
-  const t = Number(kept)
-  return kept !== null && Number.isInteger(t) && MOMENTS.includes(t) ? t : -1
+/** The latest moment asked about in this visit, as the tab keeps it (-1: none yet). A mark of another visit (the tab
+ *  outlived its PostHog session, and the new visit's scores start again at 0) is none. */
+export function readAskedT(kept: string | null, sid?: string | null): number {
+  if (!kept) return -1
+  const cut = kept.lastIndexOf(':')
+  if (cut < 0) return -1
+  if (kept.slice(0, cut).toLowerCase() !== (sid || '').toLowerCase()) return -1
+  const raw = kept.slice(cut + 1)
+  const t = Number(raw)
+  return raw !== '' && Number.isInteger(t) && MOMENTS.includes(t) ? t : -1
 }

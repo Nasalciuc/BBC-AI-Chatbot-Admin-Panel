@@ -91,9 +91,10 @@ const TRIGGERS: readonly Trigger[] = ['kayak', 'ads', 'social', 'quote', 'reader
  *  - GEN3_OFF_ARM: the decider is off on the server (or this visitor sees no card): the gen3 moment is switched off
  *    for the visit, as a moment the server switched off (offAfter), and the visit keeps its one moment.
  *  - DECIDER_WAIT_ARM: Claude said wait. Nothing now, and the visit keeps its moment: this moment is not asked again on
- *    the page, and a gen3 moment waits for the visit's next score.
- *  - DECIDER_SHADOW_ARM: the decider only logs its word (shadow mode) at a gen3 moment: as a wait.
- *  - DECIDER_NEVER_ARM: Claude said never: the visit's moment is used, as by any "no". */
+ *    the page (the quote form's: for a while, quoteHeldByWord), and a gen3 moment waits for the visit's next score.
+ *  - DECIDER_SHADOW_ARM: the decider only logs its word on the server (shadow mode) at a gen3 moment: as a wait.
+ *  - DECIDER_NEVER_ARM: Claude said never: nothing more this visit but the quote form's moment (offAfterNever), which
+ *    keeps the visit's one moment. */
 export const GEN3_OFF_ARM = 'gen3_off'
 export const DECIDER_WAIT_ARM = 'decider_wait'
 export const DECIDER_SHADOW_ARM = 'decider_shadow'
@@ -102,6 +103,57 @@ export const DECIDER_NEVER_ARM = 'decider_never'
 /** The answer is a wait (above): the moment goes back. */
 export function decidedWait(arm: string | null | undefined): boolean {
   return arm === DECIDER_WAIT_ARM || arm === DECIDER_SHADOW_ARM
+}
+
+/** The owner's agent-first test's arm (agentTest.ts): with `retry_after_s`, the card waits for an agent. */
+export const AGENT_FIRST_ARM = 'agent_first'
+
+/** What a gen3 moment's answer is to the page. The moment holds nothing of the visit while Claude decides
+ *  (proactive.ts), so only `show` touches the visit's one moment:
+ *  - none: no answer (the server away, or slower than GEN3_OFFER_TIMEOUT_MS): the next score asks again;
+ *  - off: the decider is off for this visitor: the gen3 moment is not asked again in the visit;
+ *  - hold: Claude said now and the card waits for an agent (the agent-first test): asked again after the wait;
+ *  - wait: nothing now (or shadow mode): the next score asks again;
+ *  - never: nothing more this visit but the quote form's moment (offAfterNever);
+ *  - no: any other "no" (an agent said hello, the control arm): the next score asks again;
+ *  - show: the card that fits the visit comes, if the page still has its moment. */
+export type Gen3Word = 'none' | 'off' | 'hold' | 'wait' | 'never' | 'no' | 'show'
+type Gen3Answer = { show?: boolean; message?: string | null; arm?: string | null; retry_after_s?: number | null }
+export function gen3Word(res: Gen3Answer | null | undefined): Gen3Word {
+  if (!res) return 'none'
+  if (res.show && res.message) return 'show'
+  if (res.arm === GEN3_OFF_ARM) return 'off'
+  if (res.arm === AGENT_FIRST_ARM && res.retry_after_s) return 'hold'
+  if (decidedWait(res.arm)) return 'wait'
+  return res.arm === DECIDER_NEVER_ARM ? 'never' : 'no'
+}
+
+/** Whether a gen3 moment's answer goes in the decision log (proactive_eligible): only when Claude's word decided
+ *  something. With the decider off, or only logging on the server (shadow), the log stays today's. */
+export function gen3Logged(arm: string | null | undefined): boolean {
+  return !!arm && arm !== GEN3_OFF_ARM && arm !== DECIDER_SHADOW_ARM
+}
+
+/** Claude said never: the moments switched off for the rest of the visit, every one but the quote form's (a press of
+ *  the form is news: the server asks Claude again there) and test 1's (its arms decide it). */
+const NEVER_OFF: readonly Trigger[] = ['kayak', 'ads', 'social', 'reader', 'gen3']
+export function offAfterNever(kept: string | null): string {
+  return NEVER_OFF.reduce((off, t) => offAfter(off, t), readOff(kept).join(','))
+}
+
+/** Claude's word at the quote form's moment, for the press it was said about. A wait is asked once more for the same
+ *  press after QUOTE_WAIT_AGAIN_S (the visitor may have stalled by then); a second wait, or a never, holds until a new
+ *  press, which is a new moment. */
+export interface QuoteWord { pressAt: number; word: 'wait' | 'never'; at: number; again: boolean }
+export const QUOTE_WAIT_AGAIN_S = 30
+export function quoteWordAfter(
+  prev: QuoteWord | null, pressAt: number, word: 'wait' | 'never', now: number,
+): QuoteWord {
+  return { pressAt, word, at: now, again: word === 'wait' && prev?.pressAt === pressAt && prev.word === 'wait' }
+}
+export function quoteHeldByWord(kept: QuoteWord | null, pressAt: number | null, now: number): boolean {
+  if (!kept || pressAt === null || kept.pressAt !== pressAt) return false
+  return kept.word === 'never' || kept.again || now - kept.at < QUOTE_WAIT_AGAIN_S * 1000
 }
 
 /** The card a gen3 moment shows: Kayak's for a Kayak visit (the search said back), the reader's otherwise, with the

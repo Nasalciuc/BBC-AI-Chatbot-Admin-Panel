@@ -379,7 +379,9 @@ test('an offer answer\'s wait and side are read, anything else dropped', async (
 test('while Alex waits no moment is asked, and the wait gives the moment back', () => {
   const src = readFileSync(join(here, '..', 'src', 'proactive.ts'), 'utf8')
   // Both doors record the side their answer names: the moment's ask and the tapped note (CodeRabbit #273).
-  assert.equal(src.split('if (res) noteSide(res.test)').length - 1, 2)
+  // (the moment's: a gen3 moment's answer that names no side says nothing about the test, gen3-chat.test.mjs)
+  assert.equal(src.split('if (res) noteSide(res.test)').length - 1, 1)
+  assert.equal(src.split('if (res && (!isGen3 || res.test !== undefined)) noteSide(res.test)').length - 1, 1)
   const note = src.slice(src.indexOf('noteOpening: async'))
   assert.ok(note.indexOf('if (res) noteSide(res.test)') >= 0
     && note.indexOf('if (res) noteSide(res.test)') < note.indexOf("posthog?.capture('proactive_shown'"))

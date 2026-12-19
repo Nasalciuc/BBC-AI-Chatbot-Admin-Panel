@@ -9,12 +9,13 @@ import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  GEN3_FRESH_MS, GEN3_FROM_S, GEN3_OFFER_TIMEOUT_MS, STREAM_MAX, gen3Band, gen3Due, gen3Payload, latestScore,
-  parseShare, readAskedT, readStream,
+  GEN3_AHEAD_MS, GEN3_FRESH_MS, GEN3_FROM_S, GEN3_OFFER_TIMEOUT_MS, STREAM_MAX, askedMark, chatBand, gen3Band, gen3Due,
+  gen3Payload, latestScore, parseShare, readAskedT, readStream,
 } from '../src/gen3.ts'
 import {
-  DECIDER_NEVER_ARM, DECIDER_SHADOW_ARM, DECIDER_WAIT_ARM, GEN3_OFF_ARM, cardForVisit, decidedWait, pickTrigger,
-  KAYAK_VISIBLE_S,
+  AGENT_FIRST_ARM, DECIDER_NEVER_ARM, DECIDER_SHADOW_ARM, DECIDER_WAIT_ARM, GEN3_OFF_ARM, QUOTE_IDLE_S,
+  QUOTE_WAIT_AGAIN_S, cardForVisit, decidedWait, gen3Logged, gen3Word, offAfterNever, pickTrigger, quoteHeldByWord,
+  quoteWordAfter, readOff, KAYAK_VISIBLE_S,
 } from '../src/triggers.ts'
 import { readDecider } from '../src/api.ts'
 import { keepOpening, readKeptOpening } from '../src/keptOpening.ts'
@@ -41,6 +42,12 @@ test("the site's share is this visit's, fresh, and kept to the five moments and 
   assert.equal(parseShare('{"sid":"x"}', 'sid-1', NOW), null)
   // without PostHog's session id (blocked), a fresh share is read on its freshness alone
   assert.deepEqual(parseShare(share({ 30: 0.3 }), undefined, NOW).scores, { 30: 0.3 })
+  // the session's id is the same visit however its letters are cased (PostHog's ids are hex)
+  assert.deepEqual(parseShare(share({ 30: 0.3 }, { sid: 'SID-1' }), 'sid-1', NOW).scores, { 30: 0.3 })
+  // a share dated in the future was not written by this visit's clock: a hand-written one would stay fresh for good
+  assert.equal(parseShare(share({ 30: 0.3 }, { at: NOW + GEN3_AHEAD_MS + 1 }), 'sid-1', NOW), null)
+  assert.deepEqual(parseShare(share({ 30: 0.3 }, { at: NOW + GEN3_AHEAD_MS }), 'sid-1', NOW).scores, { 30: 0.3 })
+  assert.equal(parseShare(share({ 30: 0.3 }, { at: Infinity }), 'sid-1', NOW), null)
 })
 
 test('a gen3 moment is due at a score from 15 s on that the visit was not asked about yet', () => {
@@ -51,9 +58,26 @@ test('a gen3 moment is due at a score from 15 s on that the visit was not asked 
   assert.equal(gen3Due(share({ 0: 0.05, 15: 0.11 }), 15), false)
   assert.equal(gen3Due(share({ 15: 0.11, 30: 0.24 }), 15), true)
   assert.equal(gen3Due(null, -1), false)
-  assert.equal(readAskedT('30'), 30)
-  assert.equal(readAskedT('31'), -1)
-  assert.equal(readAskedT(null), -1)
+})
+
+test('the moment asked is kept for the visit it was asked in', () => {
+  assert.equal(askedMark('sid-1', 30), 'sid-1:30')
+  assert.equal(readAskedT(askedMark('sid-1', 30), 'sid-1'), 30)
+  assert.equal(readAskedT(askedMark('sid-1', 30), 'SID-1'), 30)
+  // the tab outlived its session: the new visit's scores start again, and its moments are asked
+  assert.equal(readAskedT(askedMark('sid-1', 120), 'sid-2'), -1)
+  assert.equal(readAskedT(askedMark('sid-1', 120), null), -1)
+  // without PostHog's session id the share's own id marks it, and an id with a colon in it reads back whole
+  assert.equal(readAskedT(askedMark(null, 15), undefined), 15)
+  assert.equal(readAskedT(askedMark('a:b', 60), 'a:b'), 60)
+  for (const kept of [null, '', '30', 'sid-1:', 'sid-1:31', 'sid-1:x', 'sid-1:-1', ':']) {
+    assert.equal(readAskedT(kept, 'sid-1'), -1, String(kept))
+  }
+  // what the page does with it: the marked score is not due, the next one is
+  const s = share({ 15: 0.11, 30: 0.24 })
+  assert.equal(gen3Due(s, readAskedT(askedMark(s.sid, 30), s.sid)), false)
+  assert.equal(gen3Due(s, readAskedT(askedMark(s.sid, 15), s.sid)), true)
+  assert.equal(gen3Due(s, readAskedT(askedMark('another-visit', 30), s.sid)), true)
   assert.deepEqual(gen3Payload(share({ 15: 0.11 })), { scores: { 15: 0.11 }, version: 'gen3-bc-2026-12-10' })
   assert.equal(gen3Payload(null), undefined)
 })
@@ -62,6 +86,11 @@ test("gen 3's band for the chat's prompt is the server's: under 0.10, under 0.40
   assert.deepEqual([0.05, 0.1, 0.39, 0.4, 1].map(gen3Band), ['low', 'medium', 'medium', 'high', 'high'])
   assert.equal(gen3Band(undefined), null)
   assert.equal(gen3Band(1.2), null)
+  // the chat is told only from a score at 15 s on (at 0 s gen 3 tells little: the line a gen3 moment draws too)
+  assert.equal(chatBand(share({ 0: 0.9 })), null)
+  assert.equal(chatBand(share({ 0: 0.9, 15: 0.05 })), 'low')
+  assert.equal(chatBand(share({ 15: 0.05, 60: 0.5 })), 'high')
+  assert.equal(chatBand(null), null)
 })
 
 test('the gen3 moment comes with the holds of every other, and never instead of a moment due', () => {
@@ -154,6 +183,75 @@ test("why Claude opened the chat stays with the opening across pages, only from 
   assert.equal(readKeptOpening({ ...opening, why: 'leaving_soon' }).why, 'leaving_soon')
 })
 
+test("what a gen3 moment's answer is to the page: only a card to show touches the visit's one moment", () => {
+  const no = (arm, more = {}) => ({ show: false, message: null, arm, ...more })
+  assert.equal(gen3Word(null), 'none')
+  assert.equal(gen3Word(undefined), 'none')
+  assert.equal(gen3Word(no(GEN3_OFF_ARM)), 'off')
+  assert.equal(gen3Word(no(DECIDER_WAIT_ARM)), 'wait')
+  assert.equal(gen3Word(no(DECIDER_SHADOW_ARM)), 'wait')
+  assert.equal(gen3Word(no(DECIDER_NEVER_ARM)), 'never')
+  // the agent-first test: the card waits for an agent (asked again), or an agent said hello (a plain no)
+  assert.equal(gen3Word(no(AGENT_FIRST_ARM, { retry_after_s: 40 })), 'hold')
+  assert.equal(gen3Word(no(AGENT_FIRST_ARM)), 'no')
+  assert.equal(gen3Word(no('control')), 'no')
+  assert.equal(gen3Word({ show: true, message: 'Hi', arm: 'proactive' }), 'show')
+  // a "show" with no words is no card
+  assert.equal(gen3Word({ show: true, message: null, arm: 'proactive' }), 'no')
+  assert.equal(gen3Word({ show: true, message: '', arm: DECIDER_WAIT_ARM }), 'wait')
+  // the decision log: only when Claude's word decided something. Off, shadow and no answer leave it as today's.
+  for (const arm of [GEN3_OFF_ARM, DECIDER_SHADOW_ARM, null, undefined, '']) assert.equal(gen3Logged(arm), false, arm)
+  for (const arm of [DECIDER_WAIT_ARM, DECIDER_NEVER_ARM, AGENT_FIRST_ARM, 'proactive']) {
+    assert.equal(gen3Logged(arm), true, arm)
+  }
+})
+
+test('never switches off every moment of the visit but the quote form\'s', () => {
+  assert.deepEqual(readOff(offAfterNever('')), ['kayak', 'ads', 'social', 'reader', 'gen3'])
+  assert.deepEqual(readOff(offAfterNever('ads,gen3')), ['ads', 'gen3', 'kayak', 'social', 'reader'])
+  assert.deepEqual(readOff(offAfterNever(null)), readOff(offAfterNever(offAfterNever(null))))
+  const off = readOff(offAfterNever(''))
+  const due = { gen3Due: true, kayak: true, visibleS: KAYAK_VISIBLE_S, scrolledScreens: 9, off }
+  assert.equal(pickTrigger(page(due)), null)
+  // a press of the quote form is news: its moment still comes (the server asks Claude again there)
+  const pressed = {
+    sincePressS: QUOTE_IDLE_S + 1, sinceFormActivityS: QUOTE_IDLE_S + 1, invalid: false, busy: false, row: false,
+  }
+  assert.equal(pickTrigger(page({ ...due, quote: pressed })), 'quote')
+})
+
+test("Claude's word at the quote form's moment is for that press: a wait is asked once more, a never holds", () => {
+  const T0 = 1_000_000
+  const pressed = {
+    sincePressS: QUOTE_IDLE_S + 1, sinceFormActivityS: QUOTE_IDLE_S + 1, invalid: false, busy: false, row: false,
+  }
+  const picked = (kept, pressAt, now) =>
+    pickTrigger(page({ quote: pressed, waited: quoteHeldByWord(kept, pressAt, now) ? ['quote'] : [] }))
+  assert.equal(picked(null, 5, T0), 'quote')
+  const wait = quoteWordAfter(null, 5, 'wait', T0)
+  assert.deepEqual(wait, { pressAt: 5, word: 'wait', at: T0, again: false })
+  assert.equal(picked(wait, 5, T0 + 1000), null)
+  assert.equal(picked(wait, 5, T0 + QUOTE_WAIT_AGAIN_S * 1000 - 1), null)
+  // after a while the same press is asked once more (the visitor may have stalled by then)
+  assert.equal(picked(wait, 5, T0 + QUOTE_WAIT_AGAIN_S * 1000), 'quote')
+  // a second wait for the same press holds until a new press
+  const again = quoteWordAfter(wait, 5, 'wait', T0 + 40_000)
+  assert.equal(again.again, true)
+  assert.equal(picked(again, 5, T0 + 10 * 60_000), null)
+  assert.equal(picked(again, 6, T0 + 41_000), 'quote')
+  // a wait about another press starts anew
+  assert.equal(quoteWordAfter(wait, 6, 'wait', T0).again, false)
+  // a never holds for its press, however long, and a new press is a new moment
+  const never = quoteWordAfter(wait, 5, 'never', T0)
+  assert.equal(never.again, false)
+  assert.equal(picked(never, 5, T0 + 60 * 60_000), null)
+  assert.equal(picked(never, 6, T0 + 1), 'quote')
+  // no press on the page (the form went away): nothing is held
+  assert.equal(quoteHeldByWord(never, null, T0), false)
+  // a wait after a never about the same press is a first wait
+  assert.equal(quoteWordAfter(never, 5, 'wait', T0).again, false)
+})
+
 // The wiring, as the source has it (the other tests here read it the same way).
 const has = (src, text) => assert.ok(src.includes(text), text)
 const near = (src, a, b, within) => {
@@ -166,22 +264,70 @@ test('the widget asks with the scores, follows the answers and tells the chat (p
   // every moment asks with what it saw, the scores and, at a gen3 moment, the card
   has(hook, '...(share ? { gen3: gen3Payload(share) } : {}),')
   has(hook, '...(card ? { card } : {}),')
-  has(hook, 'gen3Due: gen3Due(readGen3(posthogSessionId()), readAskedT(ssGet(GEN3_ASKED_KEY))),')
-  // the off answer is not logged (the decider decided nothing), switches the gen3 moment off for the visit, and gives
-  // the visit's moment back
-  has(hook, "if (res?.arm !== GEN3_OFF_ARM) posthog?.capture('proactive_eligible', {")
-  near(hook, 'res.arm === GEN3_OFF_ARM) {', "offInPage = offAfter(offInPage, 'gen3')", 400)
-  near(hook, "offInPage = offAfter(offInPage, 'gen3')", 'giveBack()', 120)
-  // a wait gives the moment back: a gen3 moment then waits for the next score, any other is off on the page
-  near(hook, 'decidedWait(res.arm)) {', 'ssSet(GEN3_ASKED_KEY, String(lastScore?.t ?? -1))', 400)
-  near(hook, 'decidedWait(res.arm)) {', 'waitedInPage = offAfter(waitedInPage, trigger)', 500)
-  has(hook, 'waited: readOff(waitedInPage),')
+  const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
+  const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'), hook.indexOf('const pointerEvents = ['))
+  // A gen3 moment is asked apart from the visit's one moment: evaluate reserves nothing for it (no fired, no pending,
+  // no 'asked' on the visit's key), only one is on its way at a time, and it is neither asked over a popup nor
+  // measured as a card a popup or a prompt held.
+  const gen3Ask = evaluate.indexOf("if (trigger === 'gen3') {")
+  const reserve = evaluate.lastIndexOf('fired = true')
+  assert.ok(gen3Ask > 0 && gen3Ask < reserve, 'the gen3 ask leaves before the reservation')
+  const gen3Branch = evaluate.slice(gen3Ask, reserve)
+  has(gen3Branch, 'gen3Asking = true')
+  has(gen3Branch, "void ask('gen3', state.phone).finally(() => { gen3Asking = false })")
+  has(gen3Branch, 'return')
+  assert.doesNotMatch(gen3Branch, /ssSet\(|pending = true/)
+  has(evaluate, 'gen3Due: !gen3Asking && gen3DueNow(),')
+  has(evaluate, "if (due && due !== 'quote' && due !== 'gen3') {")
+  has(evaluate, "if (trigger !== 'gen3' && !popupHeldOnce) {")
+  // its score is marked as asked before the answer comes (the tab's storage and the page's own memory), so no answer,
+  // or none at all, asks the same score every second
+  near(ask, 'if (isGen3 && share && lastScore) {', 'ssSet(GEN3_ASKED_KEY, askedMark(share.sid, lastScore.t))', 120)
+  near(ask, 'if (isGen3 && share && lastScore) {', 'gen3AskedHere = { sid: share.sid, t: lastScore.t }', 220)
+  assert.ok(ask.indexOf('if (isGen3 && share && lastScore) {') < ask.indexOf('await fetchProactiveOffer('))
+  has(hook, 'return gen3Due(share, Math.max(readAskedT(ssGet(GEN3_ASKED_KEY), share?.sid), here))')
+  // a card to show takes the visit's one moment when its answer comes, before any wait, if the page still has it
+  near(ask, "if (word === 'show') {", 'if (fired || formFired || pending || ssGet(baseHeld)) taken = true', 120)
+  near(ask, "if (word === 'show') {", "ssSet(held, 'asked')", 330)
+  assert.ok(ask.indexOf("if (word === 'show') {") < ask.indexOf('await untilPopupCloses('))
+  has(ask, "let passed = taken ? 'moment_taken' : !disposed && comes ? momentPassed(trigger, before, askedTrip) : null")
+  // every answer that is no card ends before anything of the visit is given back or freed: nothing was held
+  const noCard = ask.slice(ask.indexOf("if (isGen3 && (word !== 'show' || taken)) {"))
+  const noCardBranch = noCard.slice(0, noCard.indexOf('if (res && !res.show && decidedWait(res.arm)) {'))
+  assert.ok(noCard.length > 0 && noCardBranch.length > 0)
+  assert.doesNotMatch(noCardBranch, /giveBack\(\)|release\(\)|pending = false/)
+  near(noCardBranch, "if (word === 'off') {", "offInPage = offAfter(offInPage, 'gen3')", 200)
+  near(noCardBranch, "} else if (word === 'never') {", 'offInPage = offAfterNever(offInPage)', 200)
+  near(noCardBranch, "} else if (word === 'hold' && res?.retry_after_s) {", 'askGen3Again()', 300)
+  const logged = ask.indexOf("posthog?.capture('proactive_eligible'")
+  assert.ok(logged > 0 && logged < ask.indexOf("if (isGen3 && (word !== 'show' || taken)) {"))
+  // the decision log: a gen3 moment only when Claude's word decided something (gen3Logged)
+  has(ask, "if (!isGen3 || gen3Logged(res?.arm)) posthog?.capture('proactive_eligible', {")
+  // its answer never ends the agent-first test's side by naming none
+  has(ask, 'if (res && (!isGen3 || res.test !== undefined)) noteSide(res.test)')
+  // at a card's own moment a wait gives the moment back and is not asked again on the page (the quote form's: per
+  // press), and a never switches the visit's other moments off and gives the moment back for the quote form's
+  near(ask, 'decidedWait(res.arm)) {', "quoteWord = quoteWordAfter(quoteWord, before.pressAt, 'wait', Date.now())", 500)
+  near(ask, 'decidedWait(res.arm)) {', 'waitedInPage = offAfter(waitedInPage, trigger)', 600)
+  const never = ask.slice(ask.indexOf('if (res && !res.show && res.arm === DECIDER_NEVER_ARM) {'))
+  const neverBranch = never.slice(0, never.indexOf('return'))
+  has(neverBranch, 'offInPage = offAfterNever(offInPage)')
+  has(neverBranch, "quoteWord = quoteWordAfter(quoteWord, before.pressAt, 'never', Date.now())")
+  has(neverBranch, 'giveBack()')
+  has(neverBranch, 'release()')
+  has(evaluate, "...(quoteHeldByWord(quoteWord, press?.at ?? null, now) ? ['quote' as const] : []),")
+  // a prompt of the site that held a gen3 moment's card gives the score back too
+  near(ask, 'promptAskedAgain++', 'if (isGen3) askGen3Again()', 60)
   // the opening is the card's, and the decision log carries the decider's word and the latest score
   has(hook, 'trigger: shownAs, message: res.message')
   has(hook, '...deciderProps(res?.decider),')
   has(hook, '...(lastScore ? { gen3_p: lastScore.p, gen3_t: lastScore.t } : {}),')
-  // the chat's prompt: gen 3's band on every chat, and why Claude opened it on the chat it opened
+  // the chat's prompt: gen 3's band (from a score at 15 s on), and why Claude opened the chat it opened: only while
+  // its word decides, and only a word that was Claude's
+  has(hook, 'const band = chatBand(readGen3(posthogSessionId()))')
   has(hook, '...(band ? { gen3_band: band } : {}),')
+  has(ask, "const said = res.decider?.mode === 'on' && (res.decider.by === 'claude' || res.decider.by === 'bandit')")
+  has(ask, "const why = said?.action === 'now' && said.reason && OPENED_WHY.includes(said.reason) ? said.reason : null")
   has(widget, 'const meta: Record<string, string> = { ...proactiveMetadata(), ')
   has(widget, '...(o.why ? { opened_why: o.why } : {}) }\n    setMetadata(meta)')
   assert.doesNotMatch(chat, /opened_why/)
