@@ -81,9 +81,34 @@
 import type { CloseHow } from './quoteWindowRead'
 
 /** `exit` is no longer picked (see above); it stays in the type so an opening kept before reads back. `form_left`: test
- *  1's moment after the quote window was closed unsent (pickFormLeft), picked before pickTrigger. */
-export type Trigger = 'kayak' | 'ads' | 'social' | 'quote' | 'reader' | 'exit' | 'form_left'
-const TRIGGERS: readonly Trigger[] = ['kayak', 'ads', 'social', 'quote', 'reader', 'exit', 'form_left']
+ *  1's moment after the quote window was closed unsent (pickFormLeft), picked before pickTrigger. `gen3`: a new gen 3
+ *  score of the visit (gen3.ts), at which the server's Claude decides whether the card comes now; it is a moment, never
+ *  an opening's trigger (the card that comes is the one that fits the visit, cardForVisit). */
+export type Trigger = 'kayak' | 'ads' | 'social' | 'quote' | 'reader' | 'exit' | 'form_left' | 'gen3'
+const TRIGGERS: readonly Trigger[] = ['kayak', 'ads', 'social', 'quote', 'reader', 'exit', 'form_left', 'gen3']
+
+/** gen 3 plus Claude (the server's proactive_decider, 19 Dec 2026): the answers that are no card.
+ *  - GEN3_OFF_ARM: the decider is off on the server (or this visitor sees no card): the gen3 moment is switched off
+ *    for the visit, as a moment the server switched off (offAfter), and the visit keeps its one moment.
+ *  - DECIDER_WAIT_ARM: Claude said wait. Nothing now, and the visit keeps its moment: this moment is not asked again on
+ *    the page, and a gen3 moment waits for the visit's next score.
+ *  - DECIDER_SHADOW_ARM: the decider only logs its word (shadow mode) at a gen3 moment: as a wait.
+ *  - DECIDER_NEVER_ARM: Claude said never: the visit's moment is used, as by any "no". */
+export const GEN3_OFF_ARM = 'gen3_off'
+export const DECIDER_WAIT_ARM = 'decider_wait'
+export const DECIDER_SHADOW_ARM = 'decider_shadow'
+export const DECIDER_NEVER_ARM = 'decider_never'
+
+/** The answer is a wait (above): the moment goes back. */
+export function decidedWait(arm: string | null | undefined): boolean {
+  return arm === DECIDER_WAIT_ARM || arm === DECIDER_SHADOW_ARM
+}
+
+/** The card a gen3 moment shows: Kayak's for a Kayak visit (the search said back), the reader's otherwise, with the
+ *  page's trip (proactive.ts tripFor). Not the ads card: its words name the trip its own moment found (adsTrip). */
+export function cardForVisit(kayak: boolean): 'kayak' | 'reader' {
+  return kayak ? 'kayak' : 'reader'
+}
 
 /** The server's answer for a moment switched off on its own (PROACTIVE_TRIGGERS), with the feature on: the
  *  visit keeps its one moment for the others (proactive.ts), and this one is not asked again in it. Without
@@ -222,6 +247,10 @@ export interface PageState {
   /** Seconds since a prompt was last on screen, the site's or one of this widget's (promptClock.ts); null or absent
    *  when none was on this page. */
   sincePromptS?: number | null
+  /** A gen 3 score of the visit from GEN3_FROM_S on that the server was not yet asked about (gen3.ts gen3Due). */
+  gen3Due?: boolean
+  /** The moments Claude said wait to on this page (DECIDER_WAIT_ARM): not picked again on it. */
+  waited?: readonly Trigger[]
 }
 
 /** One prompt at a time on the page (promptClock.ts; owner, 14 Dec 2026): no moment's card within this long of the
@@ -347,8 +376,9 @@ export function pickTrigger(s: PageState): Trigger | null {
   // also past the quote watch below: the visitor is waiting for the answer, not for us.
   if (s.quote?.busy) return null
 
-  // A moment the server switched off in this visit is never picked again in it: the next one may come.
-  const on = (t: Trigger) => !s.off.includes(t)
+  // A moment the server switched off in this visit is never picked again in it: the next one may come. Nor is one
+  // Claude said wait to on this page (gen 3 plus Claude).
+  const on = (t: Trigger) => !s.off.includes(t) && !(s.waited ?? []).includes(t)
 
   // A press of "Get free quote" puts the form first: until it goes quiet nothing else interrupts.
   if (s.quote && s.quote.sincePressS <= QUOTE_WATCH_S) {
@@ -370,6 +400,9 @@ export function pickTrigger(s: PageState): Trigger | null {
   if (on('social') && s.social && reading) return 'social'
   const read = readsFirst(s) ? reading : s.visibleS >= READER_VISIBLE_S && s.scrolledScreens >= READER_SCROLL_SCREENS
   if (on('reader') && read) return 'reader'
+  // gen 3 plus Claude (gen3.ts): a new score of the visit asks the server whether this is the moment, with the holds
+  // of every moment above (a prompt a moment ago, typing, the quote form being worked on); never instead of one due.
+  if (on('gen3') && s.gen3Due) return 'gen3'
   return null
 }
 

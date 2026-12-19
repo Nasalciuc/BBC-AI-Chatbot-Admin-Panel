@@ -121,6 +121,35 @@ export interface ProactiveOffer {
   /** The yes-step test: this visitor's side on the Kayak card (sent back at /chat/init, on the card's and the field's
    *  events). */
   yes_step?: YesStepSide
+  /** The card's moment as the server answered it: at a gen3 moment, the card that fits the visit (kayak, reader). */
+  trigger?: string
+  /** gen 3 plus Claude (the server's proactive_decider): its word on this moment, when it was asked. */
+  decider?: DeciderWord
+}
+
+/** The decider's word, as the server answers it: which mode it runs in, who decided (Claude, or the rules when Claude
+ *  gave no word: `fail` says why), what and why, and how long it took. */
+export interface DeciderWord {
+  mode: 'shadow' | 'on'
+  by: 'claude' | 'rules'
+  ms: number
+  action?: 'now' | 'wait' | 'never'
+  reason?: string
+  fail?: 'timeout' | 'error' | 'bad_output' | 'capped'
+}
+
+/** The decider's word kept to its known words (anything else: none). */
+export function readDecider(raw: unknown): DeciderWord | null {
+  if (!raw || typeof raw !== 'object') return null
+  const d = raw as Record<string, unknown>
+  if ((d.mode !== 'shadow' && d.mode !== 'on') || (d.by !== 'claude' && d.by !== 'rules')) return null
+  const ms = typeof d.ms === 'number' && Number.isFinite(d.ms) && d.ms >= 0 ? Math.round(d.ms) : 0
+  const action = d.action === 'now' || d.action === 'wait' || d.action === 'never' ? d.action : undefined
+  const reason = typeof d.reason === 'string' && /^[a-z_]{1,24}$/.test(d.reason) ? d.reason : undefined
+  const fail = d.fail === 'timeout' || d.fail === 'error' || d.fail === 'bad_output' || d.fail === 'capped'
+    ? d.fail : undefined
+  return { mode: d.mode, by: d.by, ms, ...(action ? { action } : {}), ...(reason ? { reason } : {}),
+    ...(fail ? { fail } : {}) }
 }
 
 /** The longest card title the server sends (app/services/proactive.py, TITLE_MAX): the same number. */
@@ -182,6 +211,11 @@ export async function fetchProactiveOffer(
     recovery?: 'ads_panel'
     /** This widget draws the contact field's button as the server names it: it takes part in the yes-step test. */
     send_label?: boolean
+    /** gen 3 plus Claude (proactive.ts): the visit as the moment saw it, the visit's gen 3 scores, and at a gen3 moment
+     *  the card that fits the visit. */
+    visit?: Record<string, string | number | boolean>
+    gen3?: { scores: Record<string, number>; version?: string }
+    card?: 'kayak' | 'ads' | 'reader'
   },
   timeoutMs: number,
   onTiming?: (t: OfferTiming) => void,
@@ -249,6 +283,8 @@ export async function fetchProactiveOffer(
       ...(data.contact_test === 'field' || data.contact_test === 'choice'
         ? { contact_test: data.contact_test as ContactTestSide } : {}),
       ...(data.yes_step === 'trip' || data.yes_step === 'now' ? { yes_step: data.yes_step as YesStepSide } : {}),
+      ...(typeof data.trigger === 'string' && /^[a-z_]{1,16}$/.test(data.trigger) ? { trigger: data.trigger } : {}),
+      ...(readDecider(data.decider) ? { decider: readDecider(data.decider) as DeciderWord } : {}),
     })
   } catch (e) {
     // A timeout or a network error is a "no": the visitor sees nothing. So is a reply that is not JSON (a
