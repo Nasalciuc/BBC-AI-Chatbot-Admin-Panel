@@ -36,6 +36,11 @@ the answer is one of three words, a reason of a fixed list and sure/close, so no
 visitor.
 
 Test 1 (form_left), the row asked after a card and the recovery row are tests of their own: their arms decide them.
+
+Measured against the rules (owner, 19 Dec 2026): while "on", PROACTIVE_DECIDER_PERCENT (100 by default) is the share of
+visitors Claude decides for; the others keep today's rules, with no gen3 moment and no call (arm_for). Below 100 it is
+a test (app.ab.registry "proactive_decider", rules against claude, on contacts): both sides are recorded at their first
+weighed moment (exposed), so the gain is read over the same crowd whatever the traffic does. Shadow asks for everyone.
 """
 
 from __future__ import annotations
@@ -119,6 +124,8 @@ DECIDER_HEALTH: dict = {
     "guard": 0, "plan_never": 0,
     # Which model was asked; the close calls tried by the bandit, and those where its draw went the other way.
     "deep": 0, "fast": 0, "explored": 0, "flipped": 0,
+    # Moments of the test's rules side while "on" (PROACTIVE_DECIDER_PERCENT below 100): decided as today, no call.
+    "rules_side": 0,
 }
 
 _day_count: dict = {"day": None, "n": 0}
@@ -128,6 +135,30 @@ def mode() -> str:
     """off | shadow | on (PROACTIVE_DECIDER); anything else is off."""
     raw = str(flag("PROACTIVE_DECIDER", "off") or "off").strip().lower()
     return raw if raw in MODES else "off"
+
+
+EXPERIMENT = "proactive_decider"
+RULES_SIDE = "rules"
+CLAUDE_SIDE = "claude"
+DEFAULT_PERCENT = 100
+
+
+def arm_for(visitor_id: Optional[str]) -> str:
+    """"claude" or "rules", stable per visitor (sha256 bucket, salted apart from every other test): whose word decides
+    this visitor's moments while the decider is "on". No visitor id: the rules, nothing to keep stable. A share that
+    does not read keeps the default (flag() logs it), and the registry shows the test as not running."""
+    from app.experiments import in_arm
+    if not visitor_id:
+        return RULES_SIDE
+    percent = int(flag("PROACTIVE_DECIDER_PERCENT", DEFAULT_PERCENT) or 0)
+    return CLAUDE_SIDE if in_arm(EXPERIMENT, visitor_id, percent) else RULES_SIDE
+
+
+def exposed(visitor_id: Optional[str], side: str, site: Optional[str], trigger: Optional[str]) -> None:
+    """The visitor met its side of the test now (app.ab.exposure): both sides alike, at a weighed moment, before either
+    is decided. Nothing is recorded while the test does not run (a share of 0 or 100, or the decider not "on")."""
+    from app.ab import exposure
+    exposure.record(EXPERIMENT, visitor_id, side, site=site, context=trigger)
 
 
 def _ms_flag(switch: str, default: int, lo: int, hi: int) -> float:

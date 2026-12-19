@@ -30,6 +30,8 @@ os.environ.setdefault("SUPABASE_KEY", "test-key")
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
 from app import flags
+from app.ab import exposure as ab_exposure
+from app.ab import registry as ab_registry
 from app.api.chat import ChatInitRequest, ProactiveOfferRequest, proactive_offer
 from app.infra import redis_client
 from app.models.trip_context import TripContext
@@ -52,7 +54,8 @@ def _switches(monkeypatch):
     flags._reset_for_tests()
     for k in ("PROACTIVE_ENABLED", "PROACTIVE_PERCENT", "PROACTIVE_TRIGGERS", "FORM_LEFT_TEST", "PROACTIVE_DECIDER",
               "PROACTIVE_DECIDER_TIMEOUT_MS", "PROACTIVE_DECIDER_DEEP_TIMEOUT_MS", "PROACTIVE_DECIDER_DAILY_MAX",
-              "PROACTIVE_DECIDER_MODEL", "PROACTIVE_DECIDER_FAST_MODEL", "PROACTIVE_DECIDER_EXPLORE"):
+              "PROACTIVE_DECIDER_MODEL", "PROACTIVE_DECIDER_FAST_MODEL", "PROACTIVE_DECIDER_EXPLORE",
+              "PROACTIVE_DECIDER_PERCENT"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("PROACTIVE_ENABLED", "true")
     monkeypatch.setenv("PROACTIVE_PERCENT", "100")
@@ -64,7 +67,9 @@ def _switches(monkeypatch):
     proactive_plan._reset_for_tests()
     proactive_value._reset_for_tests()
     proactive_value._ONLINE["at"] = time.monotonic()  # the counts are "fresh": no background read in these tests
+    ab_exposure._reset_for_tests()
     yield
+    ab_exposure._reset_for_tests()
     decider.DECIDER_HEALTH.update(saved)
     proactive_plan._reset_for_tests()
     proactive_value._reset_for_tests()
@@ -478,3 +483,105 @@ def test_the_prompt_says_why_the_chat_opened_and_gen3s_band():
 def test_a_chat_without_them_has_neither_line():
     prompt = _prompt({"page_type": "route"})
     assert "Why the chat opened by itself" not in prompt and "a model of their visit" not in prompt
+
+
+# --- measured against the rules: PROACTIVE_DECIDER_PERCENT ------------------------------------------------------------
+
+def _one_of_each_side(percent=50):
+    """A visitor of the rules side and one of Claude's, by the test's own hash."""
+    found = {}
+    for i in range(400):
+        vid = f"visitor-side-{i:04d}"
+        found.setdefault(decider.arm_for(vid), vid)
+        if len(found) == 2:
+            return found[decider.RULES_SIDE], found[decider.CLAUDE_SIDE]
+    raise AssertionError(f"one side is empty at {percent}%: {found}")
+
+
+def _exposures():
+    return [(r["unit_id"], r["arm"], r["split"], r["context"]) for r in ab_exposure._drain(10_000)]
+
+
+@pytest.mark.asyncio
+async def test_the_rules_side_keeps_todays_chat_and_claudes_side_is_asked(monkeypatch):
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    monkeypatch.setenv("PROACTIVE_DECIDER_PERCENT", "50")
+    rules_vid, claude_vid = _one_of_each_side()
+    call = _model(_answer("wait", "too_early"))
+    with patch("app.ai.llm.call", call):
+        rules_card = await _offer(_req("kayak", visitor_id=rules_vid))
+        rules_gen3 = await _offer(_req("gen3", card="kayak", visitor_id=rules_vid))
+        assert call.seen == []  # no call for the rules side, at a card's moment or at a gen3 moment
+        claude_card = await _offer(_req("kayak", visitor_id=claude_vid))
+    # The rules side: today's card and today's answer (no decider word), no gen3 moment.
+    assert rules_card["show"] is True and "decider" not in rules_card
+    assert rules_gen3["show"] is False and rules_gen3["arm"] == decider.GEN3_OFF
+    assert decider.DECIDER_HEALTH["rules_side"] == 2 and decider.DECIDER_HEALTH["asked"] == 1
+    # Its card still teaches the value cells, and the chat it opens is tagged as the rules'.
+    assert await proactive_plan.card_tag(rules_vid, "kayak") == {"value_cell": "kayak:c", "decider_by": "rules"}
+    # Claude's side: its word decides.
+    assert claude_card["show"] is False and claude_card["arm"] == decider.DECIDER_WAIT
+    assert claude_card["decider"]["by"] == "claude" and len(call.seen) == 1
+    # Both sides recorded once, at their first weighed moment, under the split that holds.
+    assert sorted(_exposures()) == sorted([
+        (rules_vid, "rules", "50/50", "kayak"), (claude_vid, "claude", "50/50", "kayak"),
+    ])
+
+
+@pytest.mark.asyncio
+async def test_the_split_is_about_the_share_and_only_weighed_moments_expose(monkeypatch):
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    monkeypatch.setenv("PROACTIVE_DECIDER_PERCENT", "30")
+    ids = [f"visitor-share-{i:05d}" for i in range(4000)]
+    share = sum(decider.arm_for(v) == decider.CLAUDE_SIDE for v in ids) / len(ids)
+    assert 0.27 < share < 0.33
+    assert decider.arm_for(None) == decider.RULES_SIDE and decider.arm_for("") == decider.RULES_SIDE
+    # Salted apart from the proactive chat's own split: not the same visitors.
+    from app.experiments import in_arm
+    ours = {v for v in ids if decider.arm_for(v) == decider.CLAUDE_SIDE}
+    theirs = {v for v in ids if in_arm(proactive.EXPERIMENT, v, 30)}
+    assert len(ours & theirs) < 0.5 * len(ours)
+    # The rows of other tests are not weighed: they expose nobody to this test.
+    monkeypatch.setenv("FORM_LEFT_TEST", "true")
+    with patch("app.ai.llm.call", _model()):
+        await _offer(_req("form_left"))
+        await _offer(_req("quote", after_card=True))
+        await _offer(_req("quote", recovery="ads_panel"))
+        await _offer(_req("note"))
+    assert [e for e in _exposures() if e[1] in ("rules", "claude")] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,percent", [("on", None), ("on", "100"), ("shadow", "50"), ("off", "50"), ("on", "0")])
+async def test_no_test_runs_outside_on_with_a_share_between(monkeypatch, mode, percent):
+    """The branch not taken: by default, in the shadow, off, and at 0 or 100 nobody is split and nobody recorded."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", mode)
+    if percent is not None:
+        monkeypatch.setenv("PROACTIVE_DECIDER_PERCENT", percent)
+    assert ab_registry.get("proactive_decider").running() is False
+    call = _model(_answer("now", "warming_up"))
+    with patch("app.ai.llm.call", call):
+        outs = [await _offer(_req("kayak", visitor_id=f"visitor-none-{i:03d}", visit={**_VISIT, "age_s": 33}))
+                for i in range(12)]
+    assert _exposures() == []
+    asked = len(call.seen)
+    if mode == "off":
+        assert asked == 0 and all("decider" not in o for o in outs)
+    elif mode == "shadow" or percent in (None, "100"):
+        assert asked == 12 and all(o["decider"]["mode"] == mode for o in outs)  # everyone is asked
+    else:  # on at 0: the rules for everyone, as today
+        assert asked == 0 and all(o["show"] is True and "decider" not in o for o in outs)
+
+
+def test_the_registry_reads_the_decider_test_as_the_code_splits_it(monkeypatch):
+    e = ab_registry.get("proactive_decider")
+    assert e.arms == ("rules", "claude") and e.unit == ab_registry.VISITOR and e.metric == ab_registry.CONTACT
+    assert e.planned and 6000 < e.needed_per_arm() < 7000
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    monkeypatch.setenv("PROACTIVE_DECIDER_PERCENT", "50")
+    assert e.current_shares() == (50, 50) and e.running() and e.split_label() == "50/50"
+    monkeypatch.setenv("PROACTIVE_DECIDER", "shadow")
+    assert e.current_shares() == (100.0, 0.0) and not e.running()
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    monkeypatch.setenv("PROACTIVE_DECIDER_PERCENT", "fifty")
+    assert e.current_shares() is None and not e.running()  # unreadable: shown as not running, nothing recorded

@@ -537,10 +537,20 @@ async def proactive_offer(
     # decides them, the rules included: every card teaches the numbers. Not test 1, the rows, the recovery or the note.
     weighed = payload.trigger in decider.DECIDED_TRIGGERS and not payload.after_card and payload.recovery is None
     _cell = decider.value_cell(payload.trigger, payload.visit) if weighed else None
-    if is_gen3 and (
-        decider_mode == "off" or not proactive.enabled() or proactive.arm_for(payload.visitor_id) != "proactive"
-    ):
-        # No gen3 moment without the decider (nor for a visitor who sees no card): the widget stops asking it.
+    # Whom the decider is asked for: a visitor who sees cards, while it is not off.
+    _asked = (
+        decider_mode != "off" and proactive.enabled() and proactive.arm_for(payload.visitor_id) == "proactive"
+    )
+    # Measured against the rules while "on" (decider.arm_for): the visitor's side, recorded for both sides alike at a
+    # weighed moment, before either is decided. The rules side is today's chat: no gen3 moment, no call.
+    _side = decider.arm_for(payload.visitor_id) if decider_mode == "on" and _asked and weighed else None
+    if _side is not None:
+        decider.exposed(payload.visitor_id, _side, payload.site, payload.trigger)
+        if _side == decider.RULES_SIDE:
+            decider.DECIDER_HEALTH["rules_side"] += 1
+    if is_gen3 and (not _asked or _side == decider.RULES_SIDE):
+        # No gen3 moment without the decider (nor for a visitor who sees no card, nor on the test's rules side): the
+        # widget stops asking it.
         decider.DECIDER_HEALTH["gen3_off"] += 1
         return {"show": False, "arm": decider.GEN3_OFF, "trigger": payload.trigger, "message": None,
                 "quick_replies": []}
@@ -559,10 +569,7 @@ async def proactive_offer(
     # gen 3 plus Claude (app.services.proactive_decider): at the moments it decides, while PROACTIVE_DECIDER is "on"
     # its word decides, while "shadow" it is only asked and logged. Never for the running tests' own rows (test 1,
     # the row after a card, the recovery row), nor for a visitor who sees no card.
-    if (
-        decider_mode != "off" and weighed and proactive.enabled()
-        and proactive.arm_for(payload.visitor_id) == "proactive"
-    ):
+    if _asked and weighed and _side != decider.RULES_SIDE:
         # The value cells' own counts, read in the background (never waited on); the visit's plan so far; the deep
         # model at a gen3 moment (no card waits on it), the fast one at a card's moment. The decision joins the plan.
         proactive_value.refresh_soon()

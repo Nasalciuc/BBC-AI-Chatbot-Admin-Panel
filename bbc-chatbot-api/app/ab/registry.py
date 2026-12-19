@@ -113,6 +113,16 @@ def _kayak_layer() -> Optional[tuple[float, ...]]:
     return (50.0, 50.0) if beat and p > 0 else (100.0, 0.0)
 
 
+def _decider_split() -> Optional[tuple[float, ...]]:
+    """The rules against Claude (app.services.proactive_decider.arm_for): split only while the decider is "on"; off or
+    in the shadow the rules decide for everyone and nothing is read."""
+    p = _percent("PROACTIVE_DECIDER_PERCENT", 100)
+    if p is None:
+        return None
+    from app.services import proactive_decider
+    return (100 - p, p) if proactive_decider.mode() == "on" else (100.0, 0.0)
+
+
 @dataclass(frozen=True)
 class Experiment:
     key: str                         # the salt app.experiments hashes with: the same string the code passes
@@ -219,6 +229,14 @@ EXPERIMENTS: tuple[Experiment, ...] = (
     Experiment(
         "proactive_chat", VISITOR, ("control", "proactive"), TEST, _two_arms("PROACTIVE_PERCENT", 100),
         question="Proactive cards at all: more contacts than none?", metric=CONTACT,
+    ),
+    Experiment(
+        "proactive_decider", VISITOR, ("rules", "claude"), TEST, _decider_split,
+        question="gen 3 plus Claude deciding when the chat opens by itself, against today's rules: more contacts?",
+        metric=CONTACT, base_rate=0.030, min_effect=0.009,
+        plan_source="#333: 375 of 12,538 visitors with a proactive moment left a contact in the chat, 5-18 Dec "
+                    "(PostHog, both sites). +0.9 points (+30%): 6,455 a side, about two weeks at ~900 such visitors "
+                    "a day split 50/50; +20% would need about four.",
     ),
     Experiment(
         "greeting_template", CONVERSATION, ("ai", "template"), TEST, _two_arms("GREETING_TEMPLATE_PERCENT", 0),
