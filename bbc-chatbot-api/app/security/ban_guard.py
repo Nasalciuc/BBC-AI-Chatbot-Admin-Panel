@@ -22,15 +22,18 @@ hours with curl (hidden paths, login guesses, SQL injection, guessed chat ids):
 - BLOCKED_NETWORKS: networks refused outright, on every path and before any
   jail (by default the attacker's /24, on Spamhaus DROP);
 - tool_client: an HTTP tool (curl, python-requests, Go-http-client, ...) on the
-  widget's or the login's routes is neither a visitor nor an operator: banned
-  24 h, and this one tripwire is refused at once (no conversation, no answer
-  from the bot). The CRM's SSO exchange and the channels' webhooks are outside
-  those routes (7 days of traffic: no tool on them but those);
+  widget's or the login's routes is neither a visitor nor an operator: every
+  such request is refused at once (no conversation, no answer from the bot),
+  also when Redis is down or the IP is not proven, and the third within 5
+  minutes bans its IP 24 h (one stray curl behind a shared address locks out
+  nobody). The CRM's SSO exchange and the channels' webhooks are outside those
+  routes (7 days of traffic: no tool on them but those);
 - a scan by such a tool is banned 24 h instead of 1 h, and the API-shaped
   honeypots (the decoys among them) a week instead of a day;
-- one ban email per jail per 5 minutes, the next one counting those held back:
+- one ban email per jail per 5 minutes, the next one naming those held back:
   an attacker on many addresses cannot fill the inbox or spend the Postmark
-  quota the clients' emails need.
+  quota the clients' emails need. The two jails that never wait (the decoy key,
+  the widget's bait) email every time.
 
 Never banned: a request with a valid JWT (staff — its tripwires alert), the
 exact IPs in BAN_IGNORE_IPS (office, CRM; even inside a blocked network), the
@@ -69,6 +72,7 @@ FAIL2BAN_HEALTH = {
     "network_blocked": 0,  # requests refused because their network is in BLOCKED_NETWORKS
     "tool_clients": 0,     # HTTP tools on the widget's or the login's routes (the tool_client jail)
     "ban_alerts_held": 0,  # ban emails held back by the jail's cooldown (the next email counts them)
+    "skipped": 0,          # requests the guard could not read (an exception in it): let through, logged
     "by_jail": {},
 }
 
@@ -118,10 +122,18 @@ _TOOL_ROUTES = ("/api/chat/", "/api/auth/")
 # The CRM's SSO exchange is a server's call (Python-urllib); the channels' webhooks (curl, GuzzleHttp: the CRM's
 # WhatsApp push) are not under _TOOL_ROUTES at all.
 _TOOL_ROUTES_EXEMPT = ("/api/auth/sso/",)
+# The third tool request of an address within the window bans it; each one is refused whatever the count.
+_TOOL_THRESHOLD = 3
+_TOOL_WINDOW = 5 * 60
 # Ban emails: the first ban of a jail emails at once, the next ones inside the cooldown are counted and the next email
-# says how many it held back (the bans themselves all land, in Redis and in security_bans).
+# says how many it held back and names the first of them (the bans themselves all land, in Redis and security_bans).
 _BAN_ALERT_COOLDOWN = 300.0
-_BAN_ALERT_STATE: dict[str, list] = {}  # jail -> [time of its last email (monotonic), bans held back since]
+_BAN_ALERT_NAMED = 10
+# jail -> [time of its last email (monotonic), bans held back since, the first _BAN_ALERT_NAMED of their addresses]
+_BAN_ALERT_STATE: dict[str, list] = {}
+# A network wider than this is a typo (92.118.39.0/2 is a quarter of the internet): left out, logged.
+_MIN_PREFIX = {4: 16, 6: 32}
+_SKIP_LOGGED: set[str] = set()
 # Networks refused outright (BLOCKED_NETWORKS: CIDRs, comma- or space-separated; "" refuses none). The default is the
 # network of the attack of 19 Dec 2026: 92.118.39.0/24, on Spamhaus DROP and FireHOL's anonymizers, and a malware
 # command server on ThreatFox until 15 Dec.
@@ -144,33 +156,43 @@ def _tool_route(path: str) -> bool:
     return _seg_match_prefix(path, _TOOL_ROUTES) and not _seg_match_prefix(path, _TOOL_ROUTES_EXEMPT)
 
 
-def _ban_alert_due(jail: str) -> tuple[bool, int]:
-    """(email now?, bans held back since the jail's last email). Inside the cooldown the email is held back and
-    counted; the first one after it reports the count."""
+def _ban_alert_due(jail: str, ip: str = "") -> tuple[bool, int, list]:
+    """(email now?, bans held back since the jail's last email, the first of their addresses). Inside the cooldown the
+    email is held back and counted; the first one after it reports them."""
     now = time.monotonic()
     state = _BAN_ALERT_STATE.get(jail)
     if state is not None and now - state[0] < _BAN_ALERT_COOLDOWN:
         state[1] += 1
+        if ip and len(state[2]) < _BAN_ALERT_NAMED:
+            state[2].append(ip)
         FAIL2BAN_HEALTH["ban_alerts_held"] += 1
-        return False, state[1]
-    held = state[1] if state is not None else 0
-    _BAN_ALERT_STATE[jail] = [now, 0]
-    return True, held
+        return False, state[1], list(state[2])
+    held, named = (state[1], list(state[2])) if state is not None else (0, [])
+    _BAN_ALERT_STATE[jail] = [now, 0, []]
+    return True, held, named
 
 
 def blocked_networks() -> tuple:
     """The networks of BLOCKED_NETWORKS, parsed once per value of the flag. A part that is no network is logged and
     left out; the others still hold."""
-    raw = str(flag("BLOCKED_NETWORKS", DEFAULT_BLOCKED_NETWORKS) or "")
+    value = flag("BLOCKED_NETWORKS", DEFAULT_BLOCKED_NETWORKS)
+    # A list in the flags row (["a/24", "b/24"]) is its parts, not its printed form.
+    raw = " ".join(str(p) for p in value) if isinstance(value, (list, tuple)) else str(value or "")
     if raw != _NETWORKS["raw"]:
         nets = []
         for part in re.split(r"[\s,]+", raw.strip()):
             if not part:
                 continue
             try:
-                nets.append(ipaddress.ip_network(part, strict=False))
+                net = ipaddress.ip_network(part, strict=False)
             except ValueError as e:
                 logger.warning(f"[ban-guard] BLOCKED_NETWORKS: {part[:50]!r} is no network, left out ({e})")
+                continue
+            if net.prefixlen < _MIN_PREFIX[net.version]:
+                logger.warning(f"[ban-guard] BLOCKED_NETWORKS: {part[:50]!r} is wider than "
+                               f"/{_MIN_PREFIX[net.version]}, left out (a typo would refuse everyone)")
+                continue
+            nets.append(net)
         _NETWORKS.update(raw=raw, nets=tuple(nets))
     return _NETWORKS["nets"]
 
@@ -271,8 +293,14 @@ class BanGuardMiddleware:
         ctx: dict = {}
         try:
             blocked = await self._should_block(scope, ctx)
-        except Exception as e:  # noqa: silent — a tripwire must never break a real request
-            logger.debug(f"[ban-guard] skipped: {type(e).__name__}: {e}")
+        except Exception as e:
+            # A tripwire must never break a real request: let through, counted, and said once per kind of failure (a
+            # request made to fail the guard is a way around it, so it is never silent).
+            FAIL2BAN_HEALTH["skipped"] += 1
+            kind = type(e).__name__
+            if kind not in _SKIP_LOGGED and len(_SKIP_LOGGED) < 50:
+                _SKIP_LOGGED.add(kind)
+                logger.warning(f"[ban-guard] a request was not checked ({kind}: {e}): let through")
             blocked = False
             ctx = {}
         if blocked:
@@ -312,7 +340,8 @@ class BanGuardMiddleware:
             return False
         path = scope.get("path", "")
         method = (scope.get("method") or "GET").upper()
-        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
+        # latin-1, as the server reads them: any byte decodes, so no header can make the guard skip a request.
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
 
         # Networks refused outright (BLOCKED_NETWORKS): every path and method, before every jail and whatever Redis or
         # the IP's proof say. A forged address refuses only the forger's own request; BAN_IGNORE_IPS still pass.
@@ -333,16 +362,22 @@ class BanGuardMiddleware:
         from app.security.client_ip import ip_trusted
         from app.security.ban_store import get_store
 
-        store = get_store()
-        if store is None or not ip_trusted():
-            FAIL2BAN_HEALTH["degraded"] = True
-            return False
-        FAIL2BAN_HEALTH["degraded"] = False
-
-        ip = self._ip_from(scope, headers)
+        ip = net_ip
         if ip and ip in _ignored_ips():
             return False
         staff = _has_valid_jwt(headers)
+        # An HTTP tool on the widget's or the login's routes: no visitor, no operator (_TOOL_UAS). Its scans count a
+        # day, not an hour (_scan_strike).
+        ctx["tool"] = _is_tool_ua(headers.get("user-agent", ""))
+        tool_here = ctx["tool"] and not staff and _tool_route(path)
+
+        store = get_store()
+        if store is None or not ip_trusted():
+            FAIL2BAN_HEALTH["degraded"] = True
+            # No jail without Redis or with an address that is not proven; a tool is still refused, which bans nobody.
+            return self._refuse_tool() if tool_here else False
+        FAIL2BAN_HEALTH["degraded"] = False
+
         vid = headers.get("x-visitor-id") or _query_param(query, "vid")
         conv = (_CONV_IN_PATH.search(path) or [None, ""])[1] if _CONV_IN_PATH.search(path) else ""
         ctx.update(ip=ip, store=store, vid=vid, conv=conv)
@@ -372,9 +407,6 @@ class BanGuardMiddleware:
             await self._trip(store, ip, "basic", _BAN_24H, alert=True, staff=staff)
             return False
 
-        # Its scans count a day, not an hour (_scan_strike).
-        ctx["tool"] = _is_tool_ua(headers.get("user-agent", ""))
-
         hit = _classify_path(path)
         if hit:
             jail, secs, alert = hit
@@ -384,16 +416,13 @@ class BanGuardMiddleware:
             await self._trip(store, ip, jail, secs, alert=alert, staff=staff)
             return False
 
-        # An HTTP tool on the widget's or the login's routes: no visitor, no operator (_TOOL_UAS). Banned 24 h like any
-        # fail2ban jail, and unlike the tripwires above this request is refused too: an answer here is a conversation
-        # and a reply from the bot, and there is no canary to hand it. In the shadow it is only counted.
-        if ctx["tool"] and not staff and _tool_route(path):
-            FAIL2BAN_HEALTH["tool_clients"] += 1
-            await self._trip(store, ip, "tool_client", _BAN_24H, alert=True, staff=False)
-            if fail2ban_enforced():
-                FAIL2BAN_HEALTH["blocked"] += 1
-                return True
-            return False
+        # The tool on a tool route: unlike the tripwires above this request is refused too (an answer here is a
+        # conversation and a reply from the bot, and there is no canary to hand it), and the third within the window
+        # bans the address like any fail2ban jail. In the shadow it is only counted.
+        if tool_here:
+            if ip and await store.strike(f"tool:{ip}", _TOOL_WINDOW) >= _TOOL_THRESHOLD:
+                await self._trip(store, ip, "tool_client", _BAN_24H, alert=True, staff=False)
+            return self._refuse_tool()
 
         # ── PR-15: behaviour traps (shadow until BEHAVIOR_TRAPS_ENFORCE) ──
         from app.security import behavior as bh
@@ -448,6 +477,14 @@ class BanGuardMiddleware:
         if not staff and ip and (path in _SCAN_PATH_EXACT or _seg_match_prefix(path, _SCAN_PATH_PREFIXES)):
             ctx.update(watch_404=True)
         return False
+
+    def _refuse_tool(self) -> bool:
+        """A tool on a tool route: counted, and refused while fail2ban enforces."""
+        FAIL2BAN_HEALTH["tool_clients"] += 1
+        if not fail2ban_enforced():
+            return False
+        FAIL2BAN_HEALTH["blocked"] += 1
+        return True
 
     async def _scan_strike(self, ctx: dict) -> None:
         store, ip = ctx["store"], ctx["ip"]
@@ -634,9 +671,16 @@ async def _ban_identity(store, ip: str, jail: str, seconds: int, *, alert: bool)
         return
     await record_ban_row(ip, jail, eff)
     if alert:
-        due, held = _ban_alert_due(jail)
+        if ip.startswith("always:"):
+            # The two jails that never wait (the decoy key, the widget's bait): rare and exact, each one is said.
+            await _ops_alert(f"jail={jail} ip={ip} banned {eff}s")
+            return
+        due, held, named = _ban_alert_due(jail, ip)
         if due:
-            more = f" (+{held} more bans in this jail since the last email: see the panel)" if held else ""
+            more = ""
+            if held:
+                rest = f" and {held - len(named)} more" if held > len(named) else ""
+                more = f" (+{held} bans in this jail since the last email: {', '.join(named)}{rest}; see the panel)"
             await _ops_alert(f"jail={jail} ip={ip} banned {eff}s{more}")
 
 
@@ -773,8 +817,9 @@ def _reset_for_tests() -> None:
     _NETWORK_LOGGED.clear()
     _NETWORKS.update(raw=None, nets=())
     _BAN_ALERT_STATE.clear()
+    _SKIP_LOGGED.clear()
     FAIL2BAN_HEALTH.update(degraded=False, would_ban=0, banned=0, blocked=0, staff_alerts=0,
                            rows_written=0, row_errors=0, table_missing=False,
                            poisoned_skipped=0, ban_already_held=0, ban_errors=0,
-                           alerts_suppressed=0, network_blocked=0, tool_clients=0, ban_alerts_held=0,
+                           alerts_suppressed=0, network_blocked=0, tool_clients=0, ban_alerts_held=0, skipped=0,
                            by_jail={})
