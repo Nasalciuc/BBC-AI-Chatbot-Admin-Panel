@@ -191,9 +191,10 @@ test("what a gen3 moment's answer is to the page: only a card to show touches th
   assert.equal(gen3Word(no(DECIDER_WAIT_ARM)), 'wait')
   assert.equal(gen3Word(no(DECIDER_SHADOW_ARM)), 'wait')
   assert.equal(gen3Word(no(DECIDER_NEVER_ARM)), 'never')
-  // the agent-first test: the card waits for an agent (asked again), or an agent said hello (a plain no)
+  // the agent-first test: the card waits for an agent (asked again)
   assert.equal(gen3Word(no(AGENT_FIRST_ARM, { retry_after_s: 40 })), 'hold')
-  assert.equal(gen3Word(no(AGENT_FIRST_ARM)), 'no')
+  // an agent said hello, or the visitor said not now: no card comes this visit, so the gen3 moment is not asked again
+  assert.equal(gen3Word(no(AGENT_FIRST_ARM)), 'off')
   assert.equal(gen3Word(no('control')), 'no')
   assert.equal(gen3Word({ show: true, message: 'Hi', arm: 'proactive' }), 'show')
   // a "show" with no words is no card

@@ -105,17 +105,19 @@ export function decidedWait(arm: string | null | undefined): boolean {
   return arm === DECIDER_WAIT_ARM || arm === DECIDER_SHADOW_ARM
 }
 
-/** The owner's agent-first test's arm (agentTest.ts): with `retry_after_s`, the card waits for an agent. */
+/** The owner's agent-first test's arm (agentTest.ts): with `retry_after_s`, the card waits for an agent; without, an
+ *  agent said hello or the visitor said not now, and no card comes this visit. */
 export const AGENT_FIRST_ARM = 'agent_first'
 
 /** What a gen3 moment's answer is to the page. The moment holds nothing of the visit while Claude decides
  *  (proactive.ts), so only `show` touches the visit's one moment:
  *  - none: no answer (the server away, or slower than GEN3_OFFER_TIMEOUT_MS): the next score asks again;
- *  - off: the decider is off for this visitor: the gen3 moment is not asked again in the visit;
+ *  - off: the decider is off for this visitor, or no card comes this visit (the agent-first test: an agent said hello,
+ *    or the visitor said not now): the gen3 moment is not asked again in the visit;
  *  - hold: Claude said now and the card waits for an agent (the agent-first test): asked again after the wait;
  *  - wait: nothing now (or shadow mode): the next score asks again;
  *  - never: nothing more this visit but the quote form's moment (offAfterNever);
- *  - no: any other "no" (an agent said hello, the control arm): the next score asks again;
+ *  - no: any other "no": the next score asks again;
  *  - show: the card that fits the visit comes, if the page still has its moment. */
 export type Gen3Word = 'none' | 'off' | 'hold' | 'wait' | 'never' | 'no' | 'show'
 type Gen3Answer = { show?: boolean; message?: string | null; arm?: string | null; retry_after_s?: number | null }
@@ -123,7 +125,7 @@ export function gen3Word(res: Gen3Answer | null | undefined): Gen3Word {
   if (!res) return 'none'
   if (res.show && res.message) return 'show'
   if (res.arm === GEN3_OFF_ARM) return 'off'
-  if (res.arm === AGENT_FIRST_ARM && res.retry_after_s) return 'hold'
+  if (res.arm === AGENT_FIRST_ARM) return res.retry_after_s ? 'hold' : 'off'
   if (decidedWait(res.arm)) return 'wait'
   return res.arm === DECIDER_NEVER_ARM ? 'never' : 'no'
 }

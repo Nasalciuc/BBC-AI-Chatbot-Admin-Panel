@@ -1219,7 +1219,7 @@ export function useProactive({
         // so there is nothing to give back or to free (a give-back here would free another ask's). The visit's one
         // moment is as it was, and this score stays asked (the next one asks again).
         if (word === 'off') {
-          // The decider is off for this visitor: the gen3 moment is not asked again in this visit.
+          // The decider is off for this visitor, or no card comes this visit (gen3Word): not asked again.
           offInPage = offAfter(offInPage, 'gen3')
           ssSet(OFF_KEY, offMoments().join(','))
         } else if (word === 'never') {
