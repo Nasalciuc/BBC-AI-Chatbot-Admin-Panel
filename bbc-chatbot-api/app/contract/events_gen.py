@@ -496,7 +496,15 @@ PROPS: dict[str, dict[str, object]] = {
         "after_card": "bool",
         "again": "bool",
         "arm": "string",
+        "decider_action": ["now", "wait", "never"],
+        "decider_by": ["claude", "rules"],
+        "decider_fail": ["timeout", "error", "bad_output", "capped"],
+        "decider_mode": ["shadow", "on"],
+        "decider_ms": "int",
+        "decider_reason": "string",
         "decision": ["show", "passed", "no", "timeout"],
+        "gen3_p": "number",
+        "gen3_t": "int",
         "has_context": "bool",
         "idle_s": "int",
         "lang": "string",
@@ -1009,7 +1017,15 @@ class ProactiveQualifiedProps(TypedDict, total=False):
     after_card: bool
     again: bool
     arm: str
+    decider_action: Literal["now", "wait", "never"]
+    decider_by: Literal["claude", "rules"]
+    decider_fail: Literal["timeout", "error", "bad_output", "capped"]
+    decider_mode: Literal["shadow", "on"]
+    decider_ms: int
+    decider_reason: str
     decision: Literal["show", "passed", "no", "timeout"]
+    gen3_p: float
+    gen3_t: int
     has_context: bool
     idle_s: int
     lang: str

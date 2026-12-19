@@ -563,7 +563,30 @@
           "passed",
           "no",
           "timeout"
-        ]
+        ],
+        "decider_mode": [
+          "shadow",
+          "on"
+        ],
+        "decider_by": [
+          "claude",
+          "rules"
+        ],
+        "decider_action": [
+          "now",
+          "wait",
+          "never"
+        ],
+        "decider_reason": "string",
+        "decider_ms": "int",
+        "decider_fail": [
+          "timeout",
+          "error",
+          "bad_output",
+          "capped"
+        ],
+        "gen3_p": "number",
+        "gen3_t": "int"
       }
     },
     "proactive_shown": {

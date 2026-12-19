@@ -284,7 +284,15 @@ export interface EventProps {
     after_card?: boolean
     again?: boolean
     arm?: string
+    decider_action?: "now" | "wait" | "never"
+    decider_by?: "claude" | "rules"
+    decider_fail?: "timeout" | "error" | "bad_output" | "capped"
+    decider_mode?: "shadow" | "on"
+    decider_ms?: number
+    decider_reason?: string
     decision?: "show" | "passed" | "no" | "timeout"
+    gen3_p?: number
+    gen3_t?: number
     has_context?: boolean
     idle_s?: number
     lang?: string
