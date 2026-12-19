@@ -34,7 +34,7 @@ export function keepOpening(o: ProactiveOpening): Omit<ProactiveOpening, 'firstR
 }
 
 // Why Claude opened the chat (proactive.ts OPENED_WHY, repeated: no runtime imports here).
-const OPENED_WHY = ['warming_up', 'paid_fast', 'stalled_form', 'other']
+const OPENED_WHY = ['warming_up', 'paid_fast', 'stalled_form', 'leaving_soon', 'high_intent', 'other']
 
 // The longest label the field's button takes from the server (api.ts SEND_LABEL_MAX, repeated: no runtime imports here).
 const SEND_LABEL_MAX = 40

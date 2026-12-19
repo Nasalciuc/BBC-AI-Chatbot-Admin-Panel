@@ -87,6 +87,36 @@ export function gen3Band(p: number | null | undefined): 'low' | 'medium' | 'high
 // score again.
 export const GEN3_ASKED_KEY = 'bbc_gen3_asked'
 
+/** A gen3 moment's answer is waited for this long (the server's deeper model decides it, within its own 6 s): no card
+ *  waits on it, the visit only keeps its moment meanwhile. Every other moment waits OFFER_TIMEOUT_MS (triggers.ts). */
+export const GEN3_OFFER_TIMEOUT_MS = 9000
+
+/** The most of the visit's codes an offer request carries (the server's visit_stream.MAX_CODES). */
+export const STREAM_MAX = 80
+// gen 3's token: letters and digits, a colon, seconds to one decimal (gen3/scoring/index.ts TOKEN).
+const TOKEN = /^[A-Za-z0-9]{1,8}:\d{1,6}(\.\d)?$/
+
+type Gen3Tracker = { sequence?: () => unknown; secondsSinceStart?: () => unknown }
+
+/** The visit's own events as gen 3's tracker on the page has them (the site's window.bbcGen3, made only with the
+ *  visitor's analytics consent; buybusinessclass-website src/scripts/gen3-shadow.ts): its last STREAM_MAX tokens
+ *  (`code:seconds`, the codes of gen3/event_codes.md: what kind of thing happened, never what was typed) and the visit's
+ *  age in seconds. null without a tracker (no consent, an older site, a page without it) or when it cannot be read. */
+export function readStream(win: Window): { codes: string[]; ageS: number | null } | null {
+  try {
+    const tracker = (win as unknown as { bbcGen3?: Gen3Tracker | null }).bbcGen3
+    if (!tracker || typeof tracker.sequence !== 'function') return null
+    const seq = tracker.sequence()
+    if (typeof seq !== 'string') return null
+    const codes = seq ? seq.split(' ').filter((tok) => TOKEN.test(tok)).slice(-STREAM_MAX) : []
+    const age = typeof tracker.secondsSinceStart === 'function' ? tracker.secondsSinceStart() : null
+    const ageS = typeof age === 'number' && Number.isFinite(age) && age >= 0 ? Math.round(age) : null
+    return { codes, ageS }
+  } catch {
+    return null  // the tracker failed to read its rows: the moment is asked without the visit's codes
+  }
+}
+
 /** The latest moment asked about, as the tab keeps it (-1: none yet). */
 export function readAskedT(kept: string | null): number {
   const t = Number(kept)

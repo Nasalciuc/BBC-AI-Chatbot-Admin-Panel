@@ -31,7 +31,8 @@ import { rowField, type ChannelKind, type ChatButton, type RowField } from './ch
 import brand from './config'
 import { formLeftArm, formLeftCapOpen, noteFormLeftShown, stillVisitor } from './formLeftTest'
 import {
-  GEN3_ASKED_KEY, gen3Band, gen3Due, gen3Payload, latestScore, readAskedT, readGen3, type Gen3Share,
+  GEN3_ASKED_KEY, GEN3_OFFER_TIMEOUT_MS, gen3Band, gen3Due, gen3Payload, latestScore, readAskedT, readGen3,
+  readStream, type Gen3Share,
 } from './gen3'
 import {
   ADS_RECOVERY_ASK, ADS_RECOVERY_OFF_ARM, adsRecoveryArm, adsRecoveryAsked, noteAdsRecoveryAsked, onAdsRecoveryArm,
@@ -117,7 +118,9 @@ export interface ProactiveOpening {
 
 /** The reasons Claude may open the chat with, as the server's metadata allowlist keeps them (app/security/metadata.py
  *  _OPENED_WHY). */
-export const OPENED_WHY: readonly string[] = ['warming_up', 'paid_fast', 'stalled_form', 'other']
+export const OPENED_WHY: readonly string[] = [
+  'warming_up', 'paid_fast', 'stalled_form', 'leaving_soon', 'high_intent', 'other',
+]
 
 /** The contact test's side on a PostHog event, when the card named one; the yes-step test's too. */
 export function contactTestProps(
@@ -169,7 +172,9 @@ function offMoments(): Trigger[] {
 let waitedInPage = ''
 
 /** The decider's word on a moment's events (proactive_eligible): its mode, who decided, what, why, how long, and
- *  why Claude gave no word when the rules decided. Nothing when it was not asked. */
+ *  why Claude gave no word when the rules decided; the model asked, Claude's confidence and its own word when the
+ *  bandit decided, the moment's value cell and its numbers, and how many of the visit's codes Claude read. Nothing when
+ *  it was not asked. */
 function deciderProps(d: DeciderWord | undefined): Record<string, string | number> {
   if (!d) return {}
   return {
@@ -177,6 +182,13 @@ function deciderProps(d: DeciderWord | undefined): Record<string, string | numbe
     ...(d.action ? { decider_action: d.action } : {}),
     ...(d.reason ? { decider_reason: d.reason } : {}),
     ...(d.fail ? { decider_fail: d.fail } : {}),
+    ...(d.model ? { decider_model: d.model } : {}),
+    ...(d.confidence ? { decider_confidence: d.confidence } : {}),
+    ...(d.claude_action ? { decider_claude_action: d.claude_action } : {}),
+    ...(d.cell ? { value_cell: d.cell } : {}),
+    ...(d.value_now !== undefined ? { value_now: d.value_now } : {}),
+    ...(d.value_wait !== undefined ? { value_wait: d.value_wait } : {}),
+    ...(d.stream_n ? { stream_n: d.stream_n } : {}),
   }
 }
 
@@ -1033,6 +1045,8 @@ export function useProactive({
       const share: Gen3Share | null = readGen3(posthogSessionId())
       const lastScore = latestScore(share)
       const card = trigger === 'gen3' ? cardForVisit(kayakVisit()) : undefined
+      // The visit's own events and age as gen 3's tracker has them (gen3.ts readStream; with consent only).
+      const stream = readStream(window)
       // The ads card asks with the trip that made it due (adsTrip): the words name that destination.
       const trip = tripFor(trigger)
       const askedTrip = NAMES_ITS_TRIP.includes(trigger) ? JSON.stringify(trip) : null
@@ -1066,12 +1080,16 @@ export function useProactive({
         visit: {
           ...decided, source: sourceNow(), pressed: !!press,
           ...(press ? { since_press_s: Math.round((Date.now() - press.at) / 1000) } : {}),
+          ...(stream?.ageS != null ? { age_s: stream.ageS } : {}),
         },
         ...(share ? { gen3: gen3Payload(share) } : {}),
         ...(card ? { card } : {}),
+        // The visit's codes (what kind of thing happened, never what was typed): Claude reads what the visitor did.
+        ...(stream?.codes.length ? { stream: stream.codes } : {}),
         // The recovery test: the server answers this ask by the visitor's arm (the row, or a counted "no").
         ...(adsRecovery ? { recovery: ADS_RECOVERY_ASK } : {}),
-      }, OFFER_TIMEOUT_MS, (t) => took.push(t))
+        // A gen3 moment is decided by the server's deeper model, and no card waits on it: its answer is waited longer.
+      }, trigger === 'gen3' ? GEN3_OFFER_TIMEOUT_MS : OFFER_TIMEOUT_MS, (t) => took.push(t))
       // Test 1's answer is the visitor's it was asked for. For one this browser no longer has (a form for someone
       // else meanwhile, in any tab), the visitor of now gets nothing of it: no side, no event, no card. Their
       // reservation goes back. Read when the answer comes and again after a popup's wait (CodeRabbit #291).

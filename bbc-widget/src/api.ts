@@ -127,29 +127,58 @@ export interface ProactiveOffer {
   decider?: DeciderWord
 }
 
-/** The decider's word, as the server answers it: which mode it runs in, who decided (Claude, or the rules when Claude
- *  gave no word: `fail` says why), what and why, and how long it took. */
+/** The decider's word, as the server answers it: which mode it runs in, who decided (Claude; the bandit on Claude's
+ *  close call; the visit's plan or the guard, with no call; the rules when Claude gave no word: `fail` says why), what
+ *  and why, how long it took, and for the decision log the model asked, Claude's own word and confidence, the moment's
+ *  value cell and its numbers, and how many of the visit's codes Claude read. */
 export interface DeciderWord {
   mode: 'shadow' | 'on'
-  by: 'claude' | 'rules'
+  by: 'claude' | 'bandit' | 'plan' | 'guard' | 'rules'
   ms: number
   action?: 'now' | 'wait' | 'never'
   reason?: string
   fail?: 'timeout' | 'error' | 'bad_output' | 'capped'
+  model?: 'haiku' | 'sonnet' | 'opus'
+  confidence?: 'sure' | 'close'
+  claude_action?: 'now' | 'wait' | 'never'
+  cell?: string
+  value_now?: number
+  value_wait?: number
+  stream_n?: number
 }
+
+const DECIDED_BY: readonly string[] = ['claude', 'bandit', 'plan', 'guard', 'rules']
+const ACTIONS: readonly string[] = ['now', 'wait', 'never']
+const FAILS: readonly string[] = ['timeout', 'error', 'bad_output', 'capped']
+const MODELS: readonly string[] = ['haiku', 'sonnet', 'opus']
+const pick = <T extends string>(v: unknown, known: readonly string[]): T | undefined =>
+  typeof v === 'string' && known.includes(v) ? v as T : undefined
+const chance = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1 ? Math.round(v * 10000) / 10000 : undefined
 
 /** The decider's word kept to its known words (anything else: none). */
 export function readDecider(raw: unknown): DeciderWord | null {
   if (!raw || typeof raw !== 'object') return null
   const d = raw as Record<string, unknown>
-  if ((d.mode !== 'shadow' && d.mode !== 'on') || (d.by !== 'claude' && d.by !== 'rules')) return null
+  const by = pick<DeciderWord['by']>(d.by, DECIDED_BY)
+  if ((d.mode !== 'shadow' && d.mode !== 'on') || !by) return null
   const ms = typeof d.ms === 'number' && Number.isFinite(d.ms) && d.ms >= 0 ? Math.round(d.ms) : 0
-  const action = d.action === 'now' || d.action === 'wait' || d.action === 'never' ? d.action : undefined
+  const action = pick<NonNullable<DeciderWord['action']>>(d.action, ACTIONS)
   const reason = typeof d.reason === 'string' && /^[a-z_]{1,24}$/.test(d.reason) ? d.reason : undefined
-  const fail = d.fail === 'timeout' || d.fail === 'error' || d.fail === 'bad_output' || d.fail === 'capped'
-    ? d.fail : undefined
-  return { mode: d.mode, by: d.by, ms, ...(action ? { action } : {}), ...(reason ? { reason } : {}),
-    ...(fail ? { fail } : {}) }
+  const fail = pick<NonNullable<DeciderWord['fail']>>(d.fail, FAILS)
+  const model = pick<NonNullable<DeciderWord['model']>>(d.model, MODELS)
+  const confidence = d.confidence === 'sure' || d.confidence === 'close' ? d.confidence : undefined
+  const claudeAction = pick<NonNullable<DeciderWord['claude_action']>>(d.claude_action, ACTIONS)
+  const cell = typeof d.cell === 'string' && /^[a-z]{1,8}:[a-e]$/.test(d.cell) ? d.cell : undefined
+  const valueNow = chance(d.value_now)
+  const valueWait = chance(d.value_wait)
+  const streamN = typeof d.stream_n === 'number' && Number.isInteger(d.stream_n) && d.stream_n > 0
+    && d.stream_n <= 200 ? d.stream_n : undefined
+  return { mode: d.mode, by, ms, ...(action ? { action } : {}), ...(reason ? { reason } : {}),
+    ...(fail ? { fail } : {}), ...(model ? { model } : {}), ...(confidence ? { confidence } : {}),
+    ...(claudeAction ? { claude_action: claudeAction } : {}), ...(cell ? { cell } : {}),
+    ...(valueNow !== undefined ? { value_now: valueNow } : {}),
+    ...(valueWait !== undefined ? { value_wait: valueWait } : {}), ...(streamN ? { stream_n: streamN } : {}) }
 }
 
 /** The longest card title the server sends (app/services/proactive.py, TITLE_MAX): the same number. */
@@ -216,6 +245,8 @@ export async function fetchProactiveOffer(
     visit?: Record<string, string | number | boolean>
     gen3?: { scores: Record<string, number>; version?: string }
     card?: 'kayak' | 'ads' | 'reader'
+    /** The visit's own events (gen3.ts readStream): the last codes of gen 3's tracker, `code:seconds`. */
+    stream?: string[]
   },
   timeoutMs: number,
   onTiming?: (t: OfferTiming) => void,

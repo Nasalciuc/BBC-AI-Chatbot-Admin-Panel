@@ -42,6 +42,7 @@ const widget = read('Widget.tsx')
 const buttons = read('FloatingButtons.tsx')
 const hook = read('proactive.ts')
 const api = read('api.ts')
+const gen3Source = read('gen3.ts')
 const top = read('PanelTop.tsx')
 
 // ── The trip from the page ───────────────────────────────────────────────────────────
@@ -700,12 +701,14 @@ test('the conversation carries the PostHog session for the replay link', () => {
   assert.equal((chat.match(/metadata: withSession\(metadata\)/g) || []).length, 2)
 })
 
-test('the offer has its 3.5 s answer or nothing, and says how it went', () => {
+test('the offer has its 3.5 s answer or nothing (a gen3 moment its 9 s), and says how it went', () => {
   // 18 Nov: 84 of 990 moments got no answer in 1.5 s from a server that answers in under 0.2 s.
   assert.equal(OFFER_TIMEOUT_MS, 3500)
+  // 19 Dec: a gen3 moment is decided by the server's deeper model (up to 6 s), and no card waits on it.
+  assert.match(gen3Source, /export const GEN3_OFFER_TIMEOUT_MS = 9000/)
   assert.match(api, /\/api\/chat\/proactive\/offer/)
   assert.match(api, /ctrl\?\.abort\(\)/)
-  assert.match(hook, /fetchProactiveOffer\(apiUrl, \{\s+visitor_id: askedFor, trigger, trip, site: brand\.id,\s+\.\.\.\(refusedAsked\.length \? \{ refused: refusedAsked \} : \{\}\),\s+\.\.\.\(lang \? \{ lang \} : \{\}\),\s+device,\s+\.\.\.\(rowAt \? \{ place: 'form' as const \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+opens_field: true,\s+send_label: true,\s+\.\.\.\(leftAsked \? \{[\s\S]*?\} : \{\}\),\s+\.\.\.\(afterCard \? \{ after_card: true \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+visit: \{[\s\S]{0,200}?\},\s+\.\.\.\(share \? \{ gen3: gen3Payload\(share\) \} : \{\}\),\s+\.\.\.\(card \? \{ card \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+\.\.\.\(adsRecovery \? \{ recovery: ADS_RECOVERY_ASK \} : \{\}\),\s+\}, OFFER_TIMEOUT_MS, \(t\) => took\.push\(t\)\)/)
+  assert.match(hook, /fetchProactiveOffer\(apiUrl, \{\s+visitor_id: askedFor, trigger, trip, site: brand\.id,\s+\.\.\.\(refusedAsked\.length \? \{ refused: refusedAsked \} : \{\}\),\s+\.\.\.\(lang \? \{ lang \} : \{\}\),\s+device,\s+\.\.\.\(rowAt \? \{ place: 'form' as const \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+opens_field: true,\s+send_label: true,\s+\.\.\.\(leftAsked \? \{[\s\S]*?\} : \{\}\),\s+\.\.\.\(afterCard \? \{ after_card: true \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+visit: \{[\s\S]{0,260}?\},\s+\.\.\.\(share \? \{ gen3: gen3Payload\(share\) \} : \{\}\),\s+\.\.\.\(card \? \{ card \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+\.\.\.\(stream\?\.codes\.length \? \{ stream: stream\.codes \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+\.\.\.\(adsRecovery \? \{ recovery: ADS_RECOVERY_ASK \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+\}, trigger === 'gen3' \? GEN3_OFFER_TIMEOUT_MS : OFFER_TIMEOUT_MS, \(t\) => took\.push\(t\)\)/)
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
   assert.match(ask, /\.\.\.offerMeasures\(took\[0\]\),/)
 })
