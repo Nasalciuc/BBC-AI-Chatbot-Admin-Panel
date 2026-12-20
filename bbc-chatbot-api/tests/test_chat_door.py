@@ -405,6 +405,30 @@ def test_the_memory_of_used_tokens_is_bounded(monkeypatch):
     assert len(auth_routes._SSO_USED) <= 10
     assert auth_routes._sso_seen("t39") is True, "the newest are the ones kept"
     assert auth_routes._sso_seen("t0") is False
+    assert auth_routes.SSO_HEALTH["forgotten_live"] == 40 - len(auth_routes._SSO_USED), "each one counted"
+
+
+def test_live_tokens_under_the_bound_are_all_kept(monkeypatch):
+    monkeypatch.setattr(auth_routes, "_SSO_USED_MAX", 10)
+    for i in range(8):
+        auth_routes._sso_used(f"t{i}", time.time() + 600 + i)
+    assert len(auth_routes._SSO_USED) == 8 and auth_routes.SSO_HEALTH["forgotten_live"] == 0
+
+
+def test_every_live_token_forgotten_at_once_is_counted(monkeypatch):
+    for i in range(9):
+        auth_routes._sso_used(f"t{i}", time.time() + 600 + i)
+    monkeypatch.setattr(auth_routes, "_SSO_USED_MAX", 4)
+    auth_routes._sso_used("t9", time.time() + 900)
+    assert len(auth_routes._SSO_USED) == 4 and auth_routes.SSO_HEALTH["forgotten_live"] == 6
+
+
+def test_tokens_that_expired_are_dropped_without_being_counted(monkeypatch):
+    monkeypatch.setattr(auth_routes, "_SSO_USED_MAX", 10)
+    for i in range(8):
+        auth_routes._SSO_USED[f"old{i}"] = time.time() - 1
+    auth_routes._sso_used("new", time.time() + 600)
+    assert set(auth_routes._SSO_USED) == {"new"} and auth_routes.SSO_HEALTH["forgotten_live"] == 0
 
 
 def test_a_token_without_a_number_for_exp_is_kept_five_minutes():
@@ -504,4 +528,4 @@ async def test_health_names_the_door_and_the_gate():
         payload = await health_detail()
     assert payload["chat_door"] == {"channel_id_refused": 3, "ownerless": 0, "ownerless_refused": 0}
     assert payload["kb_gate"] == {"refused": 2}
-    assert {"replayed", "replay_refused"} <= set(payload["sso"])
+    assert {"replayed", "replay_refused", "forgotten_live"} <= set(payload["sso"])

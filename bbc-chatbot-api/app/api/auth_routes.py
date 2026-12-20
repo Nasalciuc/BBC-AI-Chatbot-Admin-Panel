@@ -354,7 +354,7 @@ class CrmExchangeRequest(BaseModel):
 # 9 Nov): one INFO line each buried everything else. Counted here, in
 # /health/detail → sso; only the refusals stay log lines.
 SSO_HEALTH = {"ok": 0, "token_refused": 0, "no_email": 0, "unknown_user": 0, "inactive": 0, "lookup_failed": 0,
-              "replayed": 0, "replay_refused": 0}
+              "replayed": 0, "replay_refused": 0, "forgotten_live": 0}
 
 # A CRM token that already opened a session, until it expires: its SHA-256 → its `exp`. A token read from a log, a
 # proxy or a browser's history opens one more session as long as it lives; here that second use is counted
@@ -383,8 +383,14 @@ def _sso_used(key: str, exp) -> None:
     if len(_SSO_USED) >= _SSO_USED_MAX // 2:
         for k in [k for k, until in _SSO_USED.items() if until <= now]:
             del _SSO_USED[k]
-        for k in sorted(_SSO_USED, key=_SSO_USED.get)[: max(0, len(_SSO_USED) - _SSO_USED_MAX + 1)]:
+        early = sorted(_SSO_USED, key=_SSO_USED.get)[: max(0, len(_SSO_USED) - _SSO_USED_MAX + 1)]
+        for k in early:
             del _SSO_USED[k]
+        if early:
+            # The memory is full of tokens still alive: the ones forgotten could be used again unseen. Counted, so
+            # the gap is known (the reviewer of #337); it takes _SSO_USED_MAX live sessions in one process.
+            SSO_HEALTH["forgotten_live"] += len(early)
+            logger.warning(f"CRM SSO exchange: {len(early)} used token(s) forgotten before they expired (memory full)")
     try:
         until = float(exp)
     except (TypeError, ValueError):  # noqa: silent — verify_crm_token required a numeric exp; five minutes if not
