@@ -40,6 +40,7 @@ ISSUER = "BBC Admin"
 
 MFA_HEALTH = {
     "unavailable": False,
+    "unreadable": 0,  # limited tokens that could not even be parsed (made to break the parser)
     "challenged": 0,
     "enroll_required": 0,
     "enrolled": 0,
@@ -203,9 +204,15 @@ def decode_limited(token: str, scopes: tuple[str, ...]) -> Optional[dict]:
         payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
     except jwt.InvalidTokenError:  # noqa: silent — an invalid limited token is a plain 401 for the caller
         return None
+    except Exception as e:
+        # A token made to break the parser (RecursionError in PyJWT's own JSON read) is an invalid one, not a 500.
+        # Counted apart: None is also "no token" and "an invalid one" (rule 7).
+        MFA_HEALTH["unreadable"] += 1
+        logger.warning(f"[mfa] a limited token could not be read ({type(e).__name__})")
+        return None
     return payload if payload.get("scope") in scopes else None
 
 
 def _reset_for_tests() -> None:
-    MFA_HEALTH.update(unavailable=False, challenged=0, enroll_required=0, enrolled=0,
+    MFA_HEALTH.update(unavailable=False, unreadable=0, challenged=0, enroll_required=0, enrolled=0,
                       passed=0, failed=0, recovery_used=0, new_place_alerts=0)

@@ -435,6 +435,8 @@ def main() -> int:
             "CRM_API_URL": fake, "CRM_CHAT_API_URL": f"{fake}/leads-api", "CRM_CHAT_API_KEY": "eval",
             "REDIS_URL": "", "QDRANT_URL": "", "POSTMARK_TOKEN": "", "LIVE_SERVICE_URL": "",
             "MESSENGER_GATEWAY_URL": "", "TURNSTILE_SECRET": "",
+            # The harness is an HTTP tool (python-httpx) on the chat's routes: the tool_client jail would refuse it.
+            "FAIL2BAN_ENFORCE": "false",
         })
         if args.model == "none":
             os.environ["ANTHROPIC_API_KEY"] = ""

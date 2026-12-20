@@ -83,6 +83,15 @@ def _handoff_writes_without_a_database():
 
 
 @pytest.fixture(autouse=True)
+def _fail2ban_in_the_shadow(monkeypatch):
+    """FAIL2BAN_ENFORCE is on by default since 19 Dec 2026, and the suite's HTTP client is an HTTP tool
+    (python-httpx): on the chat's and the login's routes the tool_client jail would refuse it. The suite runs the
+    jails in the shadow it was written in (evaluated, counted, nothing refused); the tests of enforcement turn it on
+    themselves, and tests/test_ban_guard.py checks that the default is on."""
+    monkeypatch.setenv("FAIL2BAN_ENFORCE", "false")
+
+
+@pytest.fixture(autouse=True)
 def _after_contact_words_as_before(monkeypatch):
     """The answer to a channel tap in its control arm's words ("Done, an agent will…"), as the suite has always
     read it: the question after the contact (card_buttons.after_contact_arm) is an A/B whose own tests set the
