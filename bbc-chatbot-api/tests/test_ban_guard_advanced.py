@@ -7,6 +7,7 @@ every ban, and nobody knew for two hours. Here: the probe jail, the fake browser
 offender, the attack alarm, and the store that goes on answering when Redis does not.
 """
 
+import asyncio
 import os
 import sys
 import time
@@ -771,7 +772,9 @@ class LostClaim(LiveRedis):
 async def test_a_claim_known_lost_is_never_claimed_here_when_its_length_cannot_be_read():
     store = ban_store.BanStore(LostClaim())
     assert await store.ban(IP, "scan", HOUR) == (0, False)
-    assert IP not in store._mem and ban_store.STORE_HEALTH["memory_answers"] == 0
+    assert ban_store.STORE_HEALTH["memory_answers"] == 0
+    assert 0 < store._mem[IP] - time.time() <= 60, "held a minute here, not the hour this call asked for"
+    assert IP not in store._local and IP not in store._counts
     assert ban_store.STORE_HEALTH["redis_failures"] == 1, "the failed read is counted; nothing answered in its place"
 
 
@@ -1158,3 +1161,160 @@ async def test_a_read_older_than_an_unban_is_not_kept_in_this_process():
     store = redis.store = ban_store.BanStore(redis)
     await store.is_banned(IP)
     assert IP not in store._mem, "or an outage would bring the lifted ban back"
+
+
+# ── the third control of #338 (20 Dec 2026) ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_under_attack_two_planted_404s_and_one_of_the_visitor_s_own_are_not_a_scanner_s_three(monkeypatch):
+    on(monkeypatch)
+    ban_guard._ATTACK["until"] = time.monotonic() + 600
+    mw, _ = guard(404)
+    await ask(mw, "/api/nope0", headers=CROSS_SITE)
+    await ask(mw, "/api/nope1", headers=CROSS_SITE)
+    await ask(mw, "/api/nope2", headers=BROWSER)
+    assert "scan" not in HEALTH["by_jail"] and await left() == 0
+    await ask(mw, "/api/nope3", headers=BROWSER)
+    assert "scan" not in HEALTH["by_jail"], "two of their own"
+    await ask(mw, "/api/nope4", headers=BROWSER)
+    assert HEALTH["by_jail"]["scan"] == 1 and HOUR < await left() <= DAY, "three of their own, under attack: a day"
+
+
+@pytest.mark.asyncio
+async def test_under_attack_the_scan_s_own_five_reached_mostly_by_planted_requests_is_an_hour(monkeypatch):
+    on(monkeypatch)
+    ban_guard._ATTACK["until"] = time.monotonic() + 600
+    mw, _ = guard(404)
+    for i in range(4):
+        await ask(mw, f"/api/nope{i}", headers=CROSS_SITE)
+    await ask(mw, "/api/nope4", headers=BROWSER)
+    assert HEALTH["by_jail"]["scan"] == 1 and 0 < await left() <= HOUR
+
+
+@pytest.mark.asyncio
+async def test_the_visitor_s_own_404s_are_not_counted_apart_while_nothing_enforces_them(monkeypatch):
+    mw, _ = guard(404)                                     # the shadow
+    await ask(mw, "/api/nope0", headers=BROWSER)
+    assert f"scan:{IP}" in ban_store.get_store()._strikes and f"scan-own:{IP}" not in ban_store.get_store()._strikes
+
+
+class OneSetWaits(LiveRedis):
+    """Two calls ban the same address at once: the first one's SET waits at Redis (then succeeds, or fails when
+    `first_fails`), the second one's fails at once."""
+
+    def __init__(self, first_fails):
+        super().__init__()
+        self.first_fails, self.sets, self.go = first_fails, 0, asyncio.Event()
+
+    async def set(self, key, value, nx=False, ex=None):
+        self.sets += 1
+        if self.sets > 1:
+            raise ConnectionError("reply lost")
+        await self.go.wait()
+        if self.first_fails:
+            raise ConnectionError("down")
+        return await super().set(key, value, nx=nx, ex=ex)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_fails", [False, True])
+async def test_a_ban_whose_set_fails_is_not_claimed_here_while_a_parallel_call_is_at_redis(first_fails):
+    redis = OneSetWaits(first_fails)
+    store = ban_store.BanStore(redis)
+    first = asyncio.ensure_future(store.ban(IP, "scan", HOUR))
+    await asyncio.sleep(0)                                 # the first is at its SET
+    assert await store.ban(IP, "scan", HOUR) == (HOUR, False), "the ban is the first call's to record"
+    assert IP not in store._local
+    redis.go.set()
+    assert await first == (HOUR, True), "claimed once: in Redis, or here when its SET failed too"
+    assert store._claiming == {} and (IP in store._local) is first_fails
+    assert ban_store.STORE_HEALTH["memory_answers"] == (1 if first_fails else 0)
+    assert ban_store.STORE_HEALTH["redis_failures"] == (2 if first_fails else 1), "each failed SET is counted"
+
+
+@pytest.mark.asyncio
+async def test_a_ban_another_request_holds_is_held_here_no_longer_than_this_call_asked():
+    store = ban_store.BanStore(LostClaim())
+    assert await store.ban(IP, "scan", 20) == (0, False)
+    assert 0 < store._mem[IP] - time.time() <= 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days,third", [(29, WEEK), (31, HOUR)])
+async def test_the_repeat_count_kept_here_lapses_after_thirty_days_like_redis_s(days, third):
+    store = ban_store.BanStore()
+    for _ in range(2):
+        await store.ban(IP, "scan", HOUR, escalate=True)
+        store._mem.pop(IP)
+    store._counts_at[IP] = time.time() - days * DAY        # the second ban was that long ago
+    assert await store.ban(IP, "scan", HOUR, escalate=True) == (third, True)
+
+
+@pytest.mark.asyncio
+async def test_a_lapsed_count_kept_here_does_not_outvote_redis_s_fresh_one():
+    redis = LiveRedis()
+    store = ban_store.BanStore(redis)
+    store._counts[IP], store._counts_at[IP] = 4, time.time() - 31 * DAY
+    assert await store.ban(IP, "scan", HOUR) == (HOUR, True)
+    assert store._counts[IP] == 1 and time.time() - store._counts_at[IP] < 5
+
+
+@pytest.mark.asyncio
+async def test_the_times_of_the_repeat_counts_stay_bounded_with_them(monkeypatch):
+    monkeypatch.setattr(ban_store, "_MEM_MAX", 20)
+    store = ban_store.BanStore()
+    for i in range(60):
+        await store.ban(f"198.51.100.{i}", "scan", HOUR)
+    assert len(store._counts) <= 20 and len(store._counts_at) <= 21
+    assert set(store._counts) <= set(store._counts_at)
+
+
+@pytest.mark.asyncio
+async def test_three_of_the_address_s_own_404s_are_no_scan_outside_an_attack_period(monkeypatch):
+    on(monkeypatch)
+    mw, _ = guard(404)
+    for i in range(4):
+        await ask(mw, f"/api/nope{i}", headers=BROWSER)
+    assert "scan" not in HEALTH["by_jail"] and await left() == 0, "the lower limit is the attack period's alone"
+
+
+class TwoSetsWait(LiveRedis):
+    """The first two SETs wait at Redis, each for its own go; every later one fails at once."""
+
+    def __init__(self):
+        super().__init__()
+        self.sets, self.go = 0, [asyncio.Event(), asyncio.Event()]
+
+    async def set(self, key, value, nx=False, ex=None):
+        self.sets += 1
+        if self.sets > 2:
+            raise ConnectionError("reply lost")
+        await self.go[self.sets - 1].wait()
+        return await super().set(key, value, nx=nx, ex=ex)
+
+
+@pytest.mark.asyncio
+async def test_one_parallel_call_returning_leaves_the_other_s_mark_in_place():
+    redis = TwoSetsWait()
+    store = ban_store.BanStore(redis)
+    first = asyncio.ensure_future(store.ban(IP, "scan", HOUR))
+    second = asyncio.ensure_future(store.ban(IP, "scan", HOUR))
+    await asyncio.sleep(0)                                 # both are at their SET
+    redis.go[0].set()
+    assert await first == (HOUR, True)
+    redis.keys.pop(f"ban:{IP}")                            # (so that the second, too, could still claim)
+    store._mem.pop(IP)
+    assert await store.ban(IP, "scan", HOUR) == (HOUR, False), "the second is still at Redis: not claimed here"
+    assert IP not in store._local
+    redis.go[1].set()
+    await second
+    assert store._claiming == {}
+
+
+@pytest.mark.asyncio
+async def test_a_count_grown_here_during_an_outage_is_not_lowered_by_redis_s_smaller_one():
+    store = ban_store.BanStore(LiveRedis())
+    store._counts[IP], store._counts_at[IP] = 3, time.time() - DAY     # three bans, two of them only Redis missed
+    await store.ban(IP, "scan", HOUR)                      # Redis counts its first
+    assert store._counts[IP] == 3

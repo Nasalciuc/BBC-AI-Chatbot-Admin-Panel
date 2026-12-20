@@ -819,8 +819,14 @@ class BanGuardMiddleware:
     async def _scan_strike(self, ctx: dict) -> None:
         store, ip = ctx["store"], ctx["ip"]
         n = await store.strike(f"scan:{ip}", _SCAN_WINDOW)
-        hot = under_attack() and not ctx.get("poisoned")
-        if n >= (_SCAN_THRESHOLD_ATTACK if hot else _SCAN_THRESHOLD):
+        # The attack period's lower limit counts only the 404s the address asked for itself: two a foreign page
+        # planted and one of the visitor's own are not a scanner's three (the reviewer of #338). The scan's own
+        # five counts them all, as before.
+        hot = False
+        if advanced_enforced() and not ctx.get("poisoned"):
+            own = await store.strike(f"scan-own:{ip}", _SCAN_WINDOW)
+            hot = under_attack() and own >= _SCAN_THRESHOLD_ATTACK
+        if hot or n >= _SCAN_THRESHOLD:
             # An HTTP tool's scan is a day; a browser's (a stale link, a bot that renders) an hour. Under attack,
             # a day.
             day = ctx.get("tool") or hot

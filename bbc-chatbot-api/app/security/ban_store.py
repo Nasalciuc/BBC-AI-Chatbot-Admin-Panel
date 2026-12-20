@@ -30,6 +30,9 @@ _RECIDIVE_WEEK_AT = 3
 _RECIDIVE_MONTH_AT = 5
 # Bans and counters kept in this process: past this many keys the expired go, then the oldest.
 _MEM_MAX = 50_000
+# A ban another request holds whose time left could not be read: kept here this long at most, so the address stays
+# refused if Redis goes on failing, and not for the length THIS call asked for (the holder's may be far shorter).
+_PROVISIONAL_HOLD = 60
 _store: Optional["BanStore"] = None
 
 # /health/detail → fail2ban.store. redis_failures: calls Redis did not answer; memory_answers: answers given from
@@ -53,6 +56,8 @@ class BanStore:
         self._redis = redis_client
         self._mem: dict[str, float] = {}      # ip -> expires_at (epoch)
         self._counts: dict[str, int] = {}     # ip -> ban count (memory mode)
+        self._counts_at: dict[str, float] = {}  # ip -> when that count last grew (it lapses after 30 days, as Redis's)
+        self._claiming: dict[str, int] = {}   # ip -> ban() calls now between their SET to Redis and their return
         self._strikes: dict[str, list[float]] = {}  # key -> hit times (memory mode)
         self._auth_emails: dict[str, dict[str, float]] = {}  # ip -> {email: last seen}
         self._distinct: dict[str, dict[str, float]] = {}     # key -> {member: last seen}
@@ -103,6 +108,21 @@ class BanStore:
     def _lifted_since(self, ip: str, started: Optional[int]) -> bool:
         """Was the address unbanned (or may it have been: the floor) after the call that noted `started` began?"""
         return started is not None and started < max(self._unbans.get(ip, 0), self._unban_floor)
+
+    def _count_so_far(self, ip: str, now: float) -> int:
+        """The repeat count kept here, or 0 once its last ban is older than the 30 days Redis keeps bancount: for."""
+        if ip in self._counts and now - self._counts_at.get(ip, 0) > _MONTH:
+            self._counts.pop(ip, None)
+            self._counts_at.pop(ip, None)
+        return self._counts.get(ip, 0)
+
+    def _count(self, ip: str, n: int, now: float) -> None:
+        """Keep the address's repeat count and when it grew."""
+        self._room(self._counts, ip, lambda k, v: self._counts_at.get(k, 0) + _MONTH)
+        self._counts[ip] = n
+        self._counts_at[ip] = now
+        if len(self._counts_at) > _MEM_MAX:
+            self._counts_at = {k: t for k, t in self._counts_at.items() if k in self._counts}
 
     def _remember(self, ip: str, seconds: int, started: Optional[int] = None) -> None:
         """Keep a ban Redis holds in this process too. `started`: what _started() said when the call that learned
@@ -167,55 +187,75 @@ class BanStore:
         in this process too (is_banned reads it there while Redis is down)."""
         if not ip:
             return 0, False
-        if self._redis is not None:
-            unbans = self._started()
-            try:
-                claimed = await self._redis.set(f"ban:{ip}", jail, nx=True, ex=max(1, int(seconds)))
-            except Exception as e:
-                logger.debug(f"[ban-store] ban: Redis failed: {type(e).__name__}")
-                self._redis_failed("ban", e)
-                return self._ban_here(ip, seconds, escalate, repeat, unbans)
-            if not claimed:
-                # Another request holds it: that is known, whatever the next read does. Never claimed here.
-                try:
-                    ttl = max(0, int(await self._redis.ttl(f"ban:{ip}") or 0))
-                except Exception as e:
-                    STORE_HEALTH["redis_failures"] += 1   # no answer from this process stands in for it
-                    logger.warning(f"[ban-store] a ban another request holds: its length unreadable "
-                                   f"({type(e).__name__})")
-                    return 0, False
-                if ttl:
-                    self._remember(ip, ttl, unbans)
-                return ttl, False
-            if not repeat:
-                self._remember(ip, seconds, unbans)
-                return int(seconds), True
-            try:
-                n = await self._redis.incr(f"bancount:{ip}")
-                # Kept here too: a ban made during a later outage counts on from it (the repeat offender's week).
-                self._room(self._counts, ip, lambda k, v: float("inf"))
-                self._counts[ip] = max(self._counts.get(ip, 0), int(n))
-                await self._redis.expire(f"bancount:{ip}", 30 * 24 * 3600)
-                eff = ban_length(seconds, int(n), escalate)
-                if eff != seconds:
-                    await self._redis.expire(f"ban:{ip}", eff)
-                self._remember(ip, eff, unbans)
-                return eff, True
-            except Exception as e:
+        if self._redis is None:
+            return self._ban_here(ip, seconds, escalate, repeat)
+        # Marked for as long as this call is between its SET and its return: a parallel call whose own SET fails
+        # must not claim the ban here while this one may already hold it in Redis (two rows for one ban).
+        self._claiming[ip] = self._claiming.get(ip, 0) + 1
+        try:
+            return await self._ban_in_redis(ip, jail, seconds, escalate, repeat)
+        finally:
+            left = self._claiming.get(ip, 1) - 1
+            if left > 0:
+                self._claiming[ip] = left
+            else:
+                self._claiming.pop(ip, None)
+
+    async def _ban_in_redis(self, ip: str, jail: str, seconds: int, escalate: bool, repeat: bool) -> tuple[int, bool]:
+        unbans = self._started()
+        try:
+            claimed = await self._redis.set(f"ban:{ip}", jail, nx=True, ex=max(1, int(seconds)))
+        except Exception as e:
+            if self._claiming.get(ip, 0) > 1:
+                # Another call for this address is at Redis right now and may hold the claim: the ban is its to
+                # record. If it fails too it is alone by then (this one has returned) and claims here, once.
                 STORE_HEALTH["redis_failures"] += 1
-                logger.warning(f"[ban-store] ban set, repeat count or length not confirmed: {type(e).__name__}")
-                try:
-                    ttl = int(await self._redis.ttl(f"ban:{ip}") or 0)
-                except Exception as e2:
-                    # The length is then this process's own answer: counted as one.
-                    STORE_HEALTH["redis_failures"] += 1
-                    STORE_HEALTH["memory_answers"] += 1
-                    logger.warning(f"[ban-store] ban length unreadable, base length recorded: {type(e2).__name__}")
-                    ttl = 0
-                eff = ttl if ttl > 0 else int(seconds)
-                self._remember(ip, eff, unbans)
-                return eff, True
-        return self._ban_here(ip, seconds, escalate, repeat)
+                logger.debug(f"[ban-store] ban: Redis failed ({type(e).__name__}); a parallel call has the claim")
+                return int(seconds), False
+            logger.debug(f"[ban-store] ban: Redis failed: {type(e).__name__}")
+            self._redis_failed("ban", e)
+            return self._ban_here(ip, seconds, escalate, repeat, unbans)
+        if not claimed:
+            # Another request holds it: that is known, whatever the next read does. Never claimed here.
+            try:
+                ttl = max(0, int(await self._redis.ttl(f"ban:{ip}") or 0))
+            except Exception as e:
+                STORE_HEALTH["redis_failures"] += 1   # no answer from this process stands in for it
+                logger.warning(f"[ban-store] a ban another request holds: its length unreadable "
+                               f"({type(e).__name__})")
+                self._remember(ip, min(max(1, int(seconds)), _PROVISIONAL_HOLD), unbans)
+                return 0, False
+            if ttl:
+                self._remember(ip, ttl, unbans)
+            return ttl, False
+        if not repeat:
+            self._remember(ip, seconds, unbans)
+            return int(seconds), True
+        try:
+            n = await self._redis.incr(f"bancount:{ip}")
+            # Kept here too: a ban made during a later outage counts on from it (the repeat offender's week).
+            now = time.time()
+            self._count(ip, max(self._count_so_far(ip, now), int(n)), now)
+            await self._redis.expire(f"bancount:{ip}", 30 * 24 * 3600)
+            eff = ban_length(seconds, int(n), escalate)
+            if eff != seconds:
+                await self._redis.expire(f"ban:{ip}", eff)
+            self._remember(ip, eff, unbans)
+            return eff, True
+        except Exception as e:
+            STORE_HEALTH["redis_failures"] += 1
+            logger.warning(f"[ban-store] ban set, repeat count or length not confirmed: {type(e).__name__}")
+            try:
+                ttl = int(await self._redis.ttl(f"ban:{ip}") or 0)
+            except Exception as e2:
+                # The length is then this process's own answer: counted as one.
+                STORE_HEALTH["redis_failures"] += 1
+                STORE_HEALTH["memory_answers"] += 1
+                logger.warning(f"[ban-store] ban length unreadable, base length recorded: {type(e2).__name__}")
+                ttl = 0
+            eff = ttl if ttl > 0 else int(seconds)
+            self._remember(ip, eff, unbans)
+            return eff, True
 
     def _ban_here(self, ip: str, seconds: int, escalate: bool, repeat: bool = True,
                   started: Optional[int] = None) -> tuple[int, bool]:
@@ -231,9 +271,8 @@ class BanStore:
         if exp is not None and exp > now:
             return int(exp - now), False
         if repeat:
-            self._room(self._counts, ip, lambda k, v: float("inf"))
-            n = self._counts.get(ip, 0) + 1
-            self._counts[ip] = n
+            n = self._count_so_far(ip, now) + 1
+            self._count(ip, n, now)
             eff = ban_length(seconds, n, escalate)
         else:
             eff = int(seconds)
