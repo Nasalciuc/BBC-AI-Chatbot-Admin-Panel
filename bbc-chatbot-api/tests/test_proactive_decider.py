@@ -72,7 +72,8 @@ def _switches(monkeypatch):
     for k in ("PROACTIVE_ENABLED", "PROACTIVE_PERCENT", "PROACTIVE_TRIGGERS", "FORM_LEFT_TEST", "PROACTIVE_DECIDER",
               "PROACTIVE_DECIDER_TIMEOUT_MS", "PROACTIVE_DECIDER_DEEP_TIMEOUT_MS", "PROACTIVE_DECIDER_DAILY_MAX",
               "PROACTIVE_DECIDER_MODEL", "PROACTIVE_DECIDER_FAST_MODEL", "PROACTIVE_DECIDER_EXPLORE",
-              "PROACTIVE_DECIDER_PERCENT", "PROACTIVE_DECIDER_DAILY_USD", "PROACTIVE_DECIDER_IP_DAILY_MAX"):
+              "PROACTIVE_DECIDER_PERCENT", "PROACTIVE_DECIDER_DAILY_USD", "PROACTIVE_DECIDER_IP_DAILY_MAX",
+              "PROACTIVE_DECIDER_SHADOW_WAIT_MS"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("PROACTIVE_ENABLED", "true")
     monkeypatch.setenv("PROACTIVE_PERCENT", "100")
@@ -1170,3 +1171,116 @@ async def test_a_card_moment_keeps_the_flags_short_wait(monkeypatch):
     with patch("app.ai.llm.call", _model(_answer("never", "low_interest"), delay=0.05)):
         in_time = await _offer(_req("kayak", visitor_id="visitor-another-09"))
     assert in_time["show"] is False and in_time["arm"] == decider.DECIDER_NEVER
+
+
+# --- the shadow's own wait (owner, 20 Dec 2026: no card moment's answer came within 1.5 s in the first shadow) -------
+
+def _plan_steps(vid=VID):
+    async def read():
+        return (await proactive_plan.read(vid))["steps"]
+    return read()
+
+
+@pytest.mark.asyncio
+async def test_a_shadow_ask_waits_past_the_moments_wait_in_on_and_says_it_came_late(monkeypatch, caplog):
+    """Nobody waits on a shadow ask: it gets PROACTIVE_DECIDER_SHADOW_WAIT_MS, and a word after the moment's wait in
+    "on" is logged and counted as late. The plan keeps what "on" would have kept (the rules' step), so the visit's
+    next moment asks Claude again instead of reading a never "on" would not have had."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "shadow")
+    monkeypatch.setenv("PROACTIVE_DECIDER_TIMEOUT_MS", "200")
+    monkeypatch.setenv("PROACTIVE_DECIDER_SHADOW_WAIT_MS", "1000")
+    call = _model(_answer("never", "low_interest"), delay=0.35)
+    with patch("app.ai.llm.call", call), caplog.at_level("INFO"):
+        out = await _offer(_req("kayak"))
+    assert out["show"] is True and "decider" not in out  # the rules' card, as while off
+    assert len(call.seen) == 1 and decider.DECIDER_HEALTH["timeout"] == 0
+    assert decider.DECIDER_HEALTH["shadow_late_fast"] == 1 and decider.DECIDER_HEALTH["shadow_fit_fast"] == 0
+    assert decider.DECIDER_HEALTH["shadow_showed_never"] == 1
+    assert "said=never why=low_interest by=claude fail=- model=haiku" in caplog.text
+    assert "fit=no budget_ms=200" in caplog.text
+    steps = await _plan_steps()
+    assert [(s["moment"], s["by"], s.get("action")) for s in steps] == [("kayak", "rules", None)]
+    # the visit's next moment: no never in its plan, so Claude is asked again
+    with patch("app.ai.llm.call", call):
+        await _offer(_req("reader"))
+    assert len(call.seen) == 2 and decider.DECIDER_HEALTH["plan_never"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_shadow_word_within_the_moments_wait_in_on_fits_and_is_kept(monkeypatch, caplog):
+    """The branch not taken: a word within the moment's wait in "on" fits, and the plan keeps it as "on" would."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "shadow")
+    monkeypatch.setenv("PROACTIVE_DECIDER_TIMEOUT_MS", "500")
+    monkeypatch.setenv("PROACTIVE_DECIDER_SHADOW_WAIT_MS", "1000")
+    call = _model(_answer("never", "low_interest"), delay=0.05)
+    with patch("app.ai.llm.call", call), caplog.at_level("INFO"):
+        await _offer(_req("kayak"))
+        await _offer(_req("reader"))
+    assert decider.DECIDER_HEALTH["shadow_fit_fast"] == 1 and decider.DECIDER_HEALTH["shadow_late_fast"] == 0
+    assert "fit=yes budget_ms=500" in caplog.text
+    steps = await _plan_steps()
+    assert [(s["moment"], s["by"], s.get("action")) for s in steps][0] == ("kayak", "claude", "never")
+    # the next moment reads the never: no second call, and no fit to say (no call)
+    assert len(call.seen) == 1 and decider.DECIDER_HEALTH["plan_never"] == 1
+    assert "moment=reader cell=" in caplog.text and "by=plan fail=- model=- ms=" in caplog.text
+    assert caplog.text.count("fit=-") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_shadow_ask_past_its_own_wait_is_a_timeout_and_late(monkeypatch, caplog):
+    """A model slower than the shadow's own wait: cut off, recorded as a timeout (counted, and in the ledger at most
+    what it can cost, as before), and late at its model: it would not have come in "on" either. The deep model's
+    gen3 moments are counted apart from the card moments'."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "shadow")
+    monkeypatch.setenv("PROACTIVE_DECIDER_DEEP_TIMEOUT_MS", "1000")
+    monkeypatch.setenv("PROACTIVE_DECIDER_SHADOW_WAIT_MS", "1000")
+    with patch("app.ai.llm.call", _model(_answer("now"), delay=1.3)), caplog.at_level("INFO"):
+        out = await _offer(_req("gen3", card="kayak"))
+    assert out["arm"] == decider.DECIDER_SHADOW
+    assert decider.DECIDER_HEALTH["timeout"] == 1 and decider.DECIDER_HEALTH["shadow_late_deep"] == 1
+    assert decider.DECIDER_HEALTH["shadow_late_fast"] == 0 and decider.DECIDER_HEALTH["shadow_held_none"] == 1
+    assert "by=rules fail=timeout model=sonnet" in caplog.text and "fit=no budget_ms=1000" in caplog.text
+    assert [r["status"] for r in ledger._drain(10)] == ["timeout"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model, fail", [
+    (dict(error=RuntimeError("overloaded")), "error"),
+    (dict(result=_answer(None, None, "I think now is good")), "bad_output"),
+])
+async def test_a_shadow_ask_that_fails_otherwise_says_nothing_of_its_time(monkeypatch, caplog, model, fail):
+    """An error or an answer that names no word: the rules', counted as before, and neither fit nor late."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "shadow")
+    with patch("app.ai.llm.call", _model(**model)), caplog.at_level("INFO"):
+        await _offer(_req("kayak"))
+    assert decider.DECIDER_HEALTH[fail] == 1
+    assert all(decider.DECIDER_HEALTH[f"shadow_{c}_{k}"] == 0 for c in ("fit", "late") for k in ("fast", "deep"))
+    assert f"fail={fail}" in caplog.text and "fit=- budget_ms=1500" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_on_keeps_the_moments_own_wait_whatever_the_shadows_is(monkeypatch):
+    """The shadow's wait is the shadow's alone: in "on" a word after the moment's wait is a timeout, the rules decide,
+    and nothing is counted as fit or late."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    monkeypatch.setenv("PROACTIVE_DECIDER_TIMEOUT_MS", "200")
+    monkeypatch.setenv("PROACTIVE_DECIDER_SHADOW_WAIT_MS", "5000")
+    with patch("app.ai.llm.call", _model(_answer("never", "low_interest"), delay=0.35)):
+        out = await _offer(_req("kayak"))
+    assert out["show"] is True and out["decider"]["fail"] == "timeout" and out["decider"]["by"] == "rules"
+    assert "late" not in out["decider"] and "budget_ms" not in out["decider"]
+    assert all(decider.DECIDER_HEALTH[f"shadow_{c}_{k}"] == 0 for c in ("fit", "late") for k in ("fast", "deep"))
+    d = await decider.decide(_visit("kayak", visitor_id="visitor-direct-0001"))
+    assert (d.budget_ms, d.late) == (None, False) and d.as_in_on() is d
+
+
+def test_the_shadows_wait_is_its_flag_and_never_less_than_the_moments_in_on(monkeypatch, caplog):
+    assert decider._shadow_wait_s(False) == decider.DEFAULT_SHADOW_WAIT_MS / 1000
+    monkeypatch.setenv("PROACTIVE_DECIDER_SHADOW_WAIT_MS", "99999")
+    assert decider._shadow_wait_s(False) == decider.MAX_SHADOW_WAIT_MS / 1000
+    monkeypatch.setenv("PROACTIVE_DECIDER_SHADOW_WAIT_MS", "1")
+    # under the deep model's own wait in "on" (6 s): the shadow waits that long at least
+    assert decider._shadow_wait_s(False) == 1.5 and decider._shadow_wait_s(True) == 6.0
+    monkeypatch.setenv("PROACTIVE_DECIDER_SHADOW_WAIT_MS", "soon")
+    assert decider._shadow_wait_s(False) == decider.DEFAULT_SHADOW_WAIT_MS / 1000
+    assert "keeping default" in caplog.text  # said by app.flags
