@@ -1730,9 +1730,13 @@ async def test_a_take_back_that_ends_late_does_not_forget_a_later_overtaken_clai
     reading = asyncio.ensure_future(store.is_banned(IP))   # takes A back … and waits at Redis
     await asyncio.sleep(0)
     store._overtaken[IP] = ("scan:claim-b", time.time() + HOUR)   # meanwhile: an unban, and claim B overtaken
+    redis.keys[f"ban:{IP}"], redis.values[f"ban:{IP}"] = HOUR, "scan:claim-b"   # … and B is under the key
+    answered = ban_store.STORE_HEALTH["memory_answers"]
     redis.go.set()
     await reading
     assert store._overtaken[IP][0] == "scan:claim-b", "B is still in Redis: its record stays"
+    assert reading.result() is False and IP not in store._mem, "and what Redis shows under the key is not believed"
+    assert ban_store.STORE_HEALTH["memory_answers"] == answered + 1, "this process answered, and that is counted"
 
 
 @pytest.mark.asyncio
@@ -1758,3 +1762,58 @@ async def test_a_ban_while_an_overtaken_claim_cannot_be_taken_back_is_made_here_
     assert await store.is_banned(IP) is True
     assert await store.unban(IP) is True                   # the operator lifts it: nothing brings it back
     assert await store.is_banned(IP) is False and IP not in store._mem
+
+
+# ── the eighth control of #338 (20 Dec 2026) ──────────────────────
+
+
+class LengthNotSet(LiveRedis):
+    """The ban is claimed and counted, but the EXPIRE that would lengthen it fails (the count's own EXPIRE works)."""
+
+    async def expire(self, key, seconds):
+        if key.startswith("ban:"):
+            raise ConnectionError("reply lost")
+        return True
+
+
+@pytest.mark.asyncio
+async def test_a_repeat_offender_s_longer_ban_holds_here_when_redis_kept_the_base_length():
+    redis = LengthNotSet()
+    redis.keys[f"bancount:{IP}"] = 2                       # two bans within the month
+    store = ban_store.BanStore(redis)
+    assert await store.ban(IP, "scan", HOUR, escalate=True) == (WEEK, True), "the third: a week, recorded as one"
+    assert redis.keys[f"ban:{IP}"] == HOUR and WEEK - 60 < store._mem[IP] - time.time() <= WEEK
+    assert await store.is_banned(IP) is True
+    redis.keys.pop(f"ban:{IP}")                            # an hour on: Redis's key ran out
+    assert await store.is_banned(IP) is True, "the week still holds here"
+    assert await store.unban(IP) is True and await store.is_banned(IP) is False
+
+
+@pytest.mark.asyncio
+async def test_a_first_ban_whose_count_could_not_be_kept_is_the_base_length_and_redis_s_to_end():
+    redis = LengthNotSet()
+    store = ban_store.BanStore(redis)
+    redis.keys[f"bancount:{IP}"] = 0
+    assert await store.ban(IP, "scan", HOUR, escalate=True) == (HOUR, True)
+    assert IP not in store._local, "nothing longer here than in Redis: Redis's 'gone' ends it"
+
+
+class UnbannedWhileLengthening(LiveRedis):
+    """The EXPIRE that would lengthen the ban fails, and meanwhile the address was unbanned."""
+
+    store = None
+
+    async def expire(self, key, seconds):
+        if key.startswith("ban:"):
+            assert await self.store.unban(IP) is True
+            raise ConnectionError("reply lost")
+        return True
+
+
+@pytest.mark.asyncio
+async def test_a_longer_length_that_could_not_be_set_is_not_kept_here_once_the_address_was_unbanned():
+    redis = UnbannedWhileLengthening()
+    redis.keys[f"bancount:{IP}"] = 2
+    store = redis.store = ban_store.BanStore(redis)
+    await store.ban(IP, "scan", HOUR, escalate=True)
+    assert IP not in store._local and IP not in store._mem and await store.is_banned(IP) is False

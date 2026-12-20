@@ -168,17 +168,24 @@ class BanStore:
             return False
         if self._redis is not None:
             unbans = self._started()
+            ttl = None
             try:
                 if ip in self._overtaken:
                     await self._take_back(ip)
-                # The time left, not just "is it there": a ban this process never set (made before a restart, or
-                # by a ban's late reply) is learned here, so it still holds if Redis fails later. -2: no such key.
-                ttl = int(await self._redis.ttl(f"ban:{ip}") or 0)
+                # Still an overtaken claim on record (another one came while the take-back waited): what Redis
+                # shows under the key may be that lifted claim, so Redis is not read; this process answers.
+                if ip not in self._overtaken:
+                    # The time left, not just "is it there": a ban this process never set (made before a restart,
+                    # or by a ban's late reply) is learned here, so it still holds if Redis fails later. -2: no
+                    # such key.
+                    ttl = int(await self._redis.ttl(f"ban:{ip}") or 0)
             except Exception as e:
                 logger.debug(f"[ban-store] is_banned: Redis failed: {type(e).__name__}")
                 self._redis_failed("is_banned", e)
             else:
-                if ttl == -2:
+                if ttl is None:
+                    STORE_HEALTH["memory_answers"] += 1
+                elif ttl == -2:
                     if ip not in self._local:
                         self._mem.pop(ip, None)   # Redis says it is gone (expired, or lifted elsewhere)
                         self._provisional.discard(ip)
@@ -316,6 +323,7 @@ class BanStore:
         if not repeat:
             self._remember(ip, seconds, unbans)
             return int(seconds), True
+        wanted = 0   # the length this ban should have, once its count is known
         try:
             n = await self._redis.incr(f"bancount:{ip}")
             # Kept here too: a ban made during a later outage counts on from it (the repeat offender's week).
@@ -325,7 +333,7 @@ class BanStore:
             n = max(self._count_so_far(ip, now) + 1, int(n))
             self._count(ip, n, now)
             await self._redis.expire(f"bancount:{ip}", 30 * 24 * 3600)
-            eff = ban_length(seconds, n, escalate)
+            eff = wanted = ban_length(seconds, n, escalate)
             if eff != seconds:
                 await self._redis.expire(f"ban:{ip}", eff)
             self._remember(ip, eff, unbans)
@@ -342,6 +350,12 @@ class BanStore:
                 logger.warning(f"[ban-store] ban length unreadable, base length recorded: {type(e2).__name__}")
                 ttl = 0
             eff = ttl if ttl > 0 else int(seconds)
+            if wanted > eff and not self._lifted_since(ip, unbans):
+                # The count was taken and the longer length worked out, but Redis kept the base one (the EXPIRE
+                # failed). The longer one holds in this process, past the end of Redis's key: marked like a ban
+                # claimed here, so that Redis's "gone" after the base length does not lift it.
+                eff = wanted
+                self._mark_local(ip)
             self._remember(ip, eff, unbans)
             return eff, True
 
@@ -388,12 +402,16 @@ class BanStore:
         self._room(self._mem, ip, lambda k, until: until)
         self._mem[ip] = now + eff
         if self._redis is not None:
-            if len(self._local) >= _MEM_MAX:
-                # Only the marks of bans that left the memory go: a live one keeps its mark, or Redis coming back
-                # ("no such key": it never had it) would lift it before its time.
-                self._local.intersection_update(self._mem)
-            self._local.add(ip)
+            self._mark_local(ip)
         return eff, True
+
+    def _mark_local(self, ip: str) -> None:
+        """The ban's time in this process is not Redis's to end (claimed here, or longer here than Redis kept)."""
+        if len(self._local) >= _MEM_MAX:
+            # Only the marks of bans that left the memory go: a live one keeps its mark, or Redis coming back
+            # ("no such key": it never had it) would lift it before its time.
+            self._local.intersection_update(self._mem)
+        self._local.add(ip)
 
     async def strike(self, key: str, window: int) -> int:
         """Count one strike for key inside a sliding-ish fixed window; returns

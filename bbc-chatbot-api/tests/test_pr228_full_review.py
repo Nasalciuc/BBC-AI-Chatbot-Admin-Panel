@@ -149,8 +149,11 @@ async def test_a_lost_reply_after_the_claim_records_the_length_redis_reads_back(
     _guard, ban_store, _rows, _alert = _bans
     # incr says 2: the doubled length (7200 s) was applied, its reply lost.
     assert await ban_store.BanStore(redis_client=_LostReply()).ban("5.5.5.5", "honeypot", 3600) == (7200, True)
-    # Nothing to read back either: the base length, still created.
-    assert await ban_store.BanStore(redis_client=_LostReply(ttl_fails=True)).ban("5.5.5.6", "honeypot", 3600) == (3600, True)
+    # Nothing to read back either: the length its count gives (the second ban: doubled), held in this process
+    # whatever Redis kept (20 Dec 2026: the base length here cut a repeat offender's ban short), still created.
+    store = ban_store.BanStore(redis_client=_LostReply(ttl_fails=True))
+    assert await store.ban("5.5.5.6", "honeypot", 3600) == (7200, True)
+    assert "5.5.5.6" in store._local
 
 
 @pytest.mark.asyncio
