@@ -1350,3 +1350,21 @@ async def test_a_shadow_ask_that_starts_while_one_of_its_visit_is_out_is_counted
         assert decider.shadow_soon(VID, "reader", lambda plan: _visit(), deep=False, shown=False)
         await decider.drain_for_tests()
     assert decider.DECIDER_HEALTH["shadow_overlap"] == 1 and len(call.seen) == 4 and decider._SHADOW_ASKING == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("took_s, late", [(0.2007, True), (0.2, False)])
+async def test_lateness_is_read_on_the_unrounded_time(monkeypatch, took_s, late):
+    """CodeRabbit: 200.7 ms against a 200 ms wait is past it (rounded down to 200 it was not). The branch not taken:
+    exactly the wait is in time. The decider's clock is driven by the fake model, so nothing here depends on timing."""
+    monkeypatch.setenv("PROACTIVE_DECIDER_TIMEOUT_MS", "200")
+    now = [0.0]
+
+    async def call(task, **kw):
+        now[0] += took_s
+        return _answer("wait", "too_early")
+
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+    with patch("app.ai.llm.call", call), patch.object(decider, "time", clock):
+        d = await decider.decide(decider.Visit(trigger="kayak"), shadow=True)
+    assert (d.by, d.budget_ms, d.late) == ("claude", 200, late)

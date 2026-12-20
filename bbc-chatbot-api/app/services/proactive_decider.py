@@ -689,7 +689,7 @@ async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None,
     budget_s = _wait_s(deep, within_s)  # the moment's wait in "on"
     wait_s = _shadow_wait_s(deep) if shadow else budget_s
     late = False
-    call_ms = 0  # the model's own time, from the ask to its answer (or the wait's end)
+    call_s = 0.0  # the model's own time, from the ask to its answer (or the wait's end), unrounded
 
     def took() -> int:
         return int((time.monotonic() - started) * 1000)
@@ -743,7 +743,7 @@ async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None,
         fail = "error"
         DECIDER_HEALTH["error"] += 1
         logger.warning(f"[decider] the model ({word}) failed ({type(e).__name__}): the rules decide")
-    call_ms = int((time.monotonic() - asked_at) * 1000)
+    call_s = time.monotonic() - asked_at
     timing: dict[str, Any] = {"budget_ms": int(budget_s * 1000)} if shadow else {}
     if fail:
         return Decision(None, None, "rules", took(), fail, model=word, late=late, **timing, **_with_value(visit))
@@ -753,7 +753,7 @@ async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None,
         logger.warning("[decider] the answer named none of now, wait, never: the rules decide")
         return Decision(None, None, "rules", took(), "bad_output", model=word, **timing, **_with_value(visit))
     # In the shadow, an answer after the moment's wait in "on" would have been no answer there.
-    late = shadow and call_ms > budget_s * 1000
+    late = shadow and call_s > budget_s  # unrounded: 1500.7 ms is past a 1500 ms wait (CodeRabbit)
     action, reason, confidence = parsed
     by, claude_action = "claude", None
     if confidence == "close" and action in ("now", "wait") and visit.value is not None and explore_on():
