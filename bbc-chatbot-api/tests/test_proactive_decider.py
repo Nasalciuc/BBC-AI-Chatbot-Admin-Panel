@@ -1270,8 +1270,9 @@ async def test_on_keeps_the_moments_own_wait_whatever_the_shadows_is(monkeypatch
     assert out["show"] is True and out["decider"]["fail"] == "timeout" and out["decider"]["by"] == "rules"
     assert "late" not in out["decider"] and "budget_ms" not in out["decider"]
     assert all(decider.DECIDER_HEALTH[f"shadow_{c}_{k}"] == 0 for c in ("fit", "late") for k in ("fast", "deep"))
-    d = await decider.decide(_visit("kayak", visitor_id="visitor-direct-0001"))
-    assert (d.budget_ms, d.late) == (None, False) and d.as_in_on() is d
+    with patch("app.ai.llm.call", _model(_answer("wait", "too_early"))):
+        d = await decider.decide(_visit("kayak", visitor_id="visitor-direct-0001"))
+    assert d.by == "claude" and (d.budget_ms, d.late) == (None, False) and d.as_in_on() is d
 
 
 def test_the_shadows_wait_is_its_flag_and_never_less_than_the_moments_in_on(monkeypatch, caplog):
@@ -1284,3 +1285,68 @@ def test_the_shadows_wait_is_its_flag_and_never_less_than_the_moments_in_on(monk
     monkeypatch.setenv("PROACTIVE_DECIDER_SHADOW_WAIT_MS", "soon")
     assert decider._shadow_wait_s(False) == decider.DEFAULT_SHADOW_WAIT_MS / 1000
     assert "keeping default" in caplog.text  # said by app.flags
+
+
+@pytest.mark.asyncio
+async def test_a_shadow_word_is_measured_against_what_on_would_have_left_of_the_answer(monkeypatch, caplog):
+    """CodeRabbit: in "on" a card moment's model gets what is left of CARD_ANSWER_S after the hold and the plan's read,
+    under its flag. The shadow is measured against the same: a word in the flag's time but after what was left is
+    late. The branch not taken: nothing said of what is left, the flag's wait."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "shadow")
+    monkeypatch.setenv("PROACTIVE_DECIDER_TIMEOUT_MS", "2000")
+    call = _model(_answer("never", "low_interest"), delay=0.8)
+    real_read = proactive_plan.read
+
+    async def slow_read(vid):
+        await asyncio.sleep(0.3)
+        return await real_read(vid)
+
+    # 1 s left when the shadow starts, the plan's read takes 0.3 s of it: the model would have had 0.7 s in "on"
+    with patch("app.ai.llm.call", call), patch.object(proactive_plan, "read", slow_read), caplog.at_level("INFO"):
+        assert decider.shadow_soon(VID, "kayak", lambda plan: _visit("kayak"), deep=False, shown=True, left_s=1.0)
+        await decider.drain_for_tests()
+        assert decider.DECIDER_HEALTH["shadow_late_fast"] == 1
+        budget = int(re.search(r"fit=no budget_ms=(\d+)", caplog.text).group(1))
+        assert 600 <= budget <= 720
+        assert decider.shadow_soon("visitor-other-0002", "kayak", lambda plan: _visit("kayak"), deep=False,
+                                   shown=True)
+        await decider.drain_for_tests()
+    assert decider.DECIDER_HEALTH["shadow_fit_fast"] == 1 and "fit=yes budget_ms=2000" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_the_route_gives_the_shadow_what_on_would_have_left(monkeypatch):
+    """The route passes what "on" leaves the model at each moment: a card's, after the hold (within CARD_ANSWER_S);
+    a gen3 moment's, before the hold (within GEN3_ANSWER_S less GEN3_AFTER_S)."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "shadow")
+    asked = []
+
+    def soon(*a, **kw):
+        asked.append(kw)
+        return True
+
+    with patch.object(decider, "shadow_soon", side_effect=soon):
+        await _offer(_req("kayak"))
+        await _offer(_req("gen3", card="kayak", visitor_id="visitor-gen3-00002"))
+    card, gen3 = asked
+    assert card["deep"] is False and 0 < card["left_s"] <= decider.CARD_ANSWER_S
+    gen3_most = decider.GEN3_ANSWER_S - decider.GEN3_AFTER_S
+    assert gen3["deep"] is True and decider.CARD_ANSWER_S < gen3["left_s"] <= gen3_most
+
+
+@pytest.mark.asyncio
+async def test_a_shadow_ask_that_starts_while_one_of_its_visit_is_out_is_counted(monkeypatch, caplog):
+    """CodeRabbit: the shadow waits longer than "on", so a visit's next moment may start before the earlier step is
+    kept. Counted and logged, not serialized. The branch not taken: another visit's ask, or one after the first
+    ended."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "shadow")
+    call = _model(_answer("wait", "too_early"), delay=0.2)
+    with patch("app.ai.llm.call", call), caplog.at_level("INFO"):
+        for vid in (VID, VID, "visitor-other-0003"):
+            assert decider.shadow_soon(vid, "reader", lambda plan: _visit(), deep=False, shown=False)
+        await decider.drain_for_tests()
+        assert decider.DECIDER_HEALTH["shadow_overlap"] == 1 and caplog.text.count("overlap=yes") == 1
+        assert decider._SHADOW_ASKING == {}
+        assert decider.shadow_soon(VID, "reader", lambda plan: _visit(), deep=False, shown=False)
+        await decider.drain_for_tests()
+    assert decider.DECIDER_HEALTH["shadow_overlap"] == 1 and len(call.seen) == 4 and decider._SHADOW_ASKING == {}

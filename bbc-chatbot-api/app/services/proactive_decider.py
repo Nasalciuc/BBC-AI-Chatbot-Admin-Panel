@@ -165,6 +165,8 @@ DECIDER_HEALTH: dict = {
     # The shadow's asks by whether the answer would have come within the moment's wait in "on" (fit), or not (late:
     # answered after it, or not even within the shadow's own wait), per model (fast: the card moments, deep: gen3).
     **{f"shadow_{came}_{kind}": 0 for came in ("fit", "late") for kind in ("fast", "deep")},
+    # Shadow asks started while an earlier one of the same visit was still out: their prompt may lack its step.
+    "shadow_overlap": 0,
 }
 
 _day_count: dict = {"day": None, "n": 0, "warned": None}
@@ -787,6 +789,8 @@ def _record_cut_off(model: str, content: str, ms: int) -> None:
 _BACKGROUND: set = set()
 _SHADOW: set = set()
 _SHADOW_MAX = 20
+# {visitor: shadow asks of the visit out now} (at most _SHADOW_MAX entries: one per ask running).
+_SHADOW_ASKING: dict = {}
 
 
 def _in_background(coro, group: Optional[set] = None) -> bool:
@@ -805,10 +809,17 @@ def _in_background(coro, group: Optional[set] = None) -> bool:
 
 
 def shadow_soon(visitor_id: Optional[str], trigger: str, visit_with: Any, *, deep: bool, shown: bool,
-                ip_key: Optional[str] = None) -> bool:
+                ip_key: Optional[str] = None, left_s: Optional[float] = None) -> bool:
     """Shadow mode: the moment's answer has gone (the rules', or "nothing" at a gen3 moment); Claude is asked now, in
     the background, and its word is logged beside what the rules did. Nothing the visitor gets depends on it or waits
-    for it. `visit_with`: the visit from its plan (the route's own builder). False when not started."""
+    for it. `visit_with`: the visit from its plan (the route's own builder). `left_s`: what "on" would have left of
+    the answer's own time at this point, before the plan's read (the route's _card_left or _gen3_left): the shadow's
+    word is measured against the wait "on" would have given the model (CodeRabbit). False when not started.
+
+    The shadow waits longer than "on", so a visit's next moment may start before this one's step is kept: its prompt
+    then lacks the step (and a never in it) that "on" would have kept by then. Such an ask is counted (shadow_overlap)
+    and logged (overlap=yes), not serialized: one visit's asks waiting on each other would hold the shadow's slots
+    for the full wait (CodeRabbit)."""
     from app.services import proactive_plan
 
     if len(_SHADOW) >= _SHADOW_MAX:
@@ -816,10 +827,17 @@ def shadow_soon(visitor_id: Optional[str], trigger: str, visit_with: Any, *, dee
         return False
 
     async def run() -> None:
+        overlap = bool(visitor_id) and _SHADOW_ASKING.get(visitor_id, 0) > 0
+        if visitor_id:
+            _SHADOW_ASKING[visitor_id] = _SHADOW_ASKING.get(visitor_id, 0) + 1
+        if overlap:
+            DECIDER_HEALTH["shadow_overlap"] += 1
         try:
             proactive_value.refresh_soon()
+            read_at = time.monotonic()
             visit = visit_with(await proactive_plan.read(visitor_id))
-            word = await decide(visit, deep=deep, ip_key=ip_key, shadow=True)
+            within = None if left_s is None else left_s - (time.monotonic() - read_at)
+            word = await decide(visit, deep=deep, ip_key=ip_key, within_s=within, shadow=True)
             # The plan keeps what "on" would have kept: a late word is no word there, and the visit's next moments
             # would not have read it.
             await proactive_plan.note_step(visitor_id, word.as_in_on().as_step(trigger, visit))
@@ -834,10 +852,18 @@ def shadow_soon(visitor_id: Optional[str], trigger: str, visit_with: Any, *, dee
                 f"[decider] shadow moment={trigger} cell={word.cell or '-'} rules_showed={'yes' if shown else 'no'} "
                 f"said={word.action or '-'} why={word.reason or '-'} by={word.by} fail={word.fail or '-'} "
                 f"model={word.model or '-'} ms={word.ms} fit={fit} budget_ms={word.budget_ms or '-'}"
+                f"{' overlap=yes' if overlap else ''}"
             )
         except Exception as e:
             DECIDER_HEALTH["shadow_failed"] += 1
             logger.warning(f"[decider] the shadow ask failed ({type(e).__name__}: {e})")
+        finally:
+            if visitor_id:
+                left = _SHADOW_ASKING.get(visitor_id, 1) - 1
+                if left > 0:
+                    _SHADOW_ASKING[visitor_id] = left
+                else:
+                    _SHADOW_ASKING.pop(visitor_id, None)
 
     if not _in_background(run(), _SHADOW):
         DECIDER_HEALTH["shadow_skipped"] += 1
@@ -893,6 +919,7 @@ async def drain_for_tests() -> None:
 def _reset_for_tests() -> None:
     _BACKGROUND.clear()
     _SHADOW.clear()
+    _SHADOW_ASKING.clear()
     _day_count.update({"day": None, "n": 0, "warned": None})
     _ip_count.update({"day": None, "n": {}})
 
