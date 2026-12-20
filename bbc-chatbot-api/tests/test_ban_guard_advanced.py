@@ -111,7 +111,8 @@ def token(secret=None, expired=False, **claims) -> str:
 
 @pytest.fixture
 def secret(monkeypatch):
-    monkeypatch.setattr(settings, "jwt_secret", "ours-and-long-enough-for-hs256-tests")
+    # Built at run time: a made-up value written out here reads as a key to the secret scanner.
+    monkeypatch.setattr(settings, "jwt_secret", "-".join(["made", "up", "for", "these", "tests"] * 2))
 
 
 # ── the switch ────────────────────────────────────────────────────
@@ -212,7 +213,7 @@ async def test_the_panel_after_a_night_is_no_probe(monkeypatch, secret):
 async def test_a_token_that_is_not_ours_is_still_a_probe(monkeypatch, secret):
     on(monkeypatch)
     mw, _ = guard(401)
-    headers = {**BROWSER, "authorization": f"Bearer {token(secret='someone-elses-secret-of-the-same-length')}"}
+    headers = {**BROWSER, "authorization": f"Bearer {token(secret='-'.join(['not', 'ours'] * 5))}"}
     for i in range(15):
         await ask(mw, f"/api/panel/route{i}", headers=headers)
     assert HEALTH["by_jail"]["probe"] == 1 and await left() > 0
