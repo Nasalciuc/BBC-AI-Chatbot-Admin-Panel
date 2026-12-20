@@ -648,8 +648,9 @@ async def proactive_offer(
         # moment that shows nothing neither holds a card for an agent nor counts the visitor into that test.
         if decider_mode == "shadow":
             # Answered at once; Claude is asked in the background and its word is logged (nothing waits on it).
+            # (with what "on" would have left the model of the answer's time here, before the plan's read)
             decider.shadow_soon(payload.visitor_id, payload.trigger, _visit_with, deep=True, shown=False,
-                                ip_key=_ip_key)
+                                ip_key=_ip_key, left_s=_gen3_left())
             return _no_card(decider.DECIDER_SHADOW)
         decision = await _decide()
         if decision is None:
@@ -676,6 +677,8 @@ async def proactive_offer(
             return _no_card(decider.DECIDER_WAIT, decider=decision.as_answer(decider_mode))
     else:
         held = await _hold
+    # What "on" leaves a card moment's model of the answer's time after the hold (the shadow is measured against it).
+    _left_after_hold = _card_left()
     if held.answer is not None:
         if is_gen3:
             # Claude said now and the card waits for an agent, or comes no more (an agent said hello, the visitor said
@@ -724,7 +727,7 @@ async def proactive_offer(
         # The shadow at a card's moment: the rules have answered; Claude's word on the same moment is asked now, in the
         # background, and logged beside what the rules did.
         decider.shadow_soon(payload.visitor_id, payload.trigger, _visit_with, deep=False,
-                            shown=bool(out.get("show")), ip_key=_ip_key)
+                            shown=bool(out.get("show")), ip_key=_ip_key, left_s=_left_after_hold)
     if out.get("show") and _cell:
         # One card more in its value cell, and the visit's plan keeps it under an id of its own that the answer
         # carries: the widget sends it back at /chat/init with the chat this card opens, which is tagged with the cell

@@ -28,8 +28,11 @@ call (by "guard"); a visit Claude said never to stays so for its other moments (
 PROACTIVE_DECIDER (flag): "off" (the default: today's rules; a gen3 moment is answered "no", and the widget stops
 asking it), "shadow" (the rules answer exactly as while off, a gen3 moment shows nothing, and Claude is asked
 afterwards, in the background: its word is logged beside what the rules did and counted in /health, and nothing the
-visitor gets waits for it or changes with it) or "on" (Claude's word decides). While "off" nothing of the decider runs:
-no cell counted, no plan kept, no line in the chat's prompt. No answer within the timeout, an error, an answer
+visitor gets waits for it or changes with it) or "on" (Claude's word decides). Nobody waits on a shadow ask, so it is
+given longer than its moment would get in "on" (PROACTIVE_DECIDER_SHADOW_WAIT_MS): its answer says how long the model
+really takes, and whether it would have come in time in "on" (fit or late, counted per model). A late word is logged
+and counted, and the visit's plan keeps what "on" would have kept: the rules' step. While "off" nothing of the decider
+runs: no cell counted, no plan kept, no line in the chat's prompt. No answer within the timeout, an error, an answer
 that is none of the three words, or the day's cap reached: the rules decide, as today, and /health counts it (rule 2:
 a decision nobody made is counted). A call our wait cut off is recorded in the ledger at most what it can cost, so the
 decider's own dollar cap counts it. Only a moment whose card could come is decided (switched on, not an ads search
@@ -55,7 +58,7 @@ import asyncio
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -121,6 +124,10 @@ GEN3_AFTER_S = 1.0
 # A card's moment while "on": the widget waits OFFER_TIMEOUT_MS (3.5 s) for the whole answer; the server keeps its part
 # within CARD_ANSWER_S (the agent-first hold, the plan's read and the fast model), the rest is the visitor's connection.
 CARD_ANSWER_S = 2.0
+# A shadow ask's own wait (owner, 20 Dec 2026: the fast model answered none of the first card moments within 1.5 s, and
+# a wait of "on" tells only that it did not fit, not how long it takes). Never less than the moment's wait in "on".
+DEFAULT_SHADOW_WAIT_MS = 10000
+MAX_SHADOW_WAIT_MS = 20000
 MAX_TOKENS = 512
 DEFAULT_DAILY_MAX = 8000
 DEFAULT_DAILY_USD = 15.0
@@ -155,6 +162,11 @@ DECIDER_HEALTH: dict = {
     # In the shadow, Claude's word beside what the rules did at the same moment: `showed` (the rules showed a card) or
     # `held` (they showed none, a gen3 moment included), then now, wait, never, or none (no word: failed or capped).
     **{f"shadow_{did}_{said}": 0 for did in ("showed", "held") for said in ("now", "wait", "never", "none")},
+    # The shadow's asks by whether the answer would have come within the moment's wait in "on" (fit), or not (late:
+    # answered after it, or not even within the shadow's own wait), per model (fast: the card moments, deep: gen3).
+    **{f"shadow_{came}_{kind}": 0 for came in ("fit", "late") for kind in ("fast", "deep")},
+    # Shadow asks started while an earlier one of the same visit was still out: their prompt may lack its step.
+    "shadow_overlap": 0,
 }
 
 _day_count: dict = {"day": None, "n": 0, "warned": None}
@@ -236,6 +248,13 @@ def _wait_s(deep: bool, within_s: Optional[float]) -> float:
     if within_s is None or within_s != within_s:
         return wait
     return min(wait, max(0.5, within_s))
+
+
+def _shadow_wait_s(deep: bool) -> float:
+    """A shadow ask's wait: PROACTIVE_DECIDER_SHADOW_WAIT_MS, and never less than the moment's own wait in "on" (its
+    flag's), so the shadow sees the model's answer past what "on" allows."""
+    own = _ms_flag("PROACTIVE_DECIDER_SHADOW_WAIT_MS", DEFAULT_SHADOW_WAIT_MS, 1000, MAX_SHADOW_WAIT_MS)
+    return max(own, _wait_s(deep, None))
 
 
 def _model_word(deep: bool) -> str:
@@ -503,6 +522,16 @@ class Decision:
     value_now: Optional[float] = None
     value_wait: Optional[float] = None
     stream_n: int = 0
+    # A shadow ask's: the moment's wait in "on" (ms), and whether the model's answer came after it (or not at all).
+    budget_ms: Optional[int] = None
+    late: bool = False
+
+    def as_in_on(self) -> "Decision":
+        """The decision "on" would have had: a late word is the rules' (no answer in time)."""
+        if not self.late:
+            return self
+        return replace(self, action=None, reason=None, by="rules", fail="timeout", confidence=None,
+                       claude_action=None)
 
     def as_answer(self, mode_now: str) -> dict:
         out: dict[str, Any] = {"mode": mode_now, "by": self.by, "ms": self.ms}
@@ -646,16 +675,21 @@ def _with_value(visit: Visit, **kw: Any) -> dict:
 
 
 async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None,
-                 within_s: Optional[float] = None) -> Decision:
+                 within_s: Optional[float] = None, shadow: bool = False) -> Decision:
     """Ask Claude (the deep model for a gen3 moment, the fast one otherwise). Always answers: a Decision by "claude",
     "bandit", "plan" or "guard", or by "rules" with the reason the model failed. `within_s`: what is left of the
     answer's own time (a gen3 moment's: the widget waits for it), which the model's wait never passes (0.5 s at
-    least)."""
+    least). `shadow`: nobody waits on the answer, so the model gets the shadow's longer wait, and the Decision says
+    the moment's wait in "on" (budget_ms) and whether the answer came after it (late)."""
     from app.ai import llm
 
     started = time.monotonic()
     fail: Optional[str] = None
     result = None
+    budget_s = _wait_s(deep, within_s)  # the moment's wait in "on"
+    wait_s = _shadow_wait_s(deep) if shadow else budget_s
+    late = False
+    call_s = 0.0  # the model's own time, from the ask to its answer (or the wait's end), unrounded
 
     def took() -> int:
         return int((time.monotonic() - started) * 1000)
@@ -684,6 +718,7 @@ async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None,
     word = _model_word(deep)
     DECIDER_HEALTH["deep" if deep else "fast"] += 1
     content = json.dumps(visit.as_prompt(), separators=(",", ":"))
+    asked_at = time.monotonic()
     try:
         result = await asyncio.wait_for(
             llm.call(
@@ -696,10 +731,11 @@ async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None,
                 max_tokens=MAX_TOKENS,
                 cache_ttl="1h",
             ),
-            timeout=_wait_s(deep, within_s),
+            timeout=wait_s,
         )
     except asyncio.TimeoutError as e:
         fail = "timeout"
+        late = shadow  # not even within the shadow's own wait, so past the moment's in "on"
         DECIDER_HEALTH["timeout"] += 1
         _record_cut_off(_model_id(word), content, took())
         logger.warning(f"[decider] no answer from {word} in {took()} ms ({type(e).__name__}): the rules decide")
@@ -707,13 +743,17 @@ async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None,
         fail = "error"
         DECIDER_HEALTH["error"] += 1
         logger.warning(f"[decider] the model ({word}) failed ({type(e).__name__}): the rules decide")
+    call_s = time.monotonic() - asked_at
+    timing: dict[str, Any] = {"budget_ms": int(budget_s * 1000)} if shadow else {}
     if fail:
-        return Decision(None, None, "rules", took(), fail, model=word, **_with_value(visit))
+        return Decision(None, None, "rules", took(), fail, model=word, late=late, **timing, **_with_value(visit))
     parsed = parse(getattr(result, "tool_input", None), getattr(result, "text", "") or "")
     if parsed is None:
         DECIDER_HEALTH["bad_output"] += 1
         logger.warning("[decider] the answer named none of now, wait, never: the rules decide")
-        return Decision(None, None, "rules", took(), "bad_output", model=word, **_with_value(visit))
+        return Decision(None, None, "rules", took(), "bad_output", model=word, **timing, **_with_value(visit))
+    # In the shadow, an answer after the moment's wait in "on" would have been no answer there.
+    late = shadow and call_s > budget_s  # unrounded: 1500.7 ms is past a 1500 ms wait (CodeRabbit)
     action, reason, confidence = parsed
     by, claude_action = "claude", None
     if confidence == "close" and action in ("now", "wait") and visit.value is not None and explore_on():
@@ -725,7 +765,7 @@ async def decide(visit: Visit, deep: bool = False, ip_key: Optional[str] = None,
         by, claude_action, action = "bandit", action, drawn
     DECIDER_HEALTH[action] += 1
     return Decision(action, reason, by, took(), model=word, confidence=confidence, claude_action=claude_action,
-                    **_with_value(visit))
+                    late=late, **timing, **_with_value(visit))
 
 
 def _record_cut_off(model: str, content: str, ms: int) -> None:
@@ -749,6 +789,8 @@ def _record_cut_off(model: str, content: str, ms: int) -> None:
 _BACKGROUND: set = set()
 _SHADOW: set = set()
 _SHADOW_MAX = 20
+# {visitor: shadow asks of the visit out now} (at most _SHADOW_MAX entries: one per ask running).
+_SHADOW_ASKING: dict = {}
 
 
 def _in_background(coro, group: Optional[set] = None) -> bool:
@@ -767,10 +809,17 @@ def _in_background(coro, group: Optional[set] = None) -> bool:
 
 
 def shadow_soon(visitor_id: Optional[str], trigger: str, visit_with: Any, *, deep: bool, shown: bool,
-                ip_key: Optional[str] = None) -> bool:
+                ip_key: Optional[str] = None, left_s: Optional[float] = None) -> bool:
     """Shadow mode: the moment's answer has gone (the rules', or "nothing" at a gen3 moment); Claude is asked now, in
     the background, and its word is logged beside what the rules did. Nothing the visitor gets depends on it or waits
-    for it. `visit_with`: the visit from its plan (the route's own builder). False when not started."""
+    for it. `visit_with`: the visit from its plan (the route's own builder). `left_s`: what "on" would have left of
+    the answer's own time at this point, before the plan's read (the route's _card_left or _gen3_left): the shadow's
+    word is measured against the wait "on" would have given the model (CodeRabbit). False when not started.
+
+    The shadow waits longer than "on", so a visit's next moment may start before this one's step is kept: its prompt
+    then lacks the step (and a never in it) that "on" would have kept by then. Such an ask is counted (shadow_overlap)
+    and logged (overlap=yes), not serialized: one visit's asks waiting on each other would hold the shadow's slots
+    for the full wait (CodeRabbit)."""
     from app.services import proactive_plan
 
     if len(_SHADOW) >= _SHADOW_MAX:
@@ -778,20 +827,43 @@ def shadow_soon(visitor_id: Optional[str], trigger: str, visit_with: Any, *, dee
         return False
 
     async def run() -> None:
+        overlap = bool(visitor_id) and _SHADOW_ASKING.get(visitor_id, 0) > 0
+        if visitor_id:
+            _SHADOW_ASKING[visitor_id] = _SHADOW_ASKING.get(visitor_id, 0) + 1
+        if overlap:
+            DECIDER_HEALTH["shadow_overlap"] += 1
         try:
             proactive_value.refresh_soon()
+            read_at = time.monotonic()
             visit = visit_with(await proactive_plan.read(visitor_id))
-            word = await decide(visit, deep=deep, ip_key=ip_key)
-            await proactive_plan.note_step(visitor_id, word.as_step(trigger, visit))
+            within = None if left_s is None else left_s - (time.monotonic() - read_at)
+            word = await decide(visit, deep=deep, ip_key=ip_key, within_s=within, shadow=True)
+            # The plan keeps what "on" would have kept: a late word is no word there, and the visit's next moments
+            # would not have read it.
+            await proactive_plan.note_step(visitor_id, word.as_in_on().as_step(trigger, visit))
             DECIDER_HEALTH[f"shadow_{'showed' if shown else 'held'}_{word.action or 'none'}"] += 1
+            # Would it have come in time in "on": an answer within the moment's wait (fit), or after it or never
+            # (late). Other failures (an error, a bad answer, a cap) and the words without a call say nothing of it.
+            fit = "-"
+            if word.budget_ms is not None and (word.late or word.by in ("claude", "bandit")):
+                fit = "no" if word.late else "yes"
+                DECIDER_HEALTH[f"shadow_{'late' if word.late else 'fit'}_{'deep' if deep else 'fast'}"] += 1
             logger.info(
                 f"[decider] shadow moment={trigger} cell={word.cell or '-'} rules_showed={'yes' if shown else 'no'} "
                 f"said={word.action or '-'} why={word.reason or '-'} by={word.by} fail={word.fail or '-'} "
-                f"model={word.model or '-'} ms={word.ms}"
+                f"model={word.model or '-'} ms={word.ms} fit={fit} budget_ms={word.budget_ms or '-'}"
+                f"{' overlap=yes' if overlap else ''}"
             )
         except Exception as e:
             DECIDER_HEALTH["shadow_failed"] += 1
             logger.warning(f"[decider] the shadow ask failed ({type(e).__name__}: {e})")
+        finally:
+            if visitor_id:
+                left = _SHADOW_ASKING.get(visitor_id, 1) - 1
+                if left > 0:
+                    _SHADOW_ASKING[visitor_id] = left
+                else:
+                    _SHADOW_ASKING.pop(visitor_id, None)
 
     if not _in_background(run(), _SHADOW):
         DECIDER_HEALTH["shadow_skipped"] += 1
@@ -847,6 +919,7 @@ async def drain_for_tests() -> None:
 def _reset_for_tests() -> None:
     _BACKGROUND.clear()
     _SHADOW.clear()
+    _SHADOW_ASKING.clear()
     _day_count.update({"day": None, "n": 0, "warned": None})
     _ip_count.update({"day": None, "n": {}})
 
