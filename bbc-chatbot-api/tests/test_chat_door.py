@@ -44,6 +44,7 @@ def _clean():
     flags._reset_for_tests()
     kb_api.KB_GATE_HEALTH["refused"] = 0
     auth_routes._SSO_USED.clear()
+    auth_routes._SSO_RUNNING.clear()
     for k in auth_routes.SSO_HEALTH:
         auth_routes.SSO_HEALTH[k] = 0
     yield
@@ -274,9 +275,13 @@ def test_a_role_that_is_not_management_changes_nothing(role):
             patch.object(kb_api.db, "update_kb_entry", AsyncMock()) as changed, \
             patch.object(kb_api.db, "delete_kb_entry", AsyncMock()) as gone, \
             patch.object(kb_api, "sync_kb_entries", AsyncMock()) as synced:
-        answers = [panel.post("/api/kb/entries", json={}), panel.patch("/api/kb/entries/e1", json={}),
+        new = {"category_id": "c1", "title": "Baggage", "content": "Two bags.", "tunnel": "sales"}
+        answers = [panel.post("/api/kb/entries", json=new),
+                   panel.patch("/api/kb/entries/e1", json={"title": "Bags"}),
                    panel.delete("/api/kb/entries/e1"), panel.post("/api/kb/sync")]
     assert [a.status_code for a in answers] == [403] * 4
+    refusal = {"success": False, "data": None, "count": 0, "error": "Forbidden"}
+    assert [a.json() for a in answers] == [refusal] * 4, "the admin routes' own envelope"
     for call in (made, changed, gone, synced):
         call.assert_not_awaited()
     assert kb_api.KB_GATE_HEALTH["refused"] == 4
@@ -384,27 +389,108 @@ def test_a_refused_second_use_does_not_free_the_token(sso):
 
 
 def test_a_use_is_forgotten_when_the_token_would_have_expired():
-    token = "any.token.at-all"
-    assert auth_routes._sso_take(token, time.time() + 60) is False
-    assert auth_routes._sso_take(token, time.time() + 60) is True
-    auth_routes._SSO_USED[auth_routes._sso_key(token)] = time.time() - 1
-    assert auth_routes._sso_take(token, time.time() + 60) is False
+    key = auth_routes._sso_key("any.token.at-all")
+    assert auth_routes._sso_seen(key) is False
+    auth_routes._sso_used(key, time.time() + 60)
+    assert auth_routes._sso_seen(key) is True
+    auth_routes._SSO_USED[key] = time.time() - 1
+    assert auth_routes._sso_seen(key) is False
 
 
 def test_the_memory_of_used_tokens_is_bounded(monkeypatch):
     monkeypatch.setattr(auth_routes, "_SSO_USED_MAX", 10)
     soon = time.time() + 600
     for i in range(40):
-        auth_routes._sso_take(f"t{i}", soon + i)
+        auth_routes._sso_used(f"t{i}", soon + i)
     assert len(auth_routes._SSO_USED) <= 10
-    assert auth_routes._sso_take("t39", soon) is True, "the newest are the ones kept"
-    assert auth_routes._sso_take("t0", soon) is False
+    assert auth_routes._sso_seen("t39") is True, "the newest are the ones kept"
+    assert auth_routes._sso_seen("t0") is False
 
 
 def test_a_token_without_a_number_for_exp_is_kept_five_minutes():
-    assert auth_routes._sso_take("odd", "soon") is False
-    until = auth_routes._SSO_USED[auth_routes._sso_key("odd")]
-    assert 290 < until - time.time() <= 300
+    auth_routes._sso_used("odd", "soon")
+    assert 290 < auth_routes._SSO_USED["odd"] - time.time() <= 300
+
+
+def test_a_later_use_never_shortens_what_is_remembered():
+    far = time.time() + 900
+    auth_routes._sso_used("k", far)
+    auth_routes._sso_used("k", time.time() + 5)
+    assert auth_routes._SSO_USED["k"] == far
+
+
+class _Lookups:
+    """The account lookup of two exchanges of one token: the first waits until let go and then fails or finds the
+    user, as the test says; the second answers at once."""
+
+    def __init__(self, first_finds: bool):
+        import asyncio
+
+        self.calls, self.first_finds = 0, first_finds
+        self.first_in, self.let_go = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, _email):
+        self.calls += 1
+        if self.calls == 1:
+            self.first_in.set()
+            await self.let_go.wait()
+            return dict(_USER) if self.first_finds else None
+        return dict(_USER)
+
+
+async def _two_at_once(first_finds: bool):
+    """(the first exchange's outcome, the second's, the request, the exchanges still running once the second left),
+    the second made while the first waits for its lookup."""
+    import asyncio
+
+    lookups = _Lookups(first_finds)
+    req = auth_routes.CrmExchangeRequest(token=_crm_token(sub="two"))
+
+    async def one():
+        try:
+            return (await auth_routes.crm_sso_exchange(req, None)).token is not None
+        except HTTPException as e:
+            return e.status_code
+
+    with patch.object(settings, "chat_sso_secret", _CHAT_SSO), patch.object(settings, "jwt_secret", "ours-only"), \
+            patch.object(auth_routes.db, "get_user_by_email", lookups), \
+            patch.object(auth_routes.db, "user_lookup_failed", return_value=True):
+        first = asyncio.create_task(one())
+        await lookups.first_in.wait()
+        second = await one()
+        still_running = dict(auth_routes._SSO_RUNNING)
+        lookups.let_go.set()
+        return await first, second, req, still_running
+
+
+@pytest.mark.asyncio
+async def test_a_failed_exchange_does_not_erase_the_use_of_one_that_ran_beside_it():
+    first, second, req, still_running = await _two_at_once(first_finds=False)
+    assert (first, second) == (502, True)
+    assert still_running == {auth_routes._sso_key(req.token): 1}, "the second left; the first is still running"
+    health = auth_routes.SSO_HEALTH
+    assert health["replayed"] == 1, "the second came while the first was running"
+    assert auth_routes._sso_seen(auth_routes._sso_key(req.token)) is True, "the second's session is remembered"
+    assert auth_routes._SSO_RUNNING == {}
+
+
+@pytest.mark.asyncio
+async def test_with_the_switch_on_only_one_of_two_at_once_opens_a_session():
+    flags._apply({"SSO_SINGLE_USE": True})
+    first, second, _req, _running = await _two_at_once(first_finds=True)
+    assert (first, second) == (True, 401)
+    assert auth_routes.SSO_HEALTH["ok"] == 1 and auth_routes.SSO_HEALTH["replay_refused"] == 1
+    assert auth_routes._SSO_RUNNING == {}
+
+
+@pytest.mark.asyncio
+async def test_with_the_switch_on_a_refused_one_leaves_the_running_one_counted():
+    """The refused exchange never joined the running ones, so it takes nothing off them when it leaves."""
+    flags._apply({"SSO_SINGLE_USE": True})
+    first, second, req, still_running = await _two_at_once(first_finds=False)
+    assert (first, second) == (502, 401)
+    assert still_running == {auth_routes._sso_key(req.token): 1}
+    assert auth_routes._sso_seen(auth_routes._sso_key(req.token)) is False, "no session was opened: free to retry"
 
 
 @pytest.mark.asyncio

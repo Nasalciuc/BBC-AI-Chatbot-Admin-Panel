@@ -2,6 +2,7 @@
 import logging
 from typing import Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from app.db import supabase as db
 from app.db.qdrant import upsert_kb_entry_dict, delete_kb_entry_qdrant, sync_kb_entries
 from app.models.admin import KBEntryCreate, KBEntryUpdate
@@ -16,16 +17,17 @@ router = APIRouter()
 KB_GATE_HEALTH: dict = {"refused": 0}
 
 
-async def kb_editor(user: dict = Depends(get_current_user)) -> dict:
+def _not_an_editor(user: dict) -> Optional[JSONResponse]:
     """What Skye says to clients is written by management alone (owner, admin, dev: the roles the tables' own
     policies name). Everyone signed in still reads it. Refused at once, not log-first: a changed answer reaches
-    every client's chat."""
+    every client's chat. None for an editor; for anyone else the 403 to return, in the admin routes' own envelope
+    (the reviewer of #337)."""
     role = (user or {}).get("role") or "sales"
-    if role not in MANAGEMENT:
-        KB_GATE_HEALTH["refused"] += 1
-        logger.warning(f"[kb-gate] a change to the knowledge base refused: role={role}")
-        raise HTTPException(status_code=403, detail="Forbidden")
-    return user
+    if role in MANAGEMENT:
+        return None
+    KB_GATE_HEALTH["refused"] += 1
+    logger.warning(f"[kb-gate] a change to the knowledge base refused: role={role}")
+    return JSONResponse(status_code=403, content={"success": False, "data": None, "count": 0, "error": "Forbidden"})
 
 
 @router.get("/kb/categories")
@@ -54,7 +56,11 @@ async def list_entries(
 
 
 @router.post("/kb/entries", status_code=201)
-async def create_entry(body: KBEntryCreate, background_tasks: BackgroundTasks, _editor: dict = Depends(kb_editor)):
+async def create_entry(body: KBEntryCreate, background_tasks: BackgroundTasks,
+                       user: dict = Depends(get_current_user)):
+    refused = _not_an_editor(user)
+    if refused is not None:
+        return refused
     try:
         result = await db.create_kb_entry(body.model_dump())
         if not result:
@@ -67,7 +73,10 @@ async def create_entry(body: KBEntryCreate, background_tasks: BackgroundTasks, _
 
 @router.patch("/kb/entries/{entry_id}")
 async def update_entry(entry_id: str, body: KBEntryUpdate, background_tasks: BackgroundTasks,
-                       _editor: dict = Depends(kb_editor)):
+                       user: dict = Depends(get_current_user)):
+    refused = _not_an_editor(user)
+    if refused is not None:
+        return refused
     payload = body.model_dump(exclude_none=True)
     if not payload:
         return {"success": False, "data": None, "count": 0, "error": "No fields to update"}
@@ -82,15 +91,21 @@ async def update_entry(entry_id: str, body: KBEntryUpdate, background_tasks: Bac
 
 
 @router.delete("/kb/entries/{entry_id}", status_code=204)
-async def delete_entry(entry_id: str, background_tasks: BackgroundTasks, _editor: dict = Depends(kb_editor)):
+async def delete_entry(entry_id: str, background_tasks: BackgroundTasks, user: dict = Depends(get_current_user)):
+    refused = _not_an_editor(user)
+    if refused is not None:
+        return refused
     if not await db.delete_kb_entry(entry_id):
         raise HTTPException(404, "KB entry not found")
     background_tasks.add_task(delete_kb_entry_qdrant, entry_id)
 
 
 @router.post("/kb/sync")
-async def sync_kb(background_tasks: BackgroundTasks, _editor: dict = Depends(kb_editor)):
+async def sync_kb(background_tasks: BackgroundTasks, user: dict = Depends(get_current_user)):
     """Resync all KB entries from Supabase to Qdrant. Use after bulk changes."""
+    refused = _not_an_editor(user)
+    if refused is not None:
+        return refused
     try:
         entries = await db.get_kb_entries(is_active=True, limit=500)
         if not entries:

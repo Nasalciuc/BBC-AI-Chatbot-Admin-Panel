@@ -360,7 +360,11 @@ SSO_HEALTH = {"ok": 0, "token_refused": 0, "no_email": 0, "unknown_user": 0, "in
 # proxy or a browser's history opens one more session as long as it lives; here that second use is counted
 # (sso.replayed), and refused with SSO_SINGLE_USE on (app.flags, off until the count says the CRM itself never
 # sends one twice). This process's memory: the API runs one worker, and a restart forgets at most one token's life.
+# Two things are kept apart (the reviewer of #337): a use that opened a session (_SSO_USED, never taken back) and
+# the exchanges still running (_SSO_RUNNING, a count per token). One that opens no session leaves no use behind, so
+# the dock's retry after a failed lookup goes through, and it cannot erase the use of another that did open one.
 _SSO_USED: dict = {}
+_SSO_RUNNING: dict = {}
 _SSO_USED_MAX = 20000
 
 
@@ -368,29 +372,24 @@ def _sso_key(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
 
 
-def _sso_take(token: str, exp) -> bool:
-    """Mark the token used. True when it was used before (and has not expired since)."""
+def _sso_seen(key: str) -> bool:
+    """Whether this token opened a session before (and has not expired since), or is opening one right now."""
+    return _SSO_USED.get(key, 0) > time.time() or _SSO_RUNNING.get(key, 0) > 0
+
+
+def _sso_used(key: str, exp) -> None:
+    """The token opened a session: remembered until it expires."""
     now = time.time()
     if len(_SSO_USED) >= _SSO_USED_MAX // 2:
         for k in [k for k, until in _SSO_USED.items() if until <= now]:
             del _SSO_USED[k]
         for k in sorted(_SSO_USED, key=_SSO_USED.get)[: max(0, len(_SSO_USED) - _SSO_USED_MAX + 1)]:
             del _SSO_USED[k]
-    key = _sso_key(token)
-    before = _SSO_USED.get(key, 0) > now
     try:
         until = float(exp)
     except (TypeError, ValueError):  # noqa: silent — verify_crm_token required a numeric exp; five minutes if not
         until = now + 300
-    if not before:
-        _SSO_USED[key] = until
-    return before
-
-
-def _sso_give_back(token: str, replay: bool) -> None:
-    """An exchange that opened no session did not use the token up (the dock asks again after a failed lookup)."""
-    if not replay:
-        _SSO_USED.pop(_sso_key(token), None)
+    _SSO_USED[key] = max(until, _SSO_USED.get(key, 0))
 
 
 @router.post("/sso/crm-exchange", response_model=LoginResponse)
@@ -411,18 +410,24 @@ async def crm_sso_exchange(req: CrmExchangeRequest, _rate: None = Depends(check_
         SSO_HEALTH["token_refused"] += 1
         raise
 
-    replay = _sso_take(req.token, payload.get("exp"))
-    if replay:
+    key = _sso_key(req.token)
+    if _sso_seen(key):
         SSO_HEALTH["replayed"] += 1
         if flag("SSO_SINGLE_USE", False):
             SSO_HEALTH["replay_refused"] += 1
             logger.warning("CRM SSO exchange: a token that already opened a session, refused")
             raise HTTPException(401, "SSO token already used — please reload from the CRM")
+    _SSO_RUNNING[key] = _SSO_RUNNING.get(key, 0) + 1
     try:
-        return await _crm_session(payload)
-    except Exception:
-        _sso_give_back(req.token, replay)
-        raise
+        session = await _crm_session(payload)
+        _sso_used(key, payload.get("exp"))
+        return session
+    finally:
+        running = _SSO_RUNNING.get(key, 1) - 1
+        if running > 0:
+            _SSO_RUNNING[key] = running
+        else:
+            _SSO_RUNNING.pop(key, None)
 
 
 async def _crm_session(payload: dict) -> LoginResponse:
