@@ -48,6 +48,9 @@ _DROP_OWN_CLAIM = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.ca
 _STRIKE = ("local n = redis.call('incr', KEYS[1]) "
            "if redis.call('ttl', KEYS[1]) == -1 then redis.call('expire', KEYS[1], ARGV[1]) end "
            "return n")
+# One more ban of an identity: its repeat count raised and given its month again, in one step (a count raised but
+# left without an end would be read by a ban years later as that many repeats).
+_COUNT_BAN = "local n = redis.call('incr', KEYS[1]) redis.call('expire', KEYS[1], ARGV[1]) return n"
 _store: Optional["BanStore"] = None
 
 # /health/detail → fail2ban.store. redis_failures: calls Redis did not answer; memory_answers: answers given from
@@ -337,7 +340,7 @@ class BanStore:
             return int(seconds), True
         wanted = 0   # the length this ban should have, once its count is known
         try:
-            n = await self._redis.incr(f"bancount:{ip}")
+            n = await self._redis.eval(_COUNT_BAN, 1, f"bancount:{ip}", _MONTH)
             # Kept here too: a ban made during a later outage counts on from it (the repeat offender's week).
             # Redis missed the bans made here while it did not answer: this ban is one more than the larger of the
             # two counts, and its length follows that (the count goes on in this process; Redis keeps its own).
@@ -346,7 +349,6 @@ class BanStore:
             self._count(ip, n, now)
             # Worked out as soon as the count is known: whichever call to Redis fails after this, the length holds.
             eff = wanted = ban_length(seconds, n, escalate)
-            await self._redis.expire(f"bancount:{ip}", 30 * 24 * 3600)
             if eff != seconds:
                 await self._redis.expire(f"ban:{ip}", eff)
             self._remember(ip, eff, unbans)

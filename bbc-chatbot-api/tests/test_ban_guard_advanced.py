@@ -553,6 +553,10 @@ class LiveRedis:
             if ends is not None and key not in ends:
                 ends[key] = arg
             return self.keys[key]
+        if script == ban_store._COUNT_BAN:
+            n = await self.incr(key)
+            self.count_ends = {**getattr(self, "count_ends", {}), key: arg}
+            return n
         assert script == ban_store._DROP_OWN_CLAIM
         if key in self.keys and self.values.get(key) == arg:
             del self.keys[key]
@@ -1828,22 +1832,14 @@ async def test_a_longer_length_that_could_not_be_set_is_not_kept_here_once_the_a
 # ── the ninth control of #338 (20 Dec 2026) ───────────────────────
 
 
-class CountNotRenewed(LiveRedis):
-    """The ban is claimed and counted; the EXPIRE that renews the count's month fails."""
-
-    async def expire(self, key, seconds):
-        if key.startswith("bancount:"):
-            raise ConnectionError("reply lost")
-        return await super().expire(key, seconds)
-
-
 @pytest.mark.asyncio
-async def test_a_repeat_offender_s_longer_ban_holds_when_only_the_count_s_renewal_failed():
-    redis = CountNotRenewed()
-    redis.keys[f"bancount:{IP}"] = 2
+async def test_a_ban_s_repeat_count_is_raised_and_given_its_month_in_one_step():
+    redis = LiveRedis()
     store = ban_store.BanStore(redis)
-    assert await store.ban(IP, "scan", HOUR, escalate=True) == (WEEK, True)
-    assert WEEK - 60 < store._mem[IP] - time.time() <= WEEK and IP in store._local
+    await store.ban(IP, "scan", HOUR)
+    assert redis.keys[f"bancount:{IP}"] == 1 and redis.count_ends == {f"bancount:{IP}": MONTH}
+    script = ban_store._COUNT_BAN
+    assert script.index("'incr', KEYS[1]") < script.index("'expire', KEYS[1], ARGV[1]") < script.index("return n")
 
 
 @pytest.mark.asyncio

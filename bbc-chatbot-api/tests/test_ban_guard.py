@@ -346,6 +346,11 @@ class _NxRedis:
         self.incrs += 1
         return self.incrs
 
+    async def eval(self, script, numkeys, key, arg):
+        """The ban's repeat count, raised and given its month in one step."""
+        assert script == ban_store._COUNT_BAN
+        return await self.incr(key)
+
     async def expire(self, key, seconds):
         await asyncio.sleep(0)
         return True
@@ -371,12 +376,13 @@ async def test_concurrent_trips_write_one_row_and_one_alert(monkeypatch):
 async def test_redis_ban_claims_with_nx_and_only_the_winner_counts():
     fake = AsyncMock()
     fake.set.side_effect = [True, None]
-    fake.incr.return_value = 1
+    fake.eval.return_value = 1   # the repeat count, raised and given its month in one step (_COUNT_BAN)
     fake.ttl.return_value = 3500
     store = ban_store.BanStore(redis_client=fake)
     assert await store.ban("4.4.4.4", "honeypot", 3600) == (3600, True)
     assert await store.ban("4.4.4.4", "honeypot", 3600) == (3500, False)
-    assert fake.incr.await_count == 1
+    assert [c.args[0] for c in fake.eval.await_args_list] == [ban_store._COUNT_BAN], "counted once, by the winner"
+    assert fake.eval.await_args_list[0].args[1:] == (1, "bancount:4.4.4.4", 30 * 24 * 3600)
     assert fake.set.await_args_list[0].kwargs == {"nx": True, "ex": 3600}
 
 

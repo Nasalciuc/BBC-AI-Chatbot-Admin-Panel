@@ -79,6 +79,12 @@ class _Redis:
         await self._maybe("incr")
         return 2  # a repeat: the ban would double
 
+    async def eval(self, script, numkeys, key, arg):
+        """The ban's repeat count, raised and given its month in one step (20 Dec 2026)."""
+        from app.security import ban_store
+        assert script == ban_store._COUNT_BAN
+        return await self.incr(key)
+
     async def expire(self, key, seconds):
         await self._maybe("expire")
         return True
