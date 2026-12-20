@@ -99,15 +99,19 @@ def _bans(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_redis_failure_before_the_claim_raises_and_is_counted_apart(_bans):
+async def test_a_redis_failure_before_the_claim_is_claimed_in_this_process_once(_bans):
+    """Until 20 Dec 2026 this raised and nothing was banned: a Redis outage lifted every jail. Now the ban is claimed
+    in this process (one winner, as with SET NX), so there is one row and one alert, and never a (0, False) that
+    would read as "another request holds it" (rule 7)."""
     ban_guard, ban_store, rows, alert = _bans
     store = ban_store.BanStore(redis_client=_Redis(fail="set"))
-    with pytest.raises(ConnectionError):
-        await store.ban("6.6.6.6", "honeypot", 3600)
     await ban_guard._ban_identity(store, "6.6.6.6", "honeypot", 3600, alert=True)
-    assert ban_guard.FAIL2BAN_HEALTH["ban_errors"] == 1
-    assert ban_guard.FAIL2BAN_HEALTH["ban_already_held"] == 0
-    assert rows.await_count == 0 and alert.await_count == 0  # no ban, so no row and no alert
+    rows.assert_awaited_once_with("6.6.6.6", "honeypot", 3600)
+    assert alert.await_count == 1 and ban_guard.FAIL2BAN_HEALTH["ban_errors"] == 0
+    await ban_guard._ban_identity(store, "6.6.6.6", "honeypot", 3600, alert=True)
+    assert rows.await_count == 1 and alert.await_count == 1, "the second request finds it held"
+    assert ban_guard.FAIL2BAN_HEALTH["ban_already_held"] == 1
+    assert ban_store.STORE_HEALTH["redis_failures"] >= 2, "both claims, answered here"
 
 
 @pytest.mark.asyncio

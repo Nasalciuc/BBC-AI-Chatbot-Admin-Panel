@@ -159,6 +159,8 @@ async def health_detail(full: bool = False) -> dict:
     from app.security.gates import GATE_HEALTH
     from app.pipeline.slots import SLOTS_HEALTH
     from app.security.ban_guard import FAIL2BAN_HEALTH
+    # The ban store: calls Redis did not answer, and the answers this process gave instead (20 Dec 2026).
+    from app.security.ban_store import STORE_HEALTH
     from app.security.visitor_token import VISITOR_TOKEN_HEALTH
     from app.security.turnstile import TURNSTILE_HEALTH
     from app.security.form_trap import FORM_TRAP_HEALTH
@@ -260,7 +262,7 @@ async def health_detail(full: bool = False) -> dict:
             "role_gates": dict(GATE_HEALTH),
             "output_guard": dict(OUTPUT_GUARD_HEALTH),
             "slots": dict(SLOTS_HEALTH),
-            "fail2ban": dict(FAIL2BAN_HEALTH),
+            "fail2ban": {**FAIL2BAN_HEALTH, "store": dict(STORE_HEALTH)},
             "visitor_token": dict(VISITOR_TOKEN_HEALTH),
             "turnstile": dict(TURNSTILE_HEALTH),
             "form_trap": dict(FORM_TRAP_HEALTH),
@@ -373,7 +375,7 @@ async def health_detail(full: bool = False) -> dict:
         "role_gates": dict(GATE_HEALTH),
         "output_guard": dict(OUTPUT_GUARD_HEALTH),
         "slots": dict(SLOTS_HEALTH),
-        "fail2ban": dict(FAIL2BAN_HEALTH),
+        "fail2ban": {**FAIL2BAN_HEALTH, "store": dict(STORE_HEALTH)},
         "visitor_token": dict(VISITOR_TOKEN_HEALTH),
         "turnstile": dict(TURNSTILE_HEALTH),
         "form_trap": dict(FORM_TRAP_HEALTH),
