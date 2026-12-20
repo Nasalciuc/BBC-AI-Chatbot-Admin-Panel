@@ -2,8 +2,9 @@
 
 The network of the attack of 19 Dec 2026 had been on Spamhaus DROP for weeks. Here: what of somebody else's file is
 believed, when the list in use changes and when it does not, and what the guard does with a listed address in the
-shadow, with the switch on, and with it off. The addresses are documentation ranges (198.51.100.0/24,
-203.0.113.0/24, 2001:db8::/32 is reserved and so never listable: 2a01:db8::/32 stands in).
+shadow, with the switch on, and with it off. The documentation ranges are among the ranges no list may name, so the
+listed networks here are ones that were on DROP on 20 Dec 2026 (223.254.0.0/16, 223.169.0.0/16) and an IPv6 network
+that stands in; the address that is on no list is a documentation one (203.0.113.9).
 """
 
 import asyncio
@@ -30,9 +31,9 @@ from config.settings import settings
 BROWSER = {"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0", "accept-language": "en-US,en;q=0.9"}
 
 HEALTH = net_lists.LISTS_HEALTH
-LISTED, CLEAN = "198.51.100.7", "203.0.113.9"
-V4 = ('{"cidr":"198.51.100.0/24","sblid":"SBL1","rir":"ripencc"}\n'
-      '{"cidr":"192.0.2.0/25","sblid":"SBL2","rir":"arin"}\n'
+LISTED, OTHER, CLEAN = "223.254.7.7", "223.169.2.9", "203.0.113.9"
+V4 = ('{"cidr":"223.254.7.0/24","sblid":"SBL1","rir":"ripencc"}\n'
+      '{"cidr":"223.169.9.0/25","sblid":"SBL2","rir":"arin"}\n'
       '{"type":"metadata","timestamp":1766188800,"size":2,"records":2}\n')
 V6 = '{"cidr":"2a01:db8::/32","sblid":"SBL3","rir":"ripencc"}\n'
 
@@ -176,12 +177,12 @@ def test_a_value_without_any_https_address_keeps_the_default_lists(monkeypatch):
 
 def test_the_json_lines_of_drop_are_read_and_its_note_about_itself_is_no_entry():
     nets, rejected = net_lists.parse(V4)
-    assert [str(n) for n in nets] == ["198.51.100.0/24", "192.0.2.0/25"] and rejected == 0
+    assert [str(n) for n in nets] == ["223.254.7.0/24", "223.169.9.0/25"] and rejected == 0
 
 
 def test_a_plain_text_list_is_read_too_with_its_comments():
-    nets, rejected = net_lists.parse("; Spamhaus DROP\n# another note\n198.51.100.0/24 ; SBL1\n\n192.0.2.0/25#x\n")
-    assert [str(n) for n in nets] == ["198.51.100.0/24", "192.0.2.0/25"] and rejected == 0
+    nets, rejected = net_lists.parse("; Spamhaus DROP\n# another note\n223.254.7.0/24 ; SBL1\n\n223.169.9.0/25#x\n")
+    assert [str(n) for n in nets] == ["223.254.7.0/24", "223.169.9.0/25"] and rejected == 0
 
 
 @pytest.mark.parametrize("line", [
@@ -189,12 +190,17 @@ def test_a_plain_text_list_is_read_too_with_its_comments():
     '{"cidr":"10.1.0.0/16"}', '{"cidr":"172.16.5.0/24"}', '{"cidr":"192.168.0.0/16"}',  # private
     '{"cidr":"127.0.0.0/8"}', '{"cidr":"100.64.0.0/10"}', '{"cidr":"169.254.1.0/24"}',  # local
     '{"cidr":"172.0.0.0/8"}',                                                          # holds a private range
+    '{"cidr":"192.0.2.0/24"}', '{"cidr":"198.51.100.0/24"}', '{"cidr":"203.0.113.128/25"}',  # documentation
+    '{"cidr":"198.18.0.0/15"}', '{"cidr":"192.0.0.0/24"}', '{"cidr":"192.88.99.0/24"}', '{"cidr":"240.0.0.0/8"}',
+    '{"cidr":"2001:db8::/32"}', '{"cidr":"2001:db8:5::/48"}', '{"cidr":"2002:c633:6400::/40"}', '{"cidr":"2001::/32"}',
+    '{"cidr":"64:ff9b::/96"}', '{"cidr":"100::/64"}', '{"cidr":"3fff::/20"}', '{"cidr":"ff02::/16"}',
+    '{"cidr":"64:ff9b:1::/48"}', '{"cidr":"5f00:1::/32"}',
     '{"cidr":"2000::/3"}', '{"cidr":"fd00::/8"}', '{"cidr":"fe80::/64"}', '{"cidr":"::1/128"}',
-    '{"cidr":"not a network"}', '{"cidr":null}', '{"cidr":"198.51.100.0/33"}', '{broken', "words here",
+    '{"cidr":"not a network"}', '{"cidr":null}', '{"cidr":"223.254.7.0/33"}', '{broken', "words here",
 ])
 def test_an_entry_too_wide_reserved_or_no_network_is_left_out_and_counted(line):
     nets, rejected = net_lists.parse(line + "\n" + V4)
-    assert [str(n) for n in nets] == ["198.51.100.0/24", "192.0.2.0/25"] and rejected == 1
+    assert [str(n) for n in nets] == ["223.254.7.0/24", "223.169.9.0/25"] and rejected == 1
 
 
 def test_the_widest_networks_still_believed_are_a_slash_8_and_a_slash_19():
@@ -206,16 +212,16 @@ def test_lists_that_would_refuse_too_much_of_the_internet_are_not_built():
     many = [f"{a}.0.0.0/8" for a in range(40, 48)]                 # 8 × 2^24 = 2^27: the most allowed
     nets, _ = net_lists.parse("\n".join(many))
     assert len(net_lists.build(nets)[4][0]) == 1, "eight neighbours are one network once merged"
-    nets, _ = net_lists.parse("\n".join(many + ["198.51.100.0/24"]))
+    nets, _ = net_lists.parse("\n".join(many + ["223.254.7.0/24"]))
     with pytest.raises(net_lists.ListRefused):
         net_lists.build(nets)
 
 
 def test_lists_with_too_many_networks_are_not_built(monkeypatch):
     monkeypatch.setattr(net_lists, "MAX_NETWORKS", 2)
-    nets, _ = net_lists.parse("198.51.100.0/24\n192.0.2.0/25\n")
+    nets, _ = net_lists.parse("223.254.7.0/24\n223.169.9.0/25\n")
     assert net_lists.build(nets)[4][0]
-    nets, _ = net_lists.parse("198.51.100.0/24\n192.0.2.0/25\n203.0.113.0/24\n")
+    nets, _ = net_lists.parse("223.254.7.0/24\n223.169.9.0/25\n223.169.2.0/24\n")
     with pytest.raises(net_lists.ListRefused):
         net_lists.build(nets)
 
@@ -224,19 +230,19 @@ def test_lists_with_too_many_networks_are_not_built(monkeypatch):
 
 
 def test_an_address_is_listed_from_the_first_to_the_last_of_its_network_and_not_beside_it():
-    use("198.51.100.0/24", "192.0.2.0/25", "2a01:db8::/32")
-    for ip in ("198.51.100.0", "198.51.100.7", "198.51.100.255", "192.0.2.127", "::ffff:198.51.100.7",
+    use("223.254.7.0/24", "223.169.9.0/25", "2a01:db8::/32")
+    for ip in ("223.254.7.0", "223.254.7.7", "223.254.7.255", "223.169.9.127", "::ffff:223.254.7.7",
                "2a01:db8::1", "2a01:db8:ffff:ffff:ffff:ffff:ffff:ffff"):
         assert net_lists.listed(ip), ip
-    for ip in ("198.51.99.255", "198.51.101.0", "192.0.2.128", "192.0.1.255", "2a01:db7::1", "2a01:db9::",
-               "0.0.0.1", "255.255.255.255", "", "unknown", "198.51.100.7:443"):
+    for ip in ("223.254.6.255", "223.254.8.0", "223.169.9.128", "223.169.8.255", "2a01:db7::1", "2a01:db9::",
+               "0.0.0.1", "255.255.255.255", "", "unknown", "223.254.7.7:443"):
         assert not net_lists.listed(ip), ip
 
 
 def test_networks_that_overlap_or_touch_are_one_and_the_addresses_between_two_are_not_listed():
-    use("198.51.100.0/25", "198.51.100.128/25", "198.51.100.64/26", "203.0.113.0/24")
+    use("223.254.7.0/25", "223.254.7.128/25", "223.254.7.64/26", "223.169.2.0/24")
     assert HEALTH["networks"] == 2
-    assert net_lists.listed("198.51.100.200") and net_lists.listed("203.0.113.1")
+    assert net_lists.listed("223.254.7.200") and net_lists.listed("223.169.2.1")
     assert not net_lists.listed("200.0.0.1")
 
 
@@ -246,7 +252,7 @@ def test_nothing_is_listed_while_there_is_no_list():
 
 def test_a_list_older_than_a_week_is_dropped_and_nothing_is_refused_by_it(caplog):
     now = time.time()
-    use("198.51.100.0/24", at=now - net_lists.MAX_AGE_S + 60)
+    use("223.254.7.0/24", at=now - net_lists.MAX_AGE_S + 60)
     assert net_lists.listed(LISTED, now) and HEALTH["stale_dropped"] == 0
     with caplog.at_level("ERROR", logger="app.security.net_lists"):
         assert not net_lists.listed(LISTED, now + 120)
@@ -267,7 +273,7 @@ async def test_a_download_puts_both_lists_in_use_and_keeps_them_in_redis(downloa
     assert {k: HEALTH[k] for k in ("networks", "source", "downloads", "download_failures", "loaded_at")} == {
         "networks": 3, "source": "download", "downloads": 1, "download_failures": 0, "loaded_at": int(now)}
     kept = json.loads(redis.kept[net_lists._KEY])
-    assert kept["at"] == now and sorted(kept["nets"]) == ["192.0.2.0/25", "198.51.100.0/24", "2a01:db8::/32"]
+    assert kept["at"] == now and sorted(kept["nets"]) == ["223.169.9.0/25", "223.254.7.0/24", "2a01:db8::/32"]
     assert redis.ttl[net_lists._KEY] == net_lists.MAX_AGE_S
 
 
@@ -286,9 +292,9 @@ async def test_a_download_that_fails_or_is_empty_leaves_the_last_list_in_use(dow
     assert await net_lists.refresh(1000.0 + time.time()) is True
     was = redis.kept[net_lists._KEY]
     downloads.pages[net_lists.DEFAULT_URLS[1]] = broken            # the second list: the first one came good
-    downloads.pages[net_lists.DEFAULT_URLS[0]] = V4.replace("198.51.100.0/24", "203.0.113.0/24")
+    downloads.pages[net_lists.DEFAULT_URLS[0]] = V4.replace("223.254.7.0/24", "223.169.2.0/24")
     assert await net_lists.refresh() is False
-    assert net_lists.listed(LISTED) and not net_lists.listed(CLEAN), "half a download is not put in use"
+    assert net_lists.listed(LISTED) and not net_lists.listed(OTHER), "half a download is not put in use"
     assert HEALTH["download_failures"] == 1 and HEALTH["downloads"] == 1 and redis.kept[net_lists._KEY] == was
 
 
@@ -329,11 +335,11 @@ async def test_a_start_reads_the_list_from_redis_with_the_time_it_was_downloaded
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kept,errors", [
     (None, 0),                                                                        # nothing kept
-    (json.dumps({"at": 1.0, "nets": ["198.51.100.0/24"]}), 0),                        # too old
-    (json.dumps({"at": 9e12, "nets": ["198.51.100.0/24"]}), 0),                       # from the future
-    (json.dumps({"at": "now", "nets": ["198.51.100.0/24"]}), 1),
-    (json.dumps({"nets": ["198.51.100.0/24"]}), 1),
-    (json.dumps(["198.51.100.0/24"]), 1),
+    (json.dumps({"at": 1.0, "nets": ["223.254.7.0/24"]}), 0),                        # too old
+    (json.dumps({"at": 9e12, "nets": ["223.254.7.0/24"]}), 0),                       # from the future
+    (json.dumps({"at": "now", "nets": ["223.254.7.0/24"]}), 1),
+    (json.dumps({"nets": ["223.254.7.0/24"]}), 1),
+    (json.dumps(["223.254.7.0/24"]), 1),
     ("{not json", 1),
 ])
 async def test_a_copy_that_is_missing_old_or_unreadable_is_not_put_in_use(redis, kept, errors):
@@ -346,7 +352,7 @@ async def test_a_copy_that_is_missing_old_or_unreadable_is_not_put_in_use(redis,
 @pytest.mark.asyncio
 async def test_a_copy_in_redis_goes_through_the_same_checks_as_a_download(redis):
     now = time.time()
-    redis.kept[net_lists._KEY] = json.dumps({"at": now, "nets": ["10.0.0.0/8", "0.0.0.0/0", "198.51.100.0/24"]})
+    redis.kept[net_lists._KEY] = json.dumps({"at": now, "nets": ["10.0.0.0/8", "0.0.0.0/0", "223.254.7.0/24"]})
     assert await net_lists.load_snapshot(now) is True
     assert net_lists.listed(LISTED) and not net_lists.listed("10.1.2.3") and not net_lists.listed(CLEAN)
     redis.kept[net_lists._KEY] = json.dumps({"at": now, "nets": [f"{a}.0.0.0/8" for a in range(40, 49)]})
@@ -366,7 +372,7 @@ async def test_a_redis_that_does_not_answer_at_the_start_is_counted_and_nothing_
 
 @pytest.mark.asyncio
 async def test_with_the_switch_off_nothing_is_read_or_downloaded(monkeypatch, downloads, redis):
-    redis.kept[net_lists._KEY] = json.dumps({"at": time.time(), "nets": ["198.51.100.0/24"]})
+    redis.kept[net_lists._KEY] = json.dumps({"at": time.time(), "nets": ["223.254.7.0/24"]})
     switch(monkeypatch, "off")
     await net_lists.tick()
     assert downloads.asked == [] and not net_lists.listed(LISTED)
@@ -375,7 +381,7 @@ async def test_with_the_switch_off_nothing_is_read_or_downloaded(monkeypatch, do
 @pytest.mark.asyncio
 async def test_a_fresh_copy_in_redis_spares_the_download(downloads, redis):
     now = time.time()
-    redis.kept[net_lists._KEY] = json.dumps({"at": now - 3600, "nets": ["198.51.100.0/24"]})
+    redis.kept[net_lists._KEY] = json.dumps({"at": now - 3600, "nets": ["223.254.7.0/24"]})
     await net_lists.tick(now)
     assert downloads.asked == [] and net_lists.listed(LISTED) and HEALTH["source"] == "redis"
 
@@ -383,13 +389,13 @@ async def test_a_fresh_copy_in_redis_spares_the_download(downloads, redis):
 @pytest.mark.asyncio
 async def test_a_copy_a_day_old_is_used_until_the_download_that_is_due_replaces_it(downloads, redis):
     now = time.time()
-    redis.kept[net_lists._KEY] = json.dumps({"at": now - net_lists.REFRESH_S - 1, "nets": ["203.0.113.0/24"]})
+    redis.kept[net_lists._KEY] = json.dumps({"at": now - net_lists.REFRESH_S - 1, "nets": ["223.169.2.0/24"]})
     downloads.pages[net_lists.DEFAULT_URLS[0]] = ConnectionError("no route")
     await net_lists.tick(now)
-    assert net_lists.listed(CLEAN) and HEALTH["source"] == "redis", "the old copy holds while the download fails"
+    assert net_lists.listed(OTHER) and HEALTH["source"] == "redis", "the old copy holds while the download fails"
     downloads.pages[net_lists.DEFAULT_URLS[0]] = V4
     await net_lists.tick(now + net_lists.RETRY_S + 1)
-    assert net_lists.listed(LISTED) and not net_lists.listed(CLEAN) and HEALTH["source"] == "download"
+    assert net_lists.listed(LISTED) and not net_lists.listed(OTHER) and HEALTH["source"] == "download"
 
 
 @pytest.mark.asyncio
@@ -404,6 +410,73 @@ async def test_a_good_download_is_repeated_after_a_day_and_a_failed_one_after_an
     assert len(downloads.asked) == 3 and HEALTH["download_failures"] == 1, "failed once: not asked again in the hour"
     await net_lists.tick(now + net_lists.REFRESH_S + net_lists.RETRY_S + 2)
     assert len(downloads.asked) == 4 and HEALTH["download_failures"] == 2
+
+
+@pytest.mark.asyncio
+async def test_switched_off_between_two_lists_the_second_is_not_downloaded_and_nothing_is_waited_out(
+        monkeypatch, downloads):
+    now = time.time()
+    use("223.169.2.0/24", at=now - net_lists.REFRESH_S - 1)        # in use, and a download is due
+    first = downloads.pages[net_lists.DEFAULT_URLS[0]]
+
+    async def download(url):
+        downloads.asked.append(url)
+        switch(monkeypatch, "off")                                 # somebody switches it off while the first comes
+        return first
+
+    monkeypatch.setattr(net_lists, "_download", download)
+    await net_lists.tick(now)
+    assert downloads.asked == [net_lists.DEFAULT_URLS[0]], "the second list is not asked for"
+    assert net_lists.listed(OTHER) and not net_lists.listed(LISTED), "the list in use stays"
+    assert HEALTH["download_failures"] == 0 == HEALTH["downloads"], "stopped, not failed"
+    switch(monkeypatch, "shadow")
+    monkeypatch.setattr(net_lists, "_download", downloads)
+    await net_lists.tick(now + 1)
+    assert net_lists.listed(LISTED) and HEALTH["downloads"] == 1, "back on: downloaded at the next look, no hour waited"
+
+
+@pytest.mark.asyncio
+async def test_a_deploy_knows_the_listed_networks_at_once_and_only_the_download_waits(monkeypatch, redis):
+    redis.kept[net_lists._KEY] = json.dumps({"at": time.time() - 60, "nets": ["223.254.7.0/24"]})
+    known_at_first_sleep = []
+
+    async def sleep(seconds):
+        known_at_first_sleep.append((seconds, net_lists.listed(LISTED), HEALTH["source"]))
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(net_lists.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await net_lists._refresh_forever()
+    assert known_at_first_sleep == [(net_lists.FIRST_AFTER_S, True, "redis")]
+
+
+@pytest.mark.asyncio
+async def test_with_the_switch_off_a_deploy_does_not_read_the_copy(monkeypatch, redis):
+    redis.kept[net_lists._KEY] = json.dumps({"at": time.time() - 60, "nets": ["223.254.7.0/24"]})
+    switch(monkeypatch, "off")
+
+    async def sleep(seconds):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(net_lists.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await net_lists._refresh_forever()
+    assert not net_lists.listed(LISTED) and HEALTH["source"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_first_read_that_breaks_is_counted_and_the_task_goes_on(monkeypatch):
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(net_lists.asyncio, "sleep", sleep)
+    monkeypatch.setattr(net_lists, "load_snapshot", AsyncMock(side_effect=RuntimeError("broke")))
+    with pytest.raises(asyncio.CancelledError):
+        await net_lists._refresh_forever()
+    assert waits == [net_lists.FIRST_AFTER_S] and HEALTH["snapshot_errors"] == 1
 
 
 @pytest.mark.asyncio
@@ -433,7 +506,7 @@ async def test_the_task_waits_before_its_first_look_and_survives_a_look_that_bre
 
 @pytest.mark.asyncio
 async def test_in_the_shadow_a_listed_address_is_counted_and_let_through(caplog):
-    use("198.51.100.0/24")
+    use("223.254.7.0/24")
     mw, app = guard()
     with caplog.at_level("WARNING", logger="app.security.net_lists"):
         assert await ask(mw, "/api/chat/config", ip=LISTED) == 200
@@ -444,7 +517,7 @@ async def test_in_the_shadow_a_listed_address_is_counted_and_let_through(caplog)
 
 @pytest.mark.asyncio
 async def test_with_the_switch_on_a_listed_address_is_refused_at_its_first_request_and_others_are_not(monkeypatch):
-    use("198.51.100.0/24")
+    use("223.254.7.0/24")
     switch(monkeypatch, "on")
     mw, app = guard()
     assert await ask(mw, "/api/chat/config", ip=LISTED) == 403
@@ -456,7 +529,7 @@ async def test_with_the_switch_on_a_listed_address_is_refused_at_its_first_reque
 
 @pytest.mark.asyncio
 async def test_with_the_switch_on_but_the_jails_in_their_shadow_nobody_is_refused(monkeypatch):
-    use("198.51.100.0/24")
+    use("223.254.7.0/24")
     switch(monkeypatch, "on")
     monkeypatch.setenv("FAIL2BAN_ENFORCE", "false")
     mw, app = guard()
@@ -466,7 +539,7 @@ async def test_with_the_switch_on_but_the_jails_in_their_shadow_nobody_is_refuse
 
 @pytest.mark.asyncio
 async def test_with_the_switch_off_a_listed_address_is_neither_refused_nor_counted(monkeypatch):
-    use("198.51.100.0/24")
+    use("223.254.7.0/24")
     switch(monkeypatch, "off")
     mw, app = guard()
     assert await ask(mw, "/api/chat/config", ip=LISTED) == 200
@@ -475,7 +548,7 @@ async def test_with_the_switch_off_a_listed_address_is_neither_refused_nor_count
 
 @pytest.mark.asyncio
 async def test_an_address_named_in_the_forwarded_header_is_read_like_the_peer_s(monkeypatch):
-    use("198.51.100.0/24")
+    use("223.254.7.0/24")
     switch(monkeypatch, "on")
     mw, app = guard()
     assert await ask(mw, "/api/chat/config", ip=CLEAN, headers={**BROWSER, "x-forwarded-for": LISTED}) == 403
@@ -487,18 +560,18 @@ async def test_an_address_named_in_the_forwarded_header_is_read_like_the_peer_s(
 
 @pytest.mark.asyncio
 async def test_an_ignored_address_named_beside_another_one_is_not_what_refuses_the_request(monkeypatch):
-    use("198.51.100.0/24")
+    use("223.254.7.0/24")
     switch(monkeypatch, "on")
     monkeypatch.setattr(settings, "ban_ignore_ips", LISTED)
     mw, app = guard()
     assert await ask(mw, "/api/chat/config", ip=CLEAN, headers={**BROWSER, "x-forwarded-for": LISTED}) == 200
     assert await ask(mw, "/api/chat/config", ip=LISTED, headers={**BROWSER, "x-forwarded-for": CLEAN}) == 200
-    assert await ask(mw, "/api/chat/config", ip=CLEAN, headers={**BROWSER, "x-forwarded-for": "198.51.100.8"}) == 403
+    assert await ask(mw, "/api/chat/config", ip=CLEAN, headers={**BROWSER, "x-forwarded-for": "223.254.7.8"}) == 403
 
 
 @pytest.mark.asyncio
 async def test_the_list_never_reaches_an_ignored_address_a_signed_in_operator_or_an_excluded_path(monkeypatch, secret):
-    use("198.51.100.0/24")
+    use("223.254.7.0/24")
     switch(monkeypatch, "on")
     mw, app = guard()
     for path in ("/health", "/health/detail", "/api/cron/sweep", "/api/integration/whatsapp/webhook"):

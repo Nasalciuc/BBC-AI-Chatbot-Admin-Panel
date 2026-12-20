@@ -11,7 +11,8 @@ a list refuses it at its first request.
     One network per line, as JSON ({"cidr": "1.2.3.0/24", ...}) or as plain text ("1.2.3.0/24 ; note").
 
 The list is somebody else's file, so it is not believed whole:
-  * a network wider than /8 (IPv6: /19), or one that touches a private, local or reserved range, is left out;
+  * a network wider than /8 (IPv6: /19), or one that touches a private, local, documentation or otherwise
+    special-purpose range (_NEVER), is left out;
   * a list that would refuse more than 1/32 of the IPv4 internet, or holds more than MAX_NETWORKS, is not used;
   * a download that fails, or in which one list is empty, changes nothing: the last good list stays;
   * a list older than MAX_AGE_S is dropped (networks leave DROP when they are returned to honest owners), and
@@ -52,10 +53,15 @@ _MIN_PREFIX = {4: 8, 6: 19}
 MAX_V4_ADDRESSES = 2 ** 27
 _KEY = "f2b:netlist:drop"
 _MODES = ("off", "shadow", "on")
-# Ranges no public list may name: this deployment's own networks and the ones that are nobody's on the internet.
+# Ranges no public list may name: this deployment's own networks and the ones that are nobody's on the internet
+# (IANA's special-purpose registries: private, shared, loopback, link-local, protocol assignments, documentation,
+# benchmarking, relays and translation, multicast, reserved).
 _NEVER = tuple(ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-    "192.168.0.0/16", "224.0.0.0/3", "::/8", "fc00::/7", "fe80::/10", "ff00::/8",
+    "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+    "203.0.113.0/24", "224.0.0.0/3",
+    "::/8", "100::/64", "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20", "5f00::/16",   # ::/8 holds 64:ff9b::
+    "fc00::/7", "fe80::/10", "ff00::/8",
 ))
 
 LISTS_HEALTH: dict[str, Any] = {
@@ -255,6 +261,10 @@ async def refresh(now: Optional[float] = None) -> bool:
     nets: list = []
     rejected = 0
     for url in urls():
+        if mode() == "off":
+            # Switched off while the lists were coming: nothing more is downloaded, the list in use stays.
+            logger.info("[net-lists] FAIL2BAN_DROP_LIST went off during a download: stopped")
+            return False
         try:
             got, left_out = parse(await _download(url))
         except Exception as e:
@@ -293,10 +303,20 @@ async def tick(now: Optional[float] = None) -> None:
     if now < _STATE["next_try"] or (_STATE["at"] and now - _STATE["at"] < REFRESH_S):
         return
     ok = await refresh(now)
+    if mode() == "off":
+        return  # stopped by the switch, not failed: nothing to wait out when it comes back on
     _STATE["next_try"] = now + (REFRESH_S if ok else RETRY_S)
 
 
 async def _refresh_forever() -> None:
+    # The copy in Redis is read at once: a deploy must not leave a minute in which no listed network is known.
+    # Only the download waits.
+    try:
+        if mode() != "off" and await load_snapshot():
+            logger.info(f"[net-lists] {LISTS_HEALTH['networks']} networks read from Redis")
+    except Exception as e:
+        LISTS_HEALTH["snapshot_errors"] += 1
+        logger.error(f"[net-lists] the first read from Redis failed: {type(e).__name__}: {e}")
     await asyncio.sleep(FIRST_AFTER_S)
     while True:
         try:
