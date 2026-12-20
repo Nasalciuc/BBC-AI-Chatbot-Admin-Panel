@@ -184,6 +184,10 @@ async def health_detail(full: bool = False) -> dict:
     # /chat for a conversation of another visitor, refused (CodeRabbit #270); after the closing: kept, resent,
     # unsaved (#271).
     from app.api.chat import AFTER_CONTACT_HEALTH, CHAT_OWNER_HEALTH, POST_SALE_HEALTH
+    # The widget's door: channel ids refused there, chats with no visitor id counted (20 Dec 2026); who may not
+    # change the knowledge base.
+    from app.security.channel_ids import CHAT_DOOR_HEALTH
+    from app.api.kb import KB_GATE_HEALTH
     # The answers to the question after the contact that filled the lead, by path; those not recorded, and the
     # questions that could not be read (29 Nov 2026).
     from app.pipeline.after_contact import ANSWER_HEALTH as AFTER_CONTACT_ANSWER_HEALTH
@@ -282,6 +286,8 @@ async def health_detail(full: bool = False) -> dict:
             "team_presence": dict(TEAM_PRESENCE_HEALTH),
             "offers": dict(OFFERS_HEALTH),
             "chat_owner": dict(CHAT_OWNER_HEALTH),
+            "chat_door": dict(CHAT_DOOR_HEALTH),
+            "kb_gate": dict(KB_GATE_HEALTH),
             "post_sale": dict(POST_SALE_HEALTH),
             "after_contact": dict(AFTER_CONTACT_HEALTH),
             "after_contact_answers": dict(AFTER_CONTACT_ANSWER_HEALTH),
@@ -395,6 +401,8 @@ async def health_detail(full: bool = False) -> dict:
         "team_presence": dict(TEAM_PRESENCE_HEALTH),
         "offers": dict(OFFERS_HEALTH),
         "chat_owner": dict(CHAT_OWNER_HEALTH),
+        "chat_door": dict(CHAT_DOOR_HEALTH),
+        "kb_gate": dict(KB_GATE_HEALTH),
         "post_sale": dict(POST_SALE_HEALTH),
         "after_contact_answers": dict(AFTER_CONTACT_ANSWER_HEALTH),
         "note_bandit": dict(NOTE_BANDIT_HEALTH),

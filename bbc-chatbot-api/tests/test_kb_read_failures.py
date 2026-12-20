@@ -26,6 +26,8 @@ from app.db import supabase as db  # noqa: E402
 def _client() -> TestClient:
     app = FastAPI()
     app.include_router(kb.router, prefix="/api")
+    # The sync is management's (kb.kb_editor, 20 Dec 2026); these tests are about what a failed read answers.
+    app.dependency_overrides[kb.get_current_user] = lambda: {"id": "u-admin", "role": "admin"}
     return TestClient(app)
 
 

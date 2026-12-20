@@ -1,8 +1,10 @@
 """Auth endpoints — login + invite."""
 
 import asyncio
+import hashlib
 import ipaddress
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -13,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from config.settings import settings
 from app.db import supabase as db
+from app.flags import flag
 from app.security.auth import get_current_user
 from app.security.client_ip import client_ip
 from app.security.crm_token import PURPOSE_LOGIN, verify_crm_token
@@ -350,7 +353,44 @@ class CrmExchangeRequest(BaseModel):
 # The CRM dock opens a panel session on every CRM page (~4,000 a weekday on
 # 9 Nov): one INFO line each buried everything else. Counted here, in
 # /health/detail → sso; only the refusals stay log lines.
-SSO_HEALTH = {"ok": 0, "token_refused": 0, "no_email": 0, "unknown_user": 0, "inactive": 0, "lookup_failed": 0}
+SSO_HEALTH = {"ok": 0, "token_refused": 0, "no_email": 0, "unknown_user": 0, "inactive": 0, "lookup_failed": 0,
+              "replayed": 0, "replay_refused": 0}
+
+# A CRM token that already opened a session, until it expires: its SHA-256 → its `exp`. A token read from a log, a
+# proxy or a browser's history opens one more session as long as it lives; here that second use is counted
+# (sso.replayed), and refused with SSO_SINGLE_USE on (app.flags, off until the count says the CRM itself never
+# sends one twice). This process's memory: the API runs one worker, and a restart forgets at most one token's life.
+_SSO_USED: dict = {}
+_SSO_USED_MAX = 20000
+
+
+def _sso_key(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
+
+
+def _sso_take(token: str, exp) -> bool:
+    """Mark the token used. True when it was used before (and has not expired since)."""
+    now = time.time()
+    if len(_SSO_USED) >= _SSO_USED_MAX // 2:
+        for k in [k for k, until in _SSO_USED.items() if until <= now]:
+            del _SSO_USED[k]
+        for k in sorted(_SSO_USED, key=_SSO_USED.get)[: max(0, len(_SSO_USED) - _SSO_USED_MAX + 1)]:
+            del _SSO_USED[k]
+    key = _sso_key(token)
+    before = _SSO_USED.get(key, 0) > now
+    try:
+        until = float(exp)
+    except (TypeError, ValueError):  # noqa: silent — verify_crm_token required a numeric exp; five minutes if not
+        until = now + 300
+    if not before:
+        _SSO_USED[key] = until
+    return before
+
+
+def _sso_give_back(token: str, replay: bool) -> None:
+    """An exchange that opened no session did not use the token up (the dock asks again after a failed lookup)."""
+    if not replay:
+        _SSO_USED.pop(_sso_key(token), None)
 
 
 @router.post("/sso/crm-exchange", response_model=LoginResponse)
@@ -371,6 +411,22 @@ async def crm_sso_exchange(req: CrmExchangeRequest, _rate: None = Depends(check_
         SSO_HEALTH["token_refused"] += 1
         raise
 
+    replay = _sso_take(req.token, payload.get("exp"))
+    if replay:
+        SSO_HEALTH["replayed"] += 1
+        if flag("SSO_SINGLE_USE", False):
+            SSO_HEALTH["replay_refused"] += 1
+            logger.warning("CRM SSO exchange: a token that already opened a session, refused")
+            raise HTTPException(401, "SSO token already used — please reload from the CRM")
+    try:
+        return await _crm_session(payload)
+    except Exception:
+        _sso_give_back(req.token, replay)
+        raise
+
+
+async def _crm_session(payload: dict) -> LoginResponse:
+    """The session for a verified CRM token's user (crm_sso_exchange)."""
     email = payload.get("email")
     if not email:
         SSO_HEALTH["no_email"] += 1

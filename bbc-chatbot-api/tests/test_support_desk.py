@@ -1113,6 +1113,64 @@ async def test_a_booking_found_only_by_the_typed_reference_is_not_told_to_the_cl
 
 
 @pytest.mark.asyncio
+async def test_a_booking_found_only_by_the_typed_reference_never_ends_the_intake_sooner():
+    """20 Dec 2026: an intake that handed over at once only for a reference that exists and flies within 3 days told
+    a stranger both. The client sees today's next question; the agent gets URGENT at the handover."""
+    d = wa_desk(reads=[{"has_booking": True, "type": "change", "client_code": "AB12CD"},
+                       {"change_wanted": "one day later"}])
+    try:
+        lookup = AsyncMock(side_effect=[("not_found", []), ("found", [booking(travel_within_3_days=True)])])
+        resp, turn, _ = await wa_turn("I want to change my booking AB12CD", lookup)
+        assert resp.message == EN["ask_change"]["en"], "the same next question as for a reference nobody has"
+        assert turn.handover is None and "AB12CD" not in resp.message
+        assert sd.SUPPORT_HEALTH["not_told"] == 1
+        resp2, turn2, _ = await wa_turn("One day later please", lookup)
+        assert resp2.message == EN["sent"]["en"]
+        assert turn2.handover == "support request taken down" and turn2.support["urgent"] is True
+        assert "URGENT" in turn2.support["summary"]
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_the_same_words_for_a_reference_nobody_has_read_the_same():
+    d = wa_desk(reads=[{"has_booking": True, "type": "change", "client_code": "AB12CD"}])
+    try:
+        lookup = AsyncMock(return_value=("not_found", []))
+        resp, turn, _ = await wa_turn("I want to change my booking AB12CD", lookup)
+        assert resp.message == EN["ask_change"]["en"] and turn.handover is None
+    finally:
+        d.stop()
+
+
+@pytest.mark.asyncio
+async def test_the_number_stored_on_the_chat_asks_the_crm_nothing_without_a_whatsapp_turn():
+    """20 Dec 2026: the lookup's number is the one the running WhatsApp turn came from. A message that reached a
+    WhatsApp chat any other way is never answered with the stored number's booking."""
+    d = wa_desk(reads=[{"has_booking": True, "type": "status"}])
+    try:
+        lookup = AsyncMock(return_value=("found", [booking()]))
+        with patch.object(sd, "booking_lookup", new=lookup):
+            resp = await sd.turn(req(), "What is the status of my booking?")
+        lookup.assert_not_awaited()
+        assert resp is None or "AB12CD" not in resp.message
+        assert sd._phone(CONV, d.conv) is None and d.conv["visitor_phone"] == WA_PHONE
+    finally:
+        d.stop()
+
+
+def test_the_running_turns_number_is_the_lookups():
+    from app.services import whatsapp_channel as wa
+
+    with wa._collecting(CONV) as turn:
+        turn.phone = WA_PHONE
+        assert sd._phone(CONV, {"visitor_phone": "+12025550199"}) == WA_PHONE
+        assert sd._phone("c0000000-0000-4000-8000-00000000ffff", {"visitor_phone": WA_PHONE}) is None
+        turn.phone = "not a number"
+        assert sd._phone(CONV, {"visitor_phone": WA_PHONE}) is None
+
+
+@pytest.mark.asyncio
 async def test_a_reference_that_names_one_of_the_numbers_bookings_is_told():
     d = wa_desk(reads=[{"has_booking": True, "type": "status"}, {"client_code": "AB12CD"}])
     try:
