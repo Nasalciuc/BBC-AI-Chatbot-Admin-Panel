@@ -536,6 +536,23 @@ class LiveRedis:
         self._check()
         return self.values.get(key) if key in self.keys else None
 
+    async def eval(self, script, numkeys, key, arg):
+        """The store's two scripts, each as Redis would run it: in one step."""
+        self._check()
+        self.evals = getattr(self, "evals", 0) + 1
+        assert numkeys == 1
+        if script == ban_store._STRIKE:
+            self.keys[key] = (self.keys.get(key) or 0) + 1
+            ends = getattr(self, "ends", None)
+            if ends is not None and key not in ends:
+                ends[key] = arg
+            return self.keys[key]
+        assert script == ban_store._DROP_OWN_CLAIM
+        if key in self.keys and self.values.get(key) == arg:
+            del self.keys[key]
+            return 1
+        return 0
+
     async def exists(self, key):
         self._check()
         return int(key in self.keys)
@@ -1337,44 +1354,50 @@ async def test_a_count_grown_here_during_an_outage_is_not_lowered_by_redis_s_sma
 # ── the fourth control of #338 (20 Dec 2026) ──────────────────────
 
 
-class ExpireFailsOnce(LiveRedis):
-    """The first EXPIRE fails: the counter it was for is left without an end (TTL -1)."""
+class StrikesInRedis(LiveRedis):
+    """`ends`: the windows of the strike counts (a count in `keys` with none has no end: TTL -1)."""
 
     def __init__(self):
         super().__init__()
-        self.ends, self.failed = {}, False
+        self.ends = {}
 
-    async def expire(self, key, seconds):
-        if not self.failed:
-            self.failed = True
-            raise ConnectionError("reply lost")
-        self.ends[key] = seconds
-        return True
 
-    async def ttl(self, key):
-        return self.ends.get(key, -1 if key in self.keys else -2)
+@pytest.mark.asyncio
+async def test_a_strike_in_redis_is_counted_and_given_its_window_in_one_step():
+    redis = StrikesInRedis()
+    store = ban_store.BanStore(redis)
+    assert await store.strike("scan:x", 300) == 1 and redis.ends == {"strike:scan:x": 300}
+    assert redis.evals == 1 and "scan:x" not in store._strikes, "one call to Redis, no second count here"
+    script = ban_store._STRIKE
+    assert script.index("'incr', KEYS[1]") < script.index("'ttl', KEYS[1]) == -1") < script.index("'expire', KEYS[1]")
 
 
 @pytest.mark.asyncio
 async def test_a_strike_count_left_without_an_end_is_given_its_window_at_the_next_strike():
-    redis = ExpireFailsOnce()
+    redis = StrikesInRedis()
+    redis.keys["strike:scan-own:x"] = 1                    # counted once, its window lost
     store = ban_store.BanStore(redis)
-    assert await store.strike("scan-own:x", 300) == 1      # counted in Redis, its window lost
-    assert "strike:scan-own:x" not in redis.ends and "scan-own:x" not in store._strikes, "no second count here"
-    assert ban_store.STORE_HEALTH == {"redis_failures": 1, "memory_answers": 0, "lifted_meanwhile": 0}
     assert await store.strike("scan-own:x", 300) == 2
     assert redis.ends["strike:scan-own:x"] == 300
 
 
 @pytest.mark.asyncio
 async def test_a_strike_count_that_has_its_window_keeps_it():
-    redis = ExpireFailsOnce()
-    redis.failed = True
+    redis = StrikesInRedis()
     store = ban_store.BanStore(redis)
     await store.strike("scan:x", 300)
     redis.ends["strike:scan:x"] = 120                      # 120 seconds of its window are left
     assert await store.strike("scan:x", 300) == 2
     assert redis.ends["strike:scan:x"] == 120, "a later strike does not start the window again"
+
+
+@pytest.mark.asyncio
+async def test_a_strike_redis_does_not_answer_is_counted_here():
+    redis = StrikesInRedis()
+    redis.down = True
+    store = ban_store.BanStore(redis)
+    assert await store.strike("scan:x", 300) == 1 and await store.strike("scan:x", 300) == 2
+    assert ban_store.STORE_HEALTH == {"redis_failures": 2, "memory_answers": 2, "lifted_meanwhile": 0}
 
 
 @pytest.mark.asyncio
@@ -1511,17 +1534,108 @@ async def test_each_claim_in_redis_carries_its_own_name():
     assert first.startswith("scan:") and redis.values[f"ban:{IP}"] != first
 
 
+def test_the_take_back_is_one_compare_and_delete_in_redis():
+    script = ban_store._DROP_OWN_CLAIM
+    assert "redis.call('get', KEYS[1]) == ARGV[1]" in script and "redis.call('del', KEYS[1])" in script
+
+
 class TakeBackFails(UnbanOvertakenBySet):
-    async def get(self, key):
-        raise ConnectionError("down")
+    """… and the take-back fails while `evals_fail`. The unban comes once, with the first SET."""
+
+    evals_fail, unbanned = True, False
+
+    async def set(self, key, value, nx=False, ex=None):
+        if self.unbanned:
+            return await LiveRedis.set(self, key, value, nx=nx, ex=ex)
+        self.unbanned = True
+        return await super().set(key, value, nx=nx, ex=ex)
+
+    async def eval(self, script, numkeys, key, name):
+        if self.evals_fail:
+            raise ConnectionError("down")
+        return await super().eval(script, numkeys, key, name)
 
 
 @pytest.mark.asyncio
-async def test_a_claim_overtaken_by_an_unban_that_cannot_be_taken_back_is_counted():
+async def test_a_claim_overtaken_by_an_unban_that_cannot_be_taken_back_is_counted_and_kept_by_name():
     redis = TakeBackFails()
     store = redis.store = ban_store.BanStore(redis)
     assert await store.ban(IP, "scan", HOUR) == (0, False)
     assert ban_store.STORE_HEALTH == {"redis_failures": 1, "memory_answers": 0, "lifted_meanwhile": 1}
+    assert store._overtaken[IP][0] == redis.values[f"ban:{IP}"] and f"ban:{IP}" in redis.keys
+
+
+@pytest.mark.asyncio
+async def test_an_overtaken_claim_still_in_redis_is_not_believed_and_is_taken_back_at_the_next_read():
+    redis = TakeBackFails()
+    store = redis.store = ban_store.BanStore(redis)
+    await store.ban(IP, "scan", HOUR)
+    assert await store.is_banned(IP) is False and IP not in store._mem, "Redis shows the lifted claim: not believed"
+    redis.evals_fail = False
+    assert await store.is_banned(IP) is False
+    assert f"ban:{IP}" not in redis.keys and store._overtaken == {}
+
+
+@pytest.mark.asyncio
+async def test_an_overtaken_claim_is_taken_back_before_the_address_is_banned_again():
+    redis = TakeBackFails()
+    store = redis.store = ban_store.BanStore(redis)
+    await store.ban(IP, "scan", HOUR)
+    redis.evals_fail = False
+    assert (await store.ban(IP, "scan", HOUR))[1] is True, "the lifted claim does not answer 'held' for the new one"
+    assert store._overtaken == {} and await store.is_banned(IP) is True
+
+
+@pytest.mark.asyncio
+async def test_the_take_back_of_an_overtaken_claim_leaves_another_request_s_ban_alone():
+    redis = TakeBackFails()
+    store = redis.store = ban_store.BanStore(redis)
+    await store.ban(IP, "scan", HOUR)
+    redis.evals_fail = False
+    redis.values[f"ban:{IP}"] = "scan:another-claim"       # since then the key is another request's ban
+    assert await store.is_banned(IP) is True and f"ban:{IP}" in redis.keys and store._overtaken == {}
+
+
+@pytest.mark.asyncio
+async def test_an_overtaken_claim_that_ended_by_itself_is_forgotten_and_an_unban_forgets_it_too():
+    redis = TakeBackFails()
+    store = redis.store = ban_store.BanStore(redis)
+    await store.ban(IP, "scan", HOUR)
+    name = store._overtaken[IP][0]
+    store._overtaken[IP] = (name, time.time() - 1)         # its hour ran out: Redis dropped the key by itself
+    redis.keys.pop(f"ban:{IP}")
+    assert await store.is_banned(IP) is False and store._overtaken == {}, "no call to Redis for it, none needed"
+    store._overtaken[IP] = (name, time.time() + HOUR)
+    assert await store.unban(IP) is True and store._overtaken == {}
+
+
+@pytest.mark.asyncio
+async def test_a_hold_for_a_ban_another_request_holds_gives_way_to_the_time_redis_confirms_but_is_never_claimed_over():
+    store = ban_store.BanStore(LostClaim())
+    assert await store.ban(IP, "scan", HOUR) == (0, False)
+    assert IP in store._unconfirmed and IP not in store._provisional
+    assert store._ban_here(IP, HOUR, False)[1] is False, "somebody's ban: an outage call writes no second row"
+    store._remember(IP, 5, store._started())               # Redis: five seconds are left of it
+    assert 0 < store._mem[IP] - time.time() <= 5 and IP not in store._unconfirmed
+
+
+@pytest.mark.asyncio
+async def test_a_ban_known_here_is_not_cut_to_a_minute_when_another_request_s_claim_cannot_be_read():
+    store = ban_store.BanStore(LostClaim())
+    store._mem[IP] = time.time() + DAY
+    await store.ban(IP, "scan", HOUR)
+    assert IP not in store._unconfirmed and store._mem[IP] - time.time() > HOUR
+
+
+@pytest.mark.asyncio
+async def test_many_members_leaving_one_key_at_once_do_not_cost_their_square():
+    store = ban_store.BanStore()
+    old = time.time() - 700
+    store._distinct["enum:flood"] = {f"c{i}": old for i in range(80_000)}
+    store._windows["enum:flood"] = 600
+    started = time.perf_counter()
+    assert await store.distinct("enum:flood", "new", 600) == 1
+    assert time.perf_counter() - started < 1, "the reviewer measured 1.9 s for 80,000 with the first key asked again"
 
 
 @pytest.mark.asyncio
