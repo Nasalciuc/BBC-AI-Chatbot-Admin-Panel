@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
+from collections import deque
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -61,7 +63,7 @@ class BanStore:
         # Addresses refused here for a minute at most while a parallel call's claim is still on its way: nobody's
         # ban yet, so a call that has to claim in this process claims over it (_ban_here).
         self._provisional: set = set()
-        self._strikes: dict[str, list[float]] = {}  # key -> hit times (memory mode)
+        self._strikes: dict[str, deque] = {}  # key -> hit times, oldest first (memory mode)
         self._auth_emails: dict[str, dict[str, float]] = {}  # ip -> {email: last seen}
         self._distinct: dict[str, dict[str, float]] = {}     # key -> {member: last seen}
         self._windows: dict[str, int] = {}    # a strike's or a distinct count's key -> its own window (seconds)
@@ -133,9 +135,12 @@ class BanStore:
         dropped (a late reply must not bring a lifted ban back)."""
         if self._lifted_since(ip, started):
             return
-        self._provisional.discard(ip)   # known now, whatever was held meanwhile
+        # What was only held meanwhile gives way to what is known now, shorter too; a ban already known keeps
+        # the longer of the two ends.
+        held = 0 if ip in self._provisional else self._mem.get(ip, 0)
+        self._provisional.discard(ip)
         self._room(self._mem, ip, lambda k, until: until)
-        self._mem[ip] = max(self._mem.get(ip, 0), time.time() + max(1, int(seconds)))
+        self._mem[ip] = max(held, time.time() + max(1, int(seconds)))
 
     async def is_banned(self, ip: str) -> bool:
         if not ip:
@@ -209,8 +214,16 @@ class BanStore:
 
     async def _ban_in_redis(self, ip: str, jail: str, seconds: int, escalate: bool, repeat: bool) -> tuple[int, bool]:
         unbans = self._started()
+        left = self._mem.get(ip, 0) - time.time()
+        if ip in self._local and left > 0:
+            # Claimed in this process while Redis did not answer, and still running: Redis never had it, so its
+            # SET NX would say "yours" and the same ban would be counted and recorded a second time.
+            return max(1, int(left)), False
+        # The value names this one claim (nothing reads the jail from it), so that a claim an unban overtook can
+        # take back its own key and no other.
+        mine = f"{jail}:{uuid.uuid4().hex}"
         try:
-            claimed = await self._redis.set(f"ban:{ip}", jail, nx=True, ex=max(1, int(seconds)))
+            claimed = await self._redis.set(f"ban:{ip}", mine, nx=True, ex=max(1, int(seconds)))
         except Exception as e:
             if self._claiming.get(ip, 0) > 1:
                 # Another call for this address is at Redis right now and may hold the claim: the ban is its to
@@ -240,6 +253,18 @@ class BanStore:
             if ttl:
                 self._remember(ip, ttl, unbans)
             return ttl, False
+        if self._lifted_since(ip, unbans):
+            # The address was unbanned while the SET was on its way, and Redis may have applied the SET after
+            # the unban's DELETE: the lifted ban would be back. This claim's own key is taken away again; no
+            # count, no row, said apart (lifted_meanwhile).
+            STORE_HEALTH["lifted_meanwhile"] += 1
+            try:
+                if await self._redis.get(f"ban:{ip}") in (mine, mine.encode()):
+                    await self._redis.delete(f"ban:{ip}")
+            except Exception as e:
+                STORE_HEALTH["redis_failures"] += 1
+                logger.warning(f"[ban-store] a ban claimed after an unban could not be taken back: {type(e).__name__}")
+            return 0, False
         if not repeat:
             self._remember(ip, seconds, unbans)
             return int(seconds), True
@@ -325,11 +350,17 @@ class BanStore:
                 logger.debug(f"[ban-store] strike: Redis failed: {type(e).__name__}")
                 self._redis_failed("strike", e)
         now = time.time()
-        hits = [t for t in self._strikes.get(key, []) if t > now - window]
+        # The times of one key, oldest first: those that left the window go from the front, the new one comes at
+        # the back. Never rebuilt per strike: a flood on one key while Redis is down would cost its square on the
+        # event loop (the reviewer of #338).
+        hits = self._strikes.get(key)
+        if not isinstance(hits, deque):
+            self._room(self._strikes, key, lambda k, times: self._counter_ends(k, times[-1] if times else 0))
+            hits = self._strikes[key] = deque(hits or ())
+        while hits and hits[0] <= now - window:
+            hits.popleft()
         hits.append(now)
-        self._room(self._strikes, key, lambda k, times: self._counter_ends(k, times[-1] if times else 0))
         self._windows[key] = window
-        self._strikes[key] = hits
         self._trim_windows()
         return len(hits)
 
@@ -360,13 +391,19 @@ class BanStore:
                 logger.debug(f"[ban-store] distinct: Redis failed: {type(e).__name__}")
                 self._redis_failed("distinct", e)
         now = time.time()
+        # The members of one key in the order they were last seen (the one seen now goes to the back): those that
+        # left the window go from the front. Never all read per call, for the same reason as the strikes.
         self._room(self._distinct, key,
-                   lambda k, members: self._counter_ends(k, max(members.values()) if members else 0))
+                   lambda k, members: self._counter_ends(k, next(reversed(members.values())) if members else 0))
         self._windows[key] = window
         seen = self._distinct.setdefault(key, {})
-        for k in [k for k, t in seen.items() if t < now - window]:
-            seen.pop(k, None)
+        seen.pop(member, None)
         seen[member] = now
+        while seen:
+            oldest = next(iter(seen))
+            if seen[oldest] >= now - window:
+                break
+            del seen[oldest]
         self._trim_windows()   # after the count is in its table: the trim keeps only the windows of counts held
         return len(seen)
 

@@ -518,7 +518,7 @@ class LiveRedis:
     """Enough of Redis for a ban; `down` makes every call fail."""
 
     def __init__(self):
-        self.keys, self.down = {}, False
+        self.keys, self.values, self.down = {}, {}, False
 
     def _check(self):
         if self.down:
@@ -529,7 +529,12 @@ class LiveRedis:
         if nx and key in self.keys:
             return None
         self.keys[key] = ex
+        self.values[key] = value
         return True
+
+    async def get(self, key):
+        self._check()
+        return self.values.get(key) if key in self.keys else None
 
     async def exists(self, key):
         self._check()
@@ -562,7 +567,8 @@ async def test_with_redis_down_a_ban_is_claimed_here_once():
     again = await store.ban(IP, "scan", HOUR)
     assert again[1] is False and 0 < again[0] <= HOUR
     assert await store.is_banned(IP) is True and await store.is_banned("203.0.113.10") is False
-    assert ban_store.STORE_HEALTH["redis_failures"] == 4 == ban_store.STORE_HEALTH["memory_answers"]
+    # (the first ban and the two reads; the second ban finds the claim made here and does not ask Redis)
+    assert ban_store.STORE_HEALTH["redis_failures"] == 3 == ban_store.STORE_HEALTH["memory_answers"]
 
 
 @pytest.mark.asyncio
@@ -1411,3 +1417,163 @@ async def test_an_unban_ends_the_hold_kept_while_a_parallel_claim_is_pending():
     assert IP not in store._provisional and IP not in store._mem
     redis.go.set()
     await first
+
+
+# ── the fifth control of #338 (20 Dec 2026) ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_hold_kept_meanwhile_gives_way_to_the_shorter_time_redis_confirms():
+    redis = OneSetWaits(first_fails=False)
+    store = ban_store.BanStore(redis)
+    first = asyncio.ensure_future(store.ban(IP, "scan", HOUR))
+    await asyncio.sleep(0)
+    await store.ban(IP, "scan", HOUR)                      # held here a minute meanwhile
+    store._remember(IP, 5, store._started())               # Redis: five seconds are left of it
+    assert 0 < store._mem[IP] - time.time() <= 5 and IP not in store._provisional
+    store._remember(IP, 2, store._started())               # known now: a later, shorter reading does not cut it
+    assert 2 < store._mem[IP] - time.time() <= 5
+    redis.go.set()
+    await first
+
+
+@pytest.mark.asyncio
+async def test_a_ban_claimed_here_during_an_outage_is_not_claimed_again_when_redis_is_back():
+    redis = LiveRedis()
+    redis.down = True
+    store = ban_store.BanStore(redis)
+    assert await store.ban(IP, "scan", HOUR) == (HOUR, True)
+    redis.down = False                                     # a request that was already inside trips the jail too
+    again = await store.ban(IP, "scan", HOUR)
+    assert again[1] is False and HOUR - 60 < again[0] <= HOUR
+    assert f"ban:{IP}" not in redis.keys and store._counts[IP] == 1, "one ban: one count, one row"
+
+
+@pytest.mark.asyncio
+async def test_a_claim_made_here_that_ran_out_can_be_claimed_in_redis_again():
+    redis = LiveRedis()
+    redis.down = True
+    store = ban_store.BanStore(redis)
+    await store.ban(IP, "scan", HOUR)
+    redis.down = False
+    store._mem[IP] = time.time() - 1                       # its hour ran out
+    assert await store.ban(IP, "scan", HOUR) == (2 * HOUR, True), "a new ban, the address's second"
+    assert f"ban:{IP}" in redis.keys
+
+
+class UnbanOvertakenBySet(LiveRedis):
+    """The address is unbanned while the ban's SET is on its way, and Redis applies the SET after the DELETE."""
+
+    store, other_holds = None, False
+
+    async def set(self, key, value, nx=False, ex=None):
+        assert await self.store.unban(IP) is True
+        claimed = await super().set(key, value, nx=nx, ex=ex)
+        if self.other_holds:
+            self.values[key] = "scan:another-claim"         # (as if another request's claim replaced it since)
+        return claimed
+
+
+@pytest.mark.asyncio
+async def test_a_claim_redis_applied_after_an_unban_is_taken_back():
+    redis = UnbanOvertakenBySet()
+    store = redis.store = ban_store.BanStore(redis)
+    assert await store.ban(IP, "scan", HOUR) == (0, False)
+    assert f"ban:{IP}" not in redis.keys and f"bancount:{IP}" not in redis.keys
+    assert await store.is_banned(IP) is False and ban_store.STORE_HEALTH["lifted_meanwhile"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_claim_overtaken_by_an_unban_takes_back_no_key_but_its_own():
+    redis = UnbanOvertakenBySet()
+    redis.other_holds = True
+    store = redis.store = ban_store.BanStore(redis)
+    assert await store.ban(IP, "scan", HOUR) == (0, False)
+    assert f"ban:{IP}" in redis.keys, "another request's ban is not this claim's to lift"
+
+
+@pytest.mark.asyncio
+async def test_a_network_s_claim_overtaken_by_an_unban_is_taken_back_too():
+    redis = UnbanOvertakenBySet()
+    store = redis.store = ban_store.BanStore(redis)
+    assert await store.ban(IP, "network", DAY, repeat=False) == (0, False)
+    assert f"ban:{IP}" not in redis.keys and IP not in store._mem
+
+
+@pytest.mark.asyncio
+async def test_each_claim_in_redis_carries_its_own_name():
+    redis = LiveRedis()
+    store = ban_store.BanStore(redis)
+    await store.ban(IP, "scan", HOUR)
+    first = redis.values[f"ban:{IP}"]
+    await store.unban(IP)
+    await store.ban(IP, "scan", HOUR)
+    assert first.startswith("scan:") and redis.values[f"ban:{IP}"] != first
+
+
+class TakeBackFails(UnbanOvertakenBySet):
+    async def get(self, key):
+        raise ConnectionError("down")
+
+
+@pytest.mark.asyncio
+async def test_a_claim_overtaken_by_an_unban_that_cannot_be_taken_back_is_counted():
+    redis = TakeBackFails()
+    store = redis.store = ban_store.BanStore(redis)
+    assert await store.ban(IP, "scan", HOUR) == (0, False)
+    assert ban_store.STORE_HEALTH == {"redis_failures": 1, "memory_answers": 0, "lifted_meanwhile": 1}
+
+
+@pytest.mark.asyncio
+async def test_the_strikes_kept_here_for_one_key_are_one_list_that_loses_only_its_old_ones():
+    store = ban_store.BanStore()
+    assert await store.strike("scan:x", 300) == 1
+    kept = store._strikes["scan:x"]
+    kept.appendleft(time.time() - 301)                     # one that left the window
+    kept.appendleft(time.time() - 400)
+    assert await store.strike("scan:x", 300) == 2 and store._strikes["scan:x"] is kept, "not built again"
+    assert len(kept) == 2 and kept[0] <= kept[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_flood_of_strikes_on_one_key_during_an_outage_does_not_cost_its_square():
+    store = ban_store.BanStore(DeadRedis())
+    started = time.perf_counter()
+    for _ in range(20_000):
+        await store.strike("scan:flood", 300)
+    assert len(store._strikes["scan:flood"]) == 20_000
+    assert time.perf_counter() - started < 5, "the reviewer measured 9 s for 20,000 with the list built per strike"
+
+
+@pytest.mark.asyncio
+async def test_the_members_kept_here_for_one_key_leave_from_the_oldest_and_a_member_seen_again_stays():
+    store = ban_store.BanStore()
+    for m in ("a", "b", "c"):
+        await store.distinct("probe:x", m, 600)
+    seen = store._distinct["probe:x"]
+    seen["a"] = seen["b"] = time.time() - 601              # both left the window …
+    assert await store.distinct("probe:x", "a", 600) == 2  # … and "a" is seen again
+    assert list(seen) == ["c", "a"], "b went; a is the newest"
+    seen["c"] = time.time() - 601
+    assert await store.distinct("probe:x", "d", 600) == 2 and list(seen) == ["a", "d"]
+
+
+@pytest.mark.asyncio
+async def test_a_flood_of_different_members_on_one_key_does_not_cost_its_square():
+    store = ban_store.BanStore()
+    started = time.perf_counter()
+    for i in range(20_000):
+        await store.distinct("probe:flood", f"/api/p{i}", 600)
+    assert len(store._distinct["probe:flood"]) == 20_000 and time.perf_counter() - started < 5
+
+
+@pytest.mark.asyncio
+async def test_at_the_bound_a_distinct_count_ends_by_its_newest_member_not_its_oldest(monkeypatch):
+    monkeypatch.setattr(ban_store, "_MEM_MAX", 20)
+    store = ban_store.BanStore()
+    now = time.time()
+    for i in range(19):
+        store._distinct[f"enum:{i}"], store._windows[f"enum:{i}"] = {"m": now - 650}, 600   # all out of their window
+    store._distinct["probe:live"], store._windows["probe:live"] = {"old": now - 700, "new": now}, 600
+    await store.distinct("probe:newcomer", "m", 600)
+    assert "probe:live" in store._distinct and "enum:0" not in store._distinct
