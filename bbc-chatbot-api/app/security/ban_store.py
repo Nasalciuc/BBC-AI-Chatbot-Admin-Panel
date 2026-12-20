@@ -33,8 +33,9 @@ _MEM_MAX = 50_000
 _store: Optional["BanStore"] = None
 
 # /health/detail → fail2ban.store. redis_failures: calls Redis did not answer; memory_answers: answers given from
-# this process instead (a ban read, a strike, a distinct count, a ban set).
-STORE_HEALTH: dict = {"redis_failures": 0, "memory_answers": 0}
+# this process instead (a ban read, a strike, a distinct count, a ban set). lifted_meanwhile: bans not claimed here
+# because the address was unbanned while the call to Redis was on its way (said apart from "another request holds it").
+STORE_HEALTH: dict = {"redis_failures": 0, "memory_answers": 0, "lifted_meanwhile": 0}
 
 
 def ban_length(seconds: int, n: int, escalate: bool) -> int:
@@ -57,7 +58,13 @@ class BanStore:
         self._distinct: dict[str, dict[str, float]] = {}     # key -> {member: last seen}
         self._windows: dict[str, int] = {}    # a strike's or a distinct count's key -> its own window (seconds)
         self._local: set = set()              # bans claimed here while Redis did not answer (Redis never had them)
-        self._unbans: dict[str, int] = {}     # ip -> how many times it was unbanned (orders a late ban reply)
+        # Unbans are numbered across all addresses. ip -> the number of its last unban; a call notes the number
+        # reached when it starts (_started) and is older than any unban numbered above that. When the table is
+        # emptied at its bound, _unban_floor keeps the highest number it held: a call that started before that is
+        # read as older than an unban it can no longer look up (its knowledge is dropped, never trusted).
+        self._unbans: dict[str, int] = {}
+        self._unban_seq = 0
+        self._unban_floor = 0
         self._failed_logged: set = set()
 
     def _redis_failed(self, what: str, e: Exception) -> None:
@@ -89,11 +96,19 @@ class BanStore:
         whichever call happens to make room (a 5-minute strike must not throw out a live 24-hour count)."""
         return last + self._windows.get(key, 0)
 
-    def _remember(self, ip: str, seconds: int, unbans: Optional[int] = None) -> None:
-        """Keep a ban Redis holds in this process too. `unbans`: the address's unban count when the call that
-        learned of the ban started; if it was unbanned since, that knowledge is older than the unban and is
+    def _started(self) -> int:
+        """Noted by a call before it awaits Redis: the number of the last unban so far."""
+        return self._unban_seq
+
+    def _lifted_since(self, ip: str, started: Optional[int]) -> bool:
+        """Was the address unbanned (or may it have been: the floor) after the call that noted `started` began?"""
+        return started is not None and started < max(self._unbans.get(ip, 0), self._unban_floor)
+
+    def _remember(self, ip: str, seconds: int, started: Optional[int] = None) -> None:
+        """Keep a ban Redis holds in this process too. `started`: what _started() said when the call that learned
+        of the ban began; if the address was unbanned since, that knowledge is older than the unban and is
         dropped (a late reply must not bring a lifted ban back)."""
-        if unbans is not None and self._unbans.get(ip, 0) != unbans:
+        if self._lifted_since(ip, started):
             return
         self._room(self._mem, ip, lambda k, until: until)
         self._mem[ip] = max(self._mem.get(ip, 0), time.time() + max(1, int(seconds)))
@@ -102,7 +117,7 @@ class BanStore:
         if not ip:
             return False
         if self._redis is not None:
-            unbans = self._unbans.get(ip, 0)
+            unbans = self._started()
             try:
                 # The time left, not just "is it there": a ban this process never set (made before a restart, or
                 # by a ban's late reply) is learned here, so it still holds if Redis fails later. -2: no such key.
@@ -117,7 +132,9 @@ class BanStore:
                         return False
                     # Claimed here during an outage: Redis never had it, so its "no" says nothing. Kept its time.
                 else:
-                    self._remember(ip, ttl if ttl > 0 else _MAX_BAN, unbans)
+                    # 0: Redis is about to drop the key (under a second left), so it is kept a second, not a week.
+                    # -1: a ban with no end set (never made here): kept as long as a ban can last.
+                    self._remember(ip, ttl if ttl > 0 else (1 if ttl == 0 else _MAX_BAN), unbans)
                     return True
         exp = self._mem.get(ip)
         if exp is None:
@@ -151,18 +168,19 @@ class BanStore:
         if not ip:
             return 0, False
         if self._redis is not None:
-            unbans = self._unbans.get(ip, 0)
+            unbans = self._started()
             try:
                 claimed = await self._redis.set(f"ban:{ip}", jail, nx=True, ex=max(1, int(seconds)))
             except Exception as e:
                 logger.debug(f"[ban-store] ban: Redis failed: {type(e).__name__}")
                 self._redis_failed("ban", e)
-                return self._ban_here(ip, seconds, escalate, repeat)
+                return self._ban_here(ip, seconds, escalate, repeat, unbans)
             if not claimed:
                 # Another request holds it: that is known, whatever the next read does. Never claimed here.
                 try:
                     ttl = max(0, int(await self._redis.ttl(f"ban:{ip}") or 0))
                 except Exception as e:
+                    STORE_HEALTH["redis_failures"] += 1   # no answer from this process stands in for it
                     logger.warning(f"[ban-store] a ban another request holds: its length unreadable "
                                    f"({type(e).__name__})")
                     return 0, False
@@ -199,8 +217,15 @@ class BanStore:
                 return eff, True
         return self._ban_here(ip, seconds, escalate, repeat)
 
-    def _ban_here(self, ip: str, seconds: int, escalate: bool, repeat: bool = True) -> tuple[int, bool]:
-        """The ban in this process (no Redis, or Redis not answering). No await: one request claims it."""
+    def _ban_here(self, ip: str, seconds: int, escalate: bool, repeat: bool = True,
+                  started: Optional[int] = None) -> tuple[int, bool]:
+        """The ban in this process (no Redis, or Redis not answering). No await: one request claims it.
+        `started`: as in _remember. An address unbanned while the call to Redis was on its way is not banned again
+        here by that older call: (0, False), no row, and counted apart (lifted_meanwhile)."""
+        if self._lifted_since(ip, started):
+            STORE_HEALTH["lifted_meanwhile"] += 1
+            logger.warning("[ban-store] ban not claimed here: the address was unbanned while Redis did not answer")
+            return 0, False
         now = time.time()
         exp = self._mem.get(ip)
         if exp is not None and exp > now:
@@ -216,7 +241,9 @@ class BanStore:
         self._mem[ip] = now + eff
         if self._redis is not None:
             if len(self._local) >= _MEM_MAX:
-                self._local.clear()
+                # Only the marks of bans that left the memory go: a live one keeps its mark, or Redis coming back
+                # ("no such key": it never had it) would lift it before its time.
+                self._local.intersection_update(self._mem)
             self._local.add(ip)
         return eff, True
 
@@ -271,11 +298,11 @@ class BanStore:
         self._room(self._distinct, key,
                    lambda k, members: self._counter_ends(k, max(members.values()) if members else 0))
         self._windows[key] = window
-        self._trim_windows()
         seen = self._distinct.setdefault(key, {})
         for k in [k for k, t in seen.items() if t < now - window]:
             seen.pop(k, None)
         seen[member] = now
+        self._trim_windows()   # after the count is in its table: the trim keeps only the windows of counts held
         return len(seen)
 
     async def note_auth_email(self, ip: str, email: str, window: int) -> int:
@@ -307,9 +334,11 @@ class BanStore:
         self._mem.pop(ip, None)
         self._local.discard(ip)
         # A ban's reply still on its way was read before this: it must not put the ban back (_remember).
-        if len(self._unbans) >= _MEM_MAX:
+        if ip not in self._unbans and len(self._unbans) >= _MEM_MAX:
+            self._unban_floor = self._unban_seq   # every unban forgotten here is numbered at most this
             self._unbans.clear()
-        self._unbans[ip] = self._unbans.get(ip, 0) + 1
+        self._unban_seq += 1
+        self._unbans[ip] = self._unban_seq
         return True
 
     async def revoke_sessions(self, user_id: str) -> None:
@@ -369,4 +398,4 @@ def _reset_for_tests() -> None:
     global _store
     _store = None
     _MEM_REVOKED.clear()
-    STORE_HEALTH.update(redis_failures=0, memory_answers=0)
+    STORE_HEALTH.update(redis_failures=0, memory_answers=0, lifted_meanwhile=0)

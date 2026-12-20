@@ -790,14 +790,15 @@ class BanGuardMiddleware:
                 ctx["watch_owned"] = True
 
         if not staff and ip and (path in _SCAN_PATH_EXACT or _seg_match_prefix(path, _SCAN_PATH_PREFIXES)):
-            ctx.update(watch_404=True)
+            # poisoned: a request another site made the visitor's browser send (<img> to our paths). It keeps the
+            # scan's own limit and hour, never the attack period's three and a day, and is never a probe of theirs,
+            # or any page could get our visitors banned; it still counts toward the attack alarm (the reviewer of
+            # #338).
+            ctx.update(watch_404=True, poisoned=_is_poisoned(headers))
             # The panel after a night (a session of ours that ran out) asks its usual routes and is answered 401 on
             # each: that is no probe.
             if mode != "off" and _jwt_payload(headers, expired_ok=True) is None:
-                # poisoned: a request another site made the visitor's browser send (fifteen <img> to fifteen
-                # /api paths). Never a probe of theirs, or any page could get our visitors banned; it still counts
-                # toward the attack alarm (the reviewer of #338).
-                ctx.update(watch_probe=True, path=path, poisoned=_is_poisoned(headers))
+                ctx.update(watch_probe=True, path=path)
         return False
 
     async def _tool_answer(self, store, ip: str) -> bool:
@@ -818,7 +819,7 @@ class BanGuardMiddleware:
     async def _scan_strike(self, ctx: dict) -> None:
         store, ip = ctx["store"], ctx["ip"]
         n = await store.strike(f"scan:{ip}", _SCAN_WINDOW)
-        hot = under_attack()
+        hot = under_attack() and not ctx.get("poisoned")
         if n >= (_SCAN_THRESHOLD_ATTACK if hot else _SCAN_THRESHOLD):
             # An HTTP tool's scan is a day; a browser's (a stale link, a bot that renders) an hour. Under attack,
             # a day.

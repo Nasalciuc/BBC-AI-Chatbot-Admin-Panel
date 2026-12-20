@@ -579,7 +579,7 @@ async def test_a_ban_redis_holds_is_still_refused_when_redis_goes_down():
     assert ban_store.STORE_HEALTH["memory_answers"] == 0
     redis.down = True
     assert await store.is_banned(IP) is True
-    assert ban_store.STORE_HEALTH == {"redis_failures": 1, "memory_answers": 1}
+    assert ban_store.STORE_HEALTH == {"redis_failures": 1, "memory_answers": 1, "lifted_meanwhile": 0}
 
 
 @pytest.mark.asyncio
@@ -749,11 +749,11 @@ async def test_a_ban_redis_set_is_dropped_here_when_redis_says_it_is_gone():
 async def test_a_late_reply_of_a_ban_does_not_bring_a_lifted_ban_back():
     store = ban_store.BanStore(LiveRedis())
     await store.ban(IP, "scan", HOUR)
-    seen_before = store._unbans.get(IP, 0)               # a call that read the ban before …
+    seen_before = store._started()                       # a call that read the ban before …
     assert await store.unban(IP) is True                 # … the unban
     store._remember(IP, HOUR, seen_before)               # … and whose reply comes after it
     assert IP not in store._mem
-    store._remember(IP, HOUR, store._unbans[IP])         # one that started after the unban is believed
+    store._remember(IP, HOUR, store._started())          # one that started after the unban is believed
     assert IP in store._mem
 
 
@@ -772,6 +772,7 @@ async def test_a_claim_known_lost_is_never_claimed_here_when_its_length_cannot_b
     store = ban_store.BanStore(LostClaim())
     assert await store.ban(IP, "scan", HOUR) == (0, False)
     assert IP not in store._mem and ban_store.STORE_HEALTH["memory_answers"] == 0
+    assert ban_store.STORE_HEALTH["redis_failures"] == 1, "the failed read is counted; nothing answered in its place"
 
 
 @pytest.mark.asyncio
@@ -896,7 +897,7 @@ class CountFails(LiveRedis):
 async def test_redis_failing_after_the_claim_is_counted(ttl_fails, health):
     store = ban_store.BanStore(CountFails(ttl_fails))
     assert await store.ban(IP, "scan", HOUR) == (HOUR, True)
-    assert ban_store.STORE_HEALTH == health
+    assert ban_store.STORE_HEALTH == {**health, "lifted_meanwhile": 0}
 
 
 # ── under attack ──────────────────────────────────────────────────
@@ -1014,5 +1015,146 @@ async def test_health_says_the_mode_the_counts_and_the_store():
     with patch("app.api.health.get_scheduler_health", return_value={}), \
             patch("app.api.health.supervisor_columns_status", return_value=True):
         out = (await health_detail())["fail2ban"]
-    assert out["fake_browsers"] == 4 and out["store"] == {"redis_failures": 2, "memory_answers": 0}
+    assert out["fake_browsers"] == 4
+    assert out["store"] == {"redis_failures": 2, "memory_answers": 0, "lifted_meanwhile": 0}
     assert {"advanced", "network_would_ban", "network_banned", "attacks", "attack_last"} <= set(out)
+
+
+# ── the second control of #338 (20 Dec 2026) ──────────────────────
+
+
+@pytest.mark.asyncio
+async def test_under_attack_requests_another_site_planted_keep_the_scan_s_own_limit_and_hour(monkeypatch):
+    """Three <img> on someone else's page to paths we do not have, during an attack: not a day's ban of the visitor."""
+    on(monkeypatch)
+    ban_guard._ATTACK["until"] = time.monotonic() + 600
+    mw, _ = guard(404)
+    for i in range(4):
+        await ask(mw, f"/api/nope{i}", headers=CROSS_SITE)
+    assert "scan" not in HEALTH["by_jail"] and await left() == 0, "three is a scanner's limit, not a planted <img>'s"
+    await ask(mw, "/api/nope4", headers=CROSS_SITE)
+    assert HEALTH["by_jail"]["scan"] == 1 and 0 < await left() <= HOUR, "the scan's own five and its hour, as before"
+
+
+class TtlSays(LiveRedis):
+    """A ban whose time left Redis reports as `says` (0: about to go; -1: no end set)."""
+
+    def __init__(self, says):
+        super().__init__()
+        self.says = says
+
+    async def ttl(self, key):
+        self._check()
+        return self.says
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("says,at_most,more_than", [(0, 1, 0), (-1, 7 * DAY, 6 * DAY), (900, 900, 890)])
+async def test_a_ban_about_to_end_in_redis_is_kept_a_second_not_a_week(says, at_most, more_than):
+    redis = TtlSays(says)
+    store = ban_store.BanStore(redis)
+    assert await store.is_banned(IP) is True
+    assert more_than < store._mem[IP] - time.time() <= at_most
+
+
+class UnbannedWhileSetting(LiveRedis):
+    """The ban's SET fails, and while it was on its way the address was unbanned (when `unban`)."""
+
+    def __init__(self, unban):
+        super().__init__()
+        self.store, self.unban = None, unban
+
+    async def delete(self, key):
+        self.keys.pop(key, None)
+
+    async def set(self, key, value, nx=False, ex=None):
+        if self.unban:
+            assert await self.store.unban(IP) is True
+        raise ConnectionError("reply lost")
+
+
+@pytest.mark.asyncio
+async def test_a_ban_whose_set_fails_is_not_claimed_here_once_the_address_was_unbanned_meanwhile():
+    redis = UnbannedWhileSetting(unban=True)
+    store = redis.store = ban_store.BanStore(redis)
+    assert await store.ban(IP, "scan", HOUR) == (0, False)
+    assert IP not in store._mem and IP not in store._local
+    assert ban_store.STORE_HEALTH["lifted_meanwhile"] == 1, "said apart from a ban another request holds"
+
+
+@pytest.mark.asyncio
+async def test_a_ban_whose_set_fails_is_claimed_here_when_nobody_unbanned_the_address():
+    redis = UnbannedWhileSetting(unban=False)
+    store = redis.store = ban_store.BanStore(redis)
+    assert await store.unban("203.0.113.99") is True       # another address's unban says nothing about this one
+    assert await store.ban(IP, "scan", HOUR) == (HOUR, True)
+    assert IP in store._mem and ban_store.STORE_HEALTH["lifted_meanwhile"] == 0
+
+
+@pytest.mark.asyncio
+async def test_bans_claimed_here_keep_their_mark_when_the_marks_reach_their_bound(monkeypatch):
+    monkeypatch.setattr(ban_store, "_MEM_MAX", 20)
+    redis = LiveRedis()
+    redis.down = True
+    store = ban_store.BanStore(redis)
+    for i in range(25):
+        await store.ban(f"198.51.100.{i}", "scan", HOUR + i)
+    assert store._local == set(store._mem) and 0 < len(store._local) <= 20, "a mark per ban still held, no other"
+    redis.down = False                                     # Redis is back and never heard of these bans
+    assert await store.is_banned("198.51.100.23") is True, "not lifted before its time"
+    assert await store.is_banned("198.51.100.0") is False, "the one that left the memory at the bound"
+
+
+@pytest.mark.asyncio
+async def test_a_new_distinct_count_keeps_its_window_when_the_windows_are_trimmed(monkeypatch):
+    monkeypatch.setattr(ban_store, "_MEM_MAX", 20)
+    store = ban_store.BanStore()
+    store._windows.update({f"gone:{i}": 300 for i in range(2 * 20 + 1000 + 1)})   # counts that left their tables
+    assert await store.distinct("netbans:198.51.100.0/24", "198.51.100.1", DAY) == 1
+    assert store._windows == {"netbans:198.51.100.0/24": DAY}
+    assert store._counter_ends("netbans:198.51.100.0/24", 1000.0) == 1000.0 + DAY
+
+
+@pytest.mark.asyncio
+async def test_an_unban_forgotten_at_the_bound_still_stops_a_reply_older_than_it(monkeypatch):
+    monkeypatch.setattr(ban_store, "_MEM_MAX", 20)
+    store = ban_store.BanStore(LiveRedis())
+    await store.ban(IP, "scan", HOUR)
+    before = store._started()                              # a call that read the ban before …
+    assert await store.unban(IP) is True                   # … the unban
+    for i in range(20):
+        await store.unban(f"198.51.100.{i}")               # … which the table then forgets, at its bound
+    assert IP not in store._unbans
+    store._remember(IP, HOUR, before)                      # … and whose reply comes after all that
+    assert IP not in store._mem, "an unban it can no longer look up is not read as no unban"
+    assert store._ban_here(IP, HOUR, False, True, before) == (0, False)
+    store._remember(IP, HOUR, store._started())            # a call that started after them all is believed
+    assert IP in store._mem
+
+
+@pytest.mark.asyncio
+async def test_unbanning_an_address_again_at_the_bound_forgets_nobody(monkeypatch):
+    monkeypatch.setattr(ban_store, "_MEM_MAX", 3)
+    store = ban_store.BanStore()
+    for ip in ("a", "b", "c", "c", "a"):
+        await store.unban(ip)
+    assert set(store._unbans) == {"a", "b", "c"} and store._unban_floor == 0
+    assert store._unbans["a"] == 5 == store._started()
+
+
+class UnbannedWhileReading(LiveRedis):
+    """The read of a ban's time left answers "900", but the address was unbanned while it was on its way."""
+
+    store = None
+
+    async def ttl(self, key):
+        assert await self.store.unban(IP) is True
+        return 900
+
+
+@pytest.mark.asyncio
+async def test_a_read_older_than_an_unban_is_not_kept_in_this_process():
+    redis = UnbannedWhileReading()
+    store = redis.store = ban_store.BanStore(redis)
+    await store.is_banned(IP)
+    assert IP not in store._mem, "or an outage would bring the lifted ban back"
