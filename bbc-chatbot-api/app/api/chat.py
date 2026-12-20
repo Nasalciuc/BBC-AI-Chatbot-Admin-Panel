@@ -1186,6 +1186,9 @@ async def chat(
         # written to by that visitor alone, before anything here can change it — a reopen, a button's
         # contact, the model's turn. A legacy chat without one stays open as before (CodeRabbit #270).
         _owner = (conv_info or {}).get("visitor_id")
+        if conv_info and not _owner:
+            from app.security.channel_ids import ownerless as _ownerless
+            _ownerless(req.conversation_id)
         if _owner and (req.visitor_id or "").strip() != _owner:
             CHAT_OWNER_HEALTH["refused"] += 1
             logger.warning(
@@ -1862,11 +1865,19 @@ async def public_get_messages(
     except (ValueError, AttributeError, TypeError):
         return {"success": False, "data": [], "error": "invalid conversation_id"}
     try:
-        msgs = await db.get_messages_after(conversation_id, after)
+        msgs = _for_the_widget(await db.get_messages_after(conversation_id, after))
         return {"success": True, "data": await _with_agent_identity(conversation_id, msgs)}
     except Exception as e:
         logger.error(f"public_get_messages error: {type(e).__name__}: {e}")
         return {"success": False, "data": [], "error": "messages unavailable"}
+
+
+# What a message row says to the client's browser. The model that wrote it and what it cost are the panel's.
+_WIDGET_MESSAGE_KEYS = ("id", "conversation_id", "role", "content", "created_at")
+
+
+def _for_the_widget(msgs: list) -> list:
+    return [{k: m[k] for k in _WIDGET_MESSAGE_KEYS if k in m} for m in msgs if isinstance(m, dict)]
 
 
 async def _with_agent_identity(conversation_id: str, msgs: list) -> list:

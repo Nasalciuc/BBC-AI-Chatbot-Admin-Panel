@@ -1130,8 +1130,22 @@ func TestCORSOnlyForTheListedOrigins(t *testing.T) {
 }
 
 func TestHealthSaysWhatItKnows(t *testing.T) {
-	s, _, _ := setup(t)
-	w := do(t, s.Handler(), "GET", "/health", nil, nil)
+	s, c, _ := setup(t)
+	// Without a token, or with one of a role that is not management: up or not, and nothing else.
+	for _, headers := range []map[string]string{
+		nil,
+		{"Authorization": "Bearer not-a-token"},
+		{"Authorization": "Bearer " + agentToken(c, "u-sales", "sales", "sales")},
+		{"Authorization": "Bearer " + agentToken(c, "u-sup", "supervisor", "all")},
+	} {
+		w := do(t, s.Handler(), "GET", "/health", headers, nil)
+		out := decode(t, w)
+		if w.Code != http.StatusOK || out["ok"] != true || out["redis"] != true || len(out) != 2 {
+			t.Fatalf("the public answer is ok and redis alone: %d %v", w.Code, out)
+		}
+	}
+	w := do(t, s.Handler(), "GET", "/health",
+		map[string]string{"Authorization": "Bearer " + agentToken(c, "u-owner", "owner", "all")}, nil)
 	out := decode(t, w)
 	if w.Code != http.StatusOK || out["redis"] != true || out["configured"].(map[string]any)["live_token"] != true {
 		t.Fatalf("%d %v", w.Code, out)

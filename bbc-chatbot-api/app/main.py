@@ -2,7 +2,7 @@
 
 import logging
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from config.settings import settings
@@ -33,6 +33,7 @@ from app.api.experiments import router as experiments_router
 from app.api.live_bot import router as live_bot_router
 from app.api.channels import router as channels_router
 from app.security.auth import get_current_user
+from app.security.channel_ids import refuse_channel_ids
 from app.security.request_logger import RequestLoggerMiddleware
 from app.security.ban_guard import BanGuardMiddleware
 
@@ -85,7 +86,8 @@ app.include_router(health_router, tags=["health"])
 app.include_router(canary_router, tags=["canary"])
 
 # Chat: PUBLIC (customer widget — no auth)
-app.include_router(chat_router, prefix="/api", tags=["chat"])
+# The widget's routes never take a WhatsApp or Messenger visitor id (app/security/channel_ids.py).
+app.include_router(chat_router, prefix="/api", tags=["chat"], dependencies=[Depends(refuse_channel_ids)])
 
 # Cron: PUBLIC with CRON_SECRET header (not JWT)
 app.include_router(cron_router, prefix="/api", tags=["cron"])
@@ -109,7 +111,6 @@ app.include_router(integration_router, prefix="/api", tags=["integration"])
 app.include_router(marketing_router, prefix="/api", tags=["integration"])
 
 # Admin: ALL PROTECTED by get_current_user (Basic + Bearer)
-from fastapi import Depends
 admin_deps = [Depends(get_current_user)]
 app.include_router(conversations_router, prefix="/api", tags=["conversations"], dependencies=admin_deps)
 app.include_router(leads_router,         prefix="/api", tags=["leads"],         dependencies=admin_deps)
