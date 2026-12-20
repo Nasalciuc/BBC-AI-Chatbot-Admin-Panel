@@ -190,6 +190,12 @@ async def startup() -> None:
 
     app.state.log_flush_task = asyncio.create_task(run_flush_forever(), name="log_flush")
 
+    # Public lists of hostile networks (Spamhaus DROP): read from Redis or downloaded a minute after the start, then
+    # once a day; never on a request (app/security/net_lists.py).
+    from app.security import net_lists
+
+    app.state.net_lists_task = net_lists.start_refresher()
+
 
 # How long a shutdown waits for the Messenger recovery to stop before the answers its process holds are written.
 RECOVER_STOP_S = 5.0
@@ -264,6 +270,9 @@ async def shutdown() -> None:
     log_flush_task = getattr(app.state, "log_flush_task", None)
     if log_flush_task is not None:
         log_flush_task.cancel()
+    net_lists_task = getattr(app.state, "net_lists_task", None)
+    if net_lists_task is not None:
+        net_lists_task.cancel()
     # The counts held back so far are written before the process goes, or a
     # deploy would erase them.
     from app.log_setup import CAP, GROUPING

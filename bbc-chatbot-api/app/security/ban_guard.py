@@ -84,6 +84,7 @@ import time
 from typing import Optional
 
 from app.flags import configured, flag
+from app.security import net_lists
 from app.security.behavior import WIDGET_BAIT_PATH
 
 logger = logging.getLogger(__name__)
@@ -635,11 +636,8 @@ class BanGuardMiddleware:
         # blocked network past the block; an address of BAN_IGNORE_IPS inside a blocked network still passes as itself.
         net_ip = self._ip_from(scope, headers)
         ignored = _is_ignored(net_ip)
-        blocked_as = next(
-            (a for a in dict.fromkeys([net_ip, *_forwarded_addresses(scope, forwarded)])
-             if a and in_blocked_network(a) and not _is_ignored(a)),
-            None,
-        )
+        named = [a for a in dict.fromkeys([net_ip, *_forwarded_addresses(scope, forwarded)]) if a]
+        blocked_as = next((a for a in named if in_blocked_network(a) and not _is_ignored(a)), None)
         if blocked_as:
             FAIL2BAN_HEALTH["network_blocked"] += 1
             if blocked_as not in _NETWORK_LOGGED and len(_NETWORK_LOGGED) < 1000:
@@ -660,6 +658,17 @@ class BanGuardMiddleware:
         if ignored:
             return False
         staff = _has_valid_jwt(headers)
+        # Public lists of hostile networks (net_lists: Spamhaus DROP), read like BLOCKED_NETWORKS from every address
+        # the request names. The list is somebody else's file: it never reaches the paths excluded above, an ignored
+        # address or a signed-in operator, and it refuses only with FAIL2BAN_DROP_LIST on and the jails enforcing.
+        lists = net_lists.mode()
+        if lists != "off" and not staff:
+            listed_as = next((a for a in named if net_lists.listed(a) and not _is_ignored(a)), None)
+            if listed_as:
+                refuse = lists == "on" and fail2ban_enforced()
+                net_lists.note(listed_as, refuse)
+                if refuse:
+                    return True
         # An HTTP tool on the widget's or the login's routes: no visitor, no operator (_TOOL_UAS). Its scans count a
         # day, not an hour (_scan_strike).
         ctx["tool"] = _is_tool_ua(headers.get("user-agent", ""))
