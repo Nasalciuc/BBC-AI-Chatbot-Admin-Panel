@@ -32,6 +32,10 @@ _RECIDIVE_WEEK_AT = 3
 _RECIDIVE_MONTH_AT = 5
 # Bans and counters kept in this process: past this many keys the expired go, then the oldest.
 _MEM_MAX = 50_000
+# The strike times, or the members, kept in this process for ONE key: past this many the oldest go. Far above every
+# jail's limit (the largest is in the tens), so no count that matters is cut; without it one address could grow its
+# own key for a whole window while Redis is down.
+_PER_KEY_MAX = 1000
 # A ban another request holds whose time left could not be read: kept here this long at most, so the address stays
 # refused if Redis goes on failing, and not for the length THIS call asked for (the holder's may be far shorter).
 _PROVISIONAL_HOLD = 60
@@ -243,7 +247,10 @@ class BanStore:
         name, until = self._overtaken.get(ip, (None, 0.0))
         if name is not None and until > time.time():   # (else it ended by itself: nothing of it is left in Redis)
             await self._redis.eval(_DROP_OWN_CLAIM, 1, f"ban:{ip}", name)
-        self._overtaken.pop(ip, None)
+        # Only the record of the claim just dealt with: while the call above waited, an unban may have cleared it
+        # and a later overtaken claim taken its place, and that one is still in Redis.
+        if self._overtaken.get(ip, (None, 0.0))[0] == name:
+            self._overtaken.pop(ip, None)
 
     async def _ban_in_redis(self, ip: str, jail: str, seconds: int, escalate: bool, repeat: bool) -> tuple[int, bool]:
         unbans = self._started()
@@ -252,8 +259,10 @@ class BanStore:
             try:
                 await self._take_back(ip)
             except Exception as e:
-                STORE_HEALTH["redis_failures"] += 1
+                # The lifted claim may still be under the key: Redis's "held" for it, or its time left, would be
+                # that claim's, not a ban's. Redis is not asked further; the ban is made as when it does not answer.
                 logger.warning(f"[ban-store] an overtaken claim still not taken back: {type(e).__name__}")
+                return self._set_failed(ip, seconds, escalate, repeat, unbans, e)
         left = self._mem.get(ip, 0) - time.time()
         if ip in self._local and left > 0:
             # Claimed in this process while Redis did not answer, and still running: Redis never had it, so its
@@ -265,21 +274,8 @@ class BanStore:
         try:
             claimed = await self._redis.set(f"ban:{ip}", mine, nx=True, ex=max(1, int(seconds)))
         except Exception as e:
-            if self._claiming.get(ip, 0) > 1:
-                # Another call for this address is at Redis right now and may hold the claim: the ban is its to
-                # record. If it fails too it is alone by then (this one has returned) and claims here, once.
-                STORE_HEALTH["redis_failures"] += 1
-                logger.debug(f"[ban-store] ban: Redis failed ({type(e).__name__}); a parallel call has the claim")
-                # Until that call's claim lands the address is refused here all the same, for a minute at most.
-                if self._mem.get(ip, 0) <= time.time() and not self._lifted_since(ip, unbans):
-                    self._remember(ip, min(max(1, int(seconds)), _PROVISIONAL_HOLD), unbans)
-                    if len(self._provisional) >= _MEM_MAX:
-                        self._provisional.intersection_update(self._mem)
-                    self._provisional.add(ip)
-                return int(seconds), False
-            logger.debug(f"[ban-store] ban: Redis failed: {type(e).__name__}")
-            self._redis_failed("ban", e)
-            return self._ban_here(ip, seconds, escalate, repeat, unbans)
+            logger.debug(f"[ban-store] ban: the SET to Redis failed: {type(e).__name__}")
+            return self._set_failed(ip, seconds, escalate, repeat, unbans, e)
         if not claimed:
             # Another request holds it: that is known, whatever the next read does. Never claimed here.
             try:
@@ -288,7 +284,10 @@ class BanStore:
                 STORE_HEALTH["redis_failures"] += 1   # no answer from this process stands in for it
                 logger.warning(f"[ban-store] a ban another request holds: its length unreadable "
                                f"({type(e).__name__})")
-                if self._mem.get(ip, 0) <= time.time() and not self._lifted_since(ip, unbans):
+                # A hold kept meanwhile (provisional) is somebody's ban from here on: Redis said so. Only a ban already
+                # known here keeps its own time.
+                if ((self._mem.get(ip, 0) <= time.time() or ip in self._provisional)
+                        and not self._lifted_since(ip, unbans)):
                     self._remember(ip, min(max(1, int(seconds)), _PROVISIONAL_HOLD), unbans)
                     if len(self._unconfirmed) >= _MEM_MAX:
                         self._unconfirmed.intersection_update(self._mem)
@@ -346,6 +345,25 @@ class BanStore:
             self._remember(ip, eff, unbans)
             return eff, True
 
+    def _set_failed(self, ip: str, seconds: int, escalate: bool, repeat: bool, unbans: int,
+                    e: Exception) -> tuple[int, bool]:
+        """The ban's SET to Redis failed (or Redis could not be asked): who records the ban, and what holds here."""
+        if self._claiming.get(ip, 0) > 1:
+            # Another call for this address is at Redis right now and may hold the claim: the ban is its to
+            # record. If it fails too it is alone by then (this one has returned) and claims here, once.
+            STORE_HEALTH["redis_failures"] += 1
+            logger.debug(f"[ban-store] ban: Redis failed ({type(e).__name__}); a parallel call has the claim")
+            # Until that call's claim lands the address is refused here all the same, for a minute at most.
+            if self._mem.get(ip, 0) <= time.time() and not self._lifted_since(ip, unbans):
+                self._remember(ip, min(max(1, int(seconds)), _PROVISIONAL_HOLD), unbans)
+                if len(self._provisional) >= _MEM_MAX:
+                    self._provisional.intersection_update(self._mem)
+                self._provisional.add(ip)
+            return int(seconds), False
+        logger.debug(f"[ban-store] ban: Redis failed: {type(e).__name__}")
+        self._redis_failed("ban", e)
+        return self._ban_here(ip, seconds, escalate, repeat, unbans)
+
     def _ban_here(self, ip: str, seconds: int, escalate: bool, repeat: bool = True,
                   started: Optional[int] = None) -> tuple[int, bool]:
         """The ban in this process (no Redis, or Redis not answering). No await: one request claims it.
@@ -393,7 +411,7 @@ class BanStore:
         hits = self._strikes.get(key)
         if not isinstance(hits, deque):
             self._room(self._strikes, key, lambda k, times: self._counter_ends(k, times[-1] if times else 0))
-            hits = self._strikes[key] = deque(hits or ())
+            hits = self._strikes[key] = deque(hits or (), maxlen=_PER_KEY_MAX)
         while hits and hits[0] <= now - window:
             hits.popleft()
         hits.append(now)
@@ -438,9 +456,11 @@ class BanStore:
         seen[member] = now
         # Read once from the front, then deleted: asking a dict for its first key again after each deletion walks
         # the deleted ones every time (the square again, the reviewer of #338).
+        # From the front go those that left the window, and past the bound (_PER_KEY_MAX) the oldest still in it.
+        over = len(seen) - _PER_KEY_MAX
         gone = []
         for k, t in seen.items():
-            if t >= now - window:
+            if len(gone) >= over and t >= now - window:
                 break
             gone.append(k)
         for k in gone:

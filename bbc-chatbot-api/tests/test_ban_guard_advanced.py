@@ -1655,7 +1655,7 @@ async def test_a_flood_of_strikes_on_one_key_during_an_outage_does_not_cost_its_
     started = time.perf_counter()
     for _ in range(20_000):
         await store.strike("scan:flood", 300)
-    assert len(store._strikes["scan:flood"]) == 20_000
+    assert len(store._strikes["scan:flood"]) == ban_store._PER_KEY_MAX, "and the key itself stays bounded"
     assert time.perf_counter() - started < 5, "the reviewer measured 9 s for 20,000 with the list built per strike"
 
 
@@ -1678,7 +1678,9 @@ async def test_a_flood_of_different_members_on_one_key_does_not_cost_its_square(
     started = time.perf_counter()
     for i in range(20_000):
         await store.distinct("probe:flood", f"/api/p{i}", 600)
-    assert len(store._distinct["probe:flood"]) == 20_000 and time.perf_counter() - started < 5
+    assert time.perf_counter() - started < 5
+    kept = store._distinct["probe:flood"]
+    assert len(kept) == ban_store._PER_KEY_MAX and list(kept)[0] == "/api/p19000" and list(kept)[-1] == "/api/p19999"
 
 
 @pytest.mark.asyncio
@@ -1691,3 +1693,68 @@ async def test_at_the_bound_a_distinct_count_ends_by_its_newest_member_not_its_o
     store._distinct["probe:live"], store._windows["probe:live"] = {"old": now - 700, "new": now}, 600
     await store.distinct("probe:newcomer", "m", 600)
     assert "probe:live" in store._distinct and "enum:0" not in store._distinct
+
+
+# ── the seventh control of #338 (20 Dec 2026) ─────────────────────
+
+
+@pytest.mark.asyncio
+async def test_the_bound_of_one_key_is_far_above_every_jail_s_limit():
+    assert ban_store._PER_KEY_MAX >= 20 * max(ban_guard._PROBE_THRESHOLD, ban_guard._SCAN_THRESHOLD,
+                                              ban_guard._TOOL_THRESHOLD, ban_guard._NET_THRESHOLD)
+    store = ban_store.BanStore()
+    for i in range(ban_guard._PROBE_THRESHOLD):
+        n = await store.distinct("probe:x", f"/api/p{i}", 600)
+    assert n == ban_guard._PROBE_THRESHOLD, "a count below the bound is the count"
+
+
+class TakeBackWaits(TakeBackFails):
+    """The take-back of the kept claim waits at Redis until `go`, then succeeds."""
+
+    def __init__(self):
+        super().__init__()
+        self.go = asyncio.Event()
+
+    async def eval(self, script, numkeys, key, name):
+        if not self.evals_fail and script == ban_store._DROP_OWN_CLAIM:
+            await self.go.wait()
+        return await super().eval(script, numkeys, key, name)
+
+
+@pytest.mark.asyncio
+async def test_a_take_back_that_ends_late_does_not_forget_a_later_overtaken_claim():
+    redis = TakeBackWaits()
+    store = redis.store = ban_store.BanStore(redis)
+    await store.ban(IP, "scan", HOUR)                      # claim A: overtaken, kept by name
+    redis.evals_fail = False
+    reading = asyncio.ensure_future(store.is_banned(IP))   # takes A back … and waits at Redis
+    await asyncio.sleep(0)
+    store._overtaken[IP] = ("scan:claim-b", time.time() + HOUR)   # meanwhile: an unban, and claim B overtaken
+    redis.go.set()
+    await reading
+    assert store._overtaken[IP][0] == "scan:claim-b", "B is still in Redis: its record stays"
+
+
+@pytest.mark.asyncio
+async def test_a_hold_kept_meanwhile_becomes_somebody_s_ban_once_redis_says_another_request_holds_it():
+    store = ban_store.BanStore(LostClaim())
+    store._mem[IP] = time.time() + 30                      # held meanwhile for a parallel claim …
+    store._provisional.add(IP)
+    assert await store.ban(IP, "scan", HOUR) == (0, False)   # … and Redis: another request holds it
+    assert IP in store._unconfirmed and IP not in store._provisional
+    assert store._ban_here(IP, HOUR, False)[1] is False, "no longer claimed over: no second row, no second count"
+    assert IP not in store._counts
+
+
+@pytest.mark.asyncio
+async def test_a_ban_while_an_overtaken_claim_cannot_be_taken_back_is_made_here_and_redis_is_not_believed():
+    redis = TakeBackFails()
+    store = redis.store = ban_store.BanStore(redis)
+    await store.ban(IP, "scan", HOUR)                      # overtaken, its take-back fails: the claim stays in Redis
+    failures = ban_store.STORE_HEALTH["redis_failures"]
+    assert await store.ban(IP, "scan", HOUR) == (HOUR, True), "a new offence: banned here, recorded once"
+    assert IP in store._local and IP in store._overtaken
+    assert ban_store.STORE_HEALTH["redis_failures"] == failures + 1
+    assert await store.is_banned(IP) is True
+    assert await store.unban(IP) is True                   # the operator lifts it: nothing brings it back
+    assert await store.is_banned(IP) is False and IP not in store._mem
