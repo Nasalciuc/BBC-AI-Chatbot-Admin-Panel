@@ -59,6 +59,12 @@ def _no_real_email(monkeypatch):
     monkeypatch.setattr("app.services.email.send_ops_alert_email", AsyncMock(return_value=True))
 
 
+def store_health(redis_failures=0, memory_answers=0, lifted_meanwhile=0, evicted_live=0) -> dict:
+    """What /health says of the store, the counts not named being 0."""
+    return {"redis_failures": redis_failures, "memory_answers": memory_answers,
+            "lifted_meanwhile": lifted_meanwhile, "evicted_live": evicted_live}
+
+
 def on(monkeypatch, mode="on"):
     monkeypatch.setenv("FAIL2BAN_ADVANCED", mode)
     flags._reset_for_tests()
@@ -603,7 +609,7 @@ async def test_a_ban_redis_holds_is_still_refused_when_redis_goes_down():
     assert ban_store.STORE_HEALTH["memory_answers"] == 0
     redis.down = True
     assert await store.is_banned(IP) is True
-    assert ban_store.STORE_HEALTH == {"redis_failures": 1, "memory_answers": 1, "lifted_meanwhile": 0}
+    assert ban_store.STORE_HEALTH == store_health(1, 1, 0)
 
 
 @pytest.mark.asyncio
@@ -923,7 +929,7 @@ class CountFails(LiveRedis):
 async def test_redis_failing_after_the_claim_is_counted(ttl_fails, health):
     store = ban_store.BanStore(CountFails(ttl_fails))
     assert await store.ban(IP, "scan", HOUR) == (HOUR, True)
-    assert ban_store.STORE_HEALTH == {**health, "lifted_meanwhile": 0}
+    assert ban_store.STORE_HEALTH == {**health, "lifted_meanwhile": 0, "evicted_live": 0}
 
 
 # ── under attack ──────────────────────────────────────────────────
@@ -1042,7 +1048,7 @@ async def test_health_says_the_mode_the_counts_and_the_store():
             patch("app.api.health.supervisor_columns_status", return_value=True):
         out = (await health_detail())["fail2ban"]
     assert out["fake_browsers"] == 4
-    assert out["store"] == {"redis_failures": 2, "memory_answers": 0, "lifted_meanwhile": 0}
+    assert out["store"] == store_health(2, 0, 0)
     assert {"advanced", "network_would_ban", "network_banned", "attacks", "attack_last"} <= set(out)
 
 
@@ -1397,7 +1403,7 @@ async def test_a_strike_redis_does_not_answer_is_counted_here():
     redis.down = True
     store = ban_store.BanStore(redis)
     assert await store.strike("scan:x", 300) == 1 and await store.strike("scan:x", 300) == 2
-    assert ban_store.STORE_HEALTH == {"redis_failures": 2, "memory_answers": 2, "lifted_meanwhile": 0}
+    assert ban_store.STORE_HEALTH == store_health(2, 2, 0)
 
 
 @pytest.mark.asyncio
@@ -1561,7 +1567,7 @@ async def test_a_claim_overtaken_by_an_unban_that_cannot_be_taken_back_is_counte
     redis = TakeBackFails()
     store = redis.store = ban_store.BanStore(redis)
     assert await store.ban(IP, "scan", HOUR) == (0, False)
-    assert ban_store.STORE_HEALTH == {"redis_failures": 1, "memory_answers": 0, "lifted_meanwhile": 1}
+    assert ban_store.STORE_HEALTH == store_health(1, 0, 1)
     assert store._overtaken[IP][0] == redis.values[f"ban:{IP}"] and f"ban:{IP}" in redis.keys
 
 
@@ -1817,3 +1823,51 @@ async def test_a_longer_length_that_could_not_be_set_is_not_kept_here_once_the_a
     store = redis.store = ban_store.BanStore(redis)
     await store.ban(IP, "scan", HOUR, escalate=True)
     assert IP not in store._local and IP not in store._mem and await store.is_banned(IP) is False
+
+
+# ── the ninth control of #338 (20 Dec 2026) ───────────────────────
+
+
+class CountNotRenewed(LiveRedis):
+    """The ban is claimed and counted; the EXPIRE that renews the count's month fails."""
+
+    async def expire(self, key, seconds):
+        if key.startswith("bancount:"):
+            raise ConnectionError("reply lost")
+        return await super().expire(key, seconds)
+
+
+@pytest.mark.asyncio
+async def test_a_repeat_offender_s_longer_ban_holds_when_only_the_count_s_renewal_failed():
+    redis = CountNotRenewed()
+    redis.keys[f"bancount:{IP}"] = 2
+    store = ban_store.BanStore(redis)
+    assert await store.ban(IP, "scan", HOUR, escalate=True) == (WEEK, True)
+    assert WEEK - 60 < store._mem[IP] - time.time() <= WEEK and IP in store._local
+
+
+@pytest.mark.asyncio
+async def test_entries_still_running_that_leave_a_full_memory_are_counted_and_said_once(monkeypatch, caplog):
+    monkeypatch.setattr(ban_store, "_MEM_MAX", 20)
+    redis = LiveRedis()
+    redis.down = True
+    store = ban_store.BanStore(redis)
+    with caplog.at_level("WARNING", logger="app.security.ban_store"):
+        for i in range(20):
+            await store.ban(f"198.51.100.{i}", "scan", HOUR + i)
+        assert ban_store.STORE_HEALTH["evicted_live"] == 0, "room for all twenty: nobody left"
+        await store.ban("198.51.100.20", "scan", HOUR)     # the twenty-first: the two that end soonest go
+        await store.ban("198.51.100.21", "scan", HOUR)
+        await store.ban("198.51.100.22", "scan", HOUR)     # full again: two more
+    assert ban_store.STORE_HEALTH["evicted_live"] == 8, "twice two bans, and twice two of their repeat counts"
+    assert sum("memory full" in r.getMessage() for r in caplog.records) == 1
+    assert await store.is_banned("198.51.100.22") is True and await store.is_banned("198.51.100.0") is False
+
+
+@pytest.mark.asyncio
+async def test_expired_entries_that_leave_a_full_memory_are_not_counted_as_running(monkeypatch):
+    monkeypatch.setattr(ban_store, "_MEM_MAX", 20)
+    store = ban_store.BanStore()
+    store._mem.update({f"198.51.100.{i}": time.time() - 1 for i in range(20)})
+    await store.ban("203.0.113.50", "scan", HOUR)
+    assert ban_store.STORE_HEALTH["evicted_live"] == 0 and len(store._mem) == 1

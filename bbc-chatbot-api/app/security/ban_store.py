@@ -53,7 +53,8 @@ _store: Optional["BanStore"] = None
 # /health/detail → fail2ban.store. redis_failures: calls Redis did not answer; memory_answers: answers given from
 # this process instead (a ban read, a strike, a distinct count, a ban set). lifted_meanwhile: bans not claimed here
 # because the address was unbanned while the call to Redis was on its way (said apart from "another request holds it").
-STORE_HEALTH: dict = {"redis_failures": 0, "memory_answers": 0, "lifted_meanwhile": 0}
+# evicted_live: entries still running (a ban, a count) that left this process's memory because it was full (_room).
+STORE_HEALTH: dict = {"redis_failures": 0, "memory_answers": 0, "lifted_meanwhile": 0, "evicted_live": 0}
 
 
 def ban_length(seconds: int, n: int, escalate: bool) -> int:
@@ -118,8 +119,19 @@ class BanStore:
             del table[k]
         if len(table) < _MEM_MAX:
             return
-        for k in sorted(table, key=lambda k: expiry(k, table[k]))[: max(1, _MEM_MAX // 10)]:
+        # Full of entries still running. The memory stays bounded on purpose: an attack from more addresses than
+        # the bound must not take the process down with it, and a ban that cannot be kept for the newest offender
+        # is no better than one dropped for the offender whose ban ends soonest. So those go, counted and said
+        # (evicted_live in /health): with Redis answering they are still held there; only while it is down are
+        # they let in again before their time.
+        out = sorted(table, key=lambda k: expiry(k, table[k]))[: max(1, _MEM_MAX // 10)]
+        for k in out:
             del table[k]
+        STORE_HEALTH["evicted_live"] += len(out)
+        if "evicted_live" not in self._failed_logged:
+            self._failed_logged.add("evicted_live")
+            logger.warning(f"[ban-store] memory full ({_MEM_MAX} entries still running): the {len(out)} that end "
+                           "soonest were dropped; counted in /health as fail2ban.store.evicted_live")
 
     def _counter_ends(self, key: str, last: float) -> float:
         """When a strike's or a distinct count's entry ends: its last hit plus ITS OWN window, not the window of
@@ -332,8 +344,9 @@ class BanStore:
             now = time.time()
             n = max(self._count_so_far(ip, now) + 1, int(n))
             self._count(ip, n, now)
-            await self._redis.expire(f"bancount:{ip}", 30 * 24 * 3600)
+            # Worked out as soon as the count is known: whichever call to Redis fails after this, the length holds.
             eff = wanted = ban_length(seconds, n, escalate)
+            await self._redis.expire(f"bancount:{ip}", 30 * 24 * 3600)
             if eff != seconds:
                 await self._redis.expire(f"ban:{ip}", eff)
             self._remember(ip, eff, unbans)
@@ -582,4 +595,4 @@ def _reset_for_tests() -> None:
     global _store
     _store = None
     _MEM_REVOKED.clear()
-    STORE_HEALTH.update(redis_failures=0, memory_answers=0, lifted_meanwhile=0)
+    STORE_HEALTH.update(redis_failures=0, memory_answers=0, lifted_meanwhile=0, evicted_live=0)
