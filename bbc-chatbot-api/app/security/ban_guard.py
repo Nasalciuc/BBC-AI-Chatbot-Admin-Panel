@@ -55,9 +55,12 @@ so the tool list never saw them; ~18,500 answers were 401 and ~9,200 were 405, a
 everything hung on one address; and nobody knew for two hours.
 - probe: the different /api paths one address is answered 401, 404 or 405 on, without a session of ours (an expired
   one of ours is the panel after a night, not a probe): the 15th within 10 minutes bans it (1 h; a day for a tool);
+  Requests another site made a visitor's browser send (cross-site) are never theirs to be banned for; an address
+  past the limit is latched for the rest of the 10 minutes, once, and counted again after it;
 - fake_browser: a browser's name with no Accept-Language (every browser and in-app browser sends it; named crawlers
   are left alone) is an HTTP tool: counted, and with "on" refused on the tool routes like curl;
-- network: the third address of one /24 (IPv6 /56) banned within a day bans the network for a day;
+- network: the third address of one /24 (IPv6 /56) banned within a day bans the network for a day, a day each
+  time (no doubling), and only refused while these jails enforce;
 - recidive: the third ban of an address within 30 days is at least a week, the fifth a month (ban_store);
 - under attack: 300 such answers a minute over all addresses (FAIL2BAN_ATTACK_PER_MIN) send ONE email at once, in
   the shadow too, and for 10 minutes the probe and scan limits halve and their bans last a day ("on").
@@ -687,11 +690,14 @@ class BanGuardMiddleware:
         # Already banned? (staff with a valid session is never locked out by IP)
         if ip and not staff and await store.is_banned(ip):
             return self._enforce("existing", ip)
-        # Its network, banned for a day by three of its addresses (only read while the advanced jails enforce).
-        if ip and not staff and mode == "on":
+        # Its network, banned for a day by three of its addresses. Read and refused only while the advanced jails
+        # enforce (FAIL2BAN_ADVANCED on AND FAIL2BAN_ENFORCE): not through _enforce, which the behaviour traps' own
+        # switch also opens (the reviewer of #338: a network refused with fail2ban in its shadow).
+        if ip and not staff and advanced_enforced():
             net = _network_of(ip)
             if net and await store.is_banned(f"net:{net}"):
-                return self._enforce("network", ip)
+                FAIL2BAN_HEALTH["blocked"] += 1
+                return True
 
         if _carries_decoy_key(headers, scope.get("query_string", b"")):
             await self._trip(store, ip, "decoy_key", _BAN_WEEK, alert=True, staff=staff,
@@ -788,7 +794,10 @@ class BanGuardMiddleware:
             # The panel after a night (a session of ours that ran out) asks its usual routes and is answered 401 on
             # each: that is no probe.
             if mode != "off" and _jwt_payload(headers, expired_ok=True) is None:
-                ctx.update(watch_probe=True, path=path)
+                # poisoned: a request another site made the visitor's browser send (fifteen <img> to fifteen
+                # /api paths). Never a probe of theirs, or any page could get our visitors banned; it still counts
+                # toward the attack alarm (the reviewer of #338).
+                ctx.update(watch_probe=True, path=path, poisoned=_is_poisoned(headers))
         return False
 
     async def _tool_answer(self, store, ip: str) -> bool:
@@ -826,16 +835,23 @@ class BanGuardMiddleware:
                               f"without a session (latest ip={ip}). FAIL2BAN_ADVANCED={advanced()}: "
                               + ("limits halved and bans a day for 10 minutes" if advanced_enforced()
                                  else "counted only; set it to on to enforce"))
+        if ctx.get("poisoned"):
+            FAIL2BAN_HEALTH["poisoned_skipped"] += 1
+            return
         hot = under_attack(now)
-        if _PROBE_TRIPPED.get(ip, 0) > now:
+        latched = _PROBE_TRIPPED.get(ip, 0) > now
+        if latched:
             n = _PROBE_THRESHOLD
         else:
             n = await store.distinct(f"probe:{ip}", str(ctx.get("path") or "")[:_PROBE_PATH_MAX], _PROBE_WINDOW)
         if n < (_PROBE_THRESHOLD_ATTACK if hot else _PROBE_THRESHOLD):
             return
-        if len(_PROBE_TRIPPED) > 10_000:
-            _PROBE_TRIPPED.clear()
-        _PROBE_TRIPPED[ip] = now + _PROBE_WINDOW
+        if not latched:
+            # Set once, when the count first reaches the limit, and never renewed: when it runs out the paths are
+            # counted again, so an address that goes quiet stops being a probe (the reviewer of #338).
+            if len(_PROBE_TRIPPED) > 10_000:
+                _PROBE_TRIPPED.clear()
+            _PROBE_TRIPPED[ip] = now + _PROBE_WINDOW
         day = ctx.get("tool") or hot
         await self._trip(store, ip, "probe", _BAN_24H if day else _BAN_1H, alert=True, staff=False, mode="advanced")
 
@@ -1070,7 +1086,8 @@ async def _note_network(store, identity: str) -> None:
         if not advanced_enforced():
             FAIL2BAN_HEALTH["network_would_ban"] += 1
             return
-        eff, created = await store.ban(f"net:{net}", "network", _BAN_24H)
+        # A day, every time: the repeat doubling is an address's, and a network's ban said "a day".
+        eff, created = await store.ban(f"net:{net}", "network", _BAN_24H, repeat=False)
         if not created:
             return
         FAIL2BAN_HEALTH["network_banned"] += 1
