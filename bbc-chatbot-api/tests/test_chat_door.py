@@ -423,6 +423,17 @@ def test_every_live_token_forgotten_at_once_is_counted(monkeypatch):
     assert len(auth_routes._SSO_USED) == 4 and auth_routes.SSO_HEALTH["forgotten_live"] == 6
 
 
+def test_a_token_remembered_already_pushes_no_other_out(monkeypatch):
+    monkeypatch.setattr(auth_routes, "_SSO_USED_MAX", 4)
+    for i in range(4):
+        auth_routes._sso_used(f"t{i}", time.time() + 600 + i)
+    assert len(auth_routes._SSO_USED) == 4
+    auth_routes._sso_used("t3", time.time() + 900)
+    assert set(auth_routes._SSO_USED) == {"t0", "t1", "t2", "t3"} and auth_routes.SSO_HEALTH["forgotten_live"] == 0
+    auth_routes._sso_used("t4", time.time() + 900)
+    assert set(auth_routes._SSO_USED) == {"t1", "t2", "t3", "t4"} and auth_routes.SSO_HEALTH["forgotten_live"] == 1
+
+
 def test_tokens_that_expired_are_dropped_without_being_counted(monkeypatch):
     monkeypatch.setattr(auth_routes, "_SSO_USED_MAX", 10)
     for i in range(8):

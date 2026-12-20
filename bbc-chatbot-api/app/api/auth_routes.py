@@ -383,7 +383,9 @@ def _sso_used(key: str, exp) -> None:
     if len(_SSO_USED) >= _SSO_USED_MAX // 2:
         for k in [k for k, until in _SSO_USED.items() if until <= now]:
             del _SSO_USED[k]
-        early = sorted(_SSO_USED, key=_SSO_USED.get)[: max(0, len(_SSO_USED) - _SSO_USED_MAX + 1)]
+        # Room for this token only when it is not remembered already (a second use takes no new place).
+        room = 0 if key in _SSO_USED else 1
+        early = sorted(_SSO_USED, key=_SSO_USED.get)[: max(0, len(_SSO_USED) - _SSO_USED_MAX + room)]
         for k in early:
             del _SSO_USED[k]
         if early:
