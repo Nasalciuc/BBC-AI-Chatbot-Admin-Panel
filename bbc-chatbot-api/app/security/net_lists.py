@@ -254,6 +254,15 @@ async def load_snapshot(now: Optional[float] = None) -> bool:
     return True
 
 
+def _switched_off() -> bool:
+    """The switch went off while the lists were coming: nothing more is downloaded, the list in use and its copy
+    stay as they are."""
+    if mode() != "off":
+        return False
+    logger.info("[net-lists] FAIL2BAN_DROP_LIST went off during a download: stopped")
+    return True
+
+
 async def refresh(now: Optional[float] = None) -> bool:
     """Download the lists and put them in use. False, and the list in use untouched, when a download fails, one list
     is empty, or the lists together are refused (download_failures / lists_rejected say which)."""
@@ -261,9 +270,7 @@ async def refresh(now: Optional[float] = None) -> bool:
     nets: list = []
     rejected = 0
     for url in urls():
-        if mode() == "off":
-            # Switched off while the lists were coming: nothing more is downloaded, the list in use stays.
-            logger.info("[net-lists] FAIL2BAN_DROP_LIST went off during a download: stopped")
+        if _switched_off():
             return False
         try:
             got, left_out = parse(await _download(url))
@@ -278,6 +285,8 @@ async def refresh(now: Optional[float] = None) -> bool:
             return False
         nets += got
         rejected += left_out
+    if _switched_off():   # during the last list's download: what came is neither put in use nor kept
+        return False
     try:
         tables = build(nets)
     except ListRefused as e:

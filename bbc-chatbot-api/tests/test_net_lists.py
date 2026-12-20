@@ -436,6 +436,28 @@ async def test_switched_off_between_two_lists_the_second_is_not_downloaded_and_n
 
 
 @pytest.mark.asyncio
+async def test_switched_off_while_the_last_list_comes_what_came_is_neither_put_in_use_nor_kept(
+        monkeypatch, downloads, redis):
+    now = time.time()
+    await net_lists.refresh(now - net_lists.REFRESH_S - 1)         # in use and kept, and a download is due
+    was = redis.kept[net_lists._KEY]
+    pages = {net_lists.DEFAULT_URLS[0]: V4.replace("223.254.7.0/24", "223.169.2.0/24"), net_lists.DEFAULT_URLS[1]: V6}
+    asked = []
+
+    async def download(url):
+        asked.append(url)
+        if url == net_lists.DEFAULT_URLS[1]:
+            switch(monkeypatch, "off")                             # while the last one comes
+        return pages[url]
+
+    monkeypatch.setattr(net_lists, "_download", download)
+    await net_lists.tick(now)
+    assert asked == list(net_lists.DEFAULT_URLS), "both were asked for: the switch went off during the second"
+    assert net_lists.listed(LISTED) and not net_lists.listed(OTHER), "the list in use stays"
+    assert redis.kept[net_lists._KEY] == was and HEALTH["downloads"] == 1 and HEALTH["download_failures"] == 0
+
+
+@pytest.mark.asyncio
 async def test_a_deploy_knows_the_listed_networks_at_once_and_only_the_download_waits(monkeypatch, redis):
     redis.kept[net_lists._KEY] = json.dumps({"at": time.time() - 60, "nets": ["223.254.7.0/24"]})
     known_at_first_sleep = []
