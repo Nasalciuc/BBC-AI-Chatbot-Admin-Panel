@@ -518,7 +518,8 @@ func TestAPagePastTheLimitNamesNoChat(t *testing.T) {
 func TestHealthCountsTheRegistry(t *testing.T) {
 	s, c, _ := setup(t)
 	visitReq(t, s, c, vid1, snapshot(nil), nil)
-	out := decode(t, do(t, s.Handler(), "GET", "/health", nil, nil))
+	out := decode(t, do(t, s.Handler(), "GET", "/health",
+		map[string]string{"Authorization": "Bearer " + agentToken(c, "u-admin", "admin", "all")}, nil))
 	counters := out["counters"].(map[string]any)
 	for _, k := range []string{"visits", "visits_refused", "visits_too_many", "visits_failed", "visits_ended",
 		"visits_lost", "visits_close_failed"} {
