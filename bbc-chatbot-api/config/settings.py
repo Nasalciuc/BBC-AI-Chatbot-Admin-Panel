@@ -221,6 +221,8 @@ class Settings(BaseSettings):
     # CRM
     crm_api_url: str = "https://webapi.buybusinessclass.com"
     crm_api_token: str = ""
+    # Private key for the website API lead routes (header X-Chatbot-Key). Set CRM_CHATBOT_KEY on Railway.
+    crm_chatbot_key: str = ""
     # The agent's "Create lead in CRM" button (app/services/crm_leads_api.py): the CRM's full leads address
     # (…/chat-api/v1/leads) and its Bearer key. Server only; empty = the button answers "not set up".
     crm_chat_api_url: str = ""

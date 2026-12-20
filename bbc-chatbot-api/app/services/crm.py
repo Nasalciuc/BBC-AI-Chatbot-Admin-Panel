@@ -21,6 +21,13 @@ from config.settings import settings
 logger = logging.getLogger(__name__)
 
 CRM_CHATBOT_ENDPOINT = "/requests/chatbot"
+
+
+def _chatbot_key_header() -> dict:
+    """X-Chatbot-Key proves to the website API that the lead comes from our chatbot.
+    Without it the API holds chatbot leads it cannot verify (20 Dec 2026, after the fake-lead attack)."""
+    key = getattr(settings, "crm_chatbot_key", "") or ""
+    return {"X-Chatbot-Key": key} if key else {}
 CRM_TIMEOUT = 10
 
 
@@ -552,7 +559,7 @@ def build_crm_payload(
         "sms": False,
         **_utm,
     }
-    # BCT CRM requires recaptchaToken (any non-empty string accepted)
+    # BCT API still validates that recaptchaToken is present; the real proof is X-Chatbot-Key.
     if (conv_metadata or {}).get("site") == "bct":
         payload["recaptchaToken"] = "chatbot"
     return payload
@@ -607,6 +614,7 @@ async def submit_to_crm(
             headers={
                 "Content-Type": "application/json",
                 **({"x-custom-client-ip": client_ip} if client_ip else {}),
+                **_chatbot_key_header(),
             },
         )
 
@@ -870,6 +878,7 @@ async def submit_abandoned_to_crm(conv: dict, lead: dict | None, *, presser: dic
             headers={
                 "Content-Type": "application/json",
                 **({"x-custom-client-ip": _ab_meta.get("client_ip")} if _ab_meta.get("client_ip") else {}),
+                **_chatbot_key_header(),
             },
         )
 
