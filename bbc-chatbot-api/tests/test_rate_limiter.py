@@ -146,3 +146,70 @@ async def test_different_ips_isolated():
 
         # req_b should still be allowed even though req_a exhausted its burst
         await check_rate_limit(req_b)
+
+
+@pytest.mark.asyncio
+async def test_a_gen3_ask_has_a_bucket_of_its_own_beside_the_address():
+    """The reviewer of #333: the gen3 asks of an office's scored visits (up to four a visit) must not take the chat's
+    or the staff login's share of the address. The other asks are the address's, as before."""
+    from unittest.mock import AsyncMock
+
+    from app.security.rate_limiter import check_offer_rate_limit
+
+    def offer(trigger, ip="203.0.113.40"):
+        req = _fake_request(ip)
+        req.json = AsyncMock(return_value={"trigger": trigger, "visitor_id": "visitor-0123456789"})
+        return req
+
+    with patch("app.security.rate_limiter.settings") as s:
+        s.rate_burst = 1000
+        s.rate_sustained_seconds = 0.001
+        s.rate_hourly_max = 3
+        s.rate_daily_max = 1000
+        for _ in range(3):
+            await check_offer_rate_limit(offer("gen3"))
+        with pytest.raises(HTTPException) as refused:
+            await check_offer_rate_limit(offer("gen3"))
+        assert refused.value.status_code == 429
+        # the address's own share is untouched: the chat, a card's moment and the login still pass
+        await check_rate_limit(_fake_request("203.0.113.40"))
+        await check_offer_rate_limit(offer("kayak"))
+        await check_rate_limit(_fake_request("203.0.113.40"))
+        # ... and a card's moment takes from that share, not from the gen3 bucket
+        with pytest.raises(HTTPException):
+            await check_offer_rate_limit(offer("kayak"))
+    assert set(_buckets) == {"gen3:203.0.113.40", "203.0.113.40"}
+    # a body that is no JSON: the address's bucket (the route's own 422 follows)
+    bad = _fake_request("203.0.113.41")
+    bad.json = AsyncMock(side_effect=ValueError("no json"))
+    await check_offer_rate_limit(bad)
+    assert "203.0.113.41" in _buckets
+
+
+def test_the_offer_limiter_reads_the_body_fastapi_read():
+    """Wired as the route is: the dependency reads the body FastAPI already read, and the route still gets it."""
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+    from pydantic import BaseModel
+
+    from app.security.rate_limiter import check_offer_rate_limit
+
+    class Body(BaseModel):
+        trigger: str
+
+    app = FastAPI()
+
+    @app.post("/offer")
+    async def offer(payload: Body, _rate: None = Depends(check_offer_rate_limit)):
+        return {"trigger": payload.trigger}
+
+    client = TestClient(app)
+    assert client.post("/offer", json={"trigger": "gen3"}).json() == {"trigger": "gen3"}
+    assert client.post("/offer", json={"trigger": "kayak"}).json() == {"trigger": "kayak"}
+    assert len([k for k in _buckets if k.startswith("gen3:")]) == 1 and len(_buckets) == 2
+    # the route that answers it is wired so
+    from app.api import chat
+
+    src = (chat.__file__ and open(chat.__file__, encoding="utf-8").read())
+    route = src[src.index("async def proactive_offer("):src.index("async def proactive_offer(") + 200]
+    assert "_rate: None = Depends(check_offer_rate_limit)" in route

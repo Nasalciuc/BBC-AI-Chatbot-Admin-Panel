@@ -311,7 +311,9 @@ test('the wiring: one watch for the page, read at every tick, by an answer on it
   has(evaluate, `const due = !promptHeldOnce && !rowOnly && !formOnly && promptQuiet(state.sincePromptS)
         ? pickTrigger({ ...state, sincePromptS: null })
         : null
-      if (due && due !== 'quote') {
+      // Not for a gen3 moment: it is no card the rule holds (nothing comes of it until Claude says now), and it would
+      // take the page's one measurement from a card that is.
+      if (due && due !== 'quote' && due !== 'gen3') {
         promptHeldOnce = true`)
   before(evaluate, "capture('proactive_prompt_held'", 'const trigger = pickTrigger(state)')
   // Test 1: the quiet is one of its reasons, at the moment and in its step-1 count.
@@ -334,9 +336,12 @@ test('the wiring: one watch for the page, read at every tick, by an answer on it
   // popup held it, still on screen as the wait ended, passed (CodeRabbit #321, round 47)
   has(ask, `passed = disposed ? 'popup' : momentPassed(trigger, before, askedTrip)
           ?? (popups.open(ignore) || (trigger === 'quote' && prompts.look()) ? 'popup' : null)`)
-  const promptBack = "if (trigger !== 'form_left' && givesPromptBack(passed, promptAskedAgain)) {"
+  const promptBack =
+    "if (trigger !== 'form_left' && givesPromptBack(passed, isGen3 ? gen3PromptAskedAgain : promptAskedAgain)) {"
   has(ask, `${promptBack} // The moment was due before the site's prompt came: it goes back,`)
-  has(ask, 'promptAskedAgain++ giveBack() release() return }')
+  // (a gen3 moment's score goes back with it, on a count of its own: gen3-chat.test.mjs)
+  has(ask, 'if (isGen3) { gen3PromptAskedAgain++ askGen3Again() } else promptAskedAgain++ ' +
+    'giveBack() release() return }')
   // ... the page's moments alone: test 1's moment is due only in the 2 s after its window was left, so a give-back
   // would never ask it again and would take the page's one from a moment that can be. Held by a prompt, it ends where
   // a moment passed ends, used: no other give-back takes a prompt's hold (CodeRabbit #321, round 51). The other

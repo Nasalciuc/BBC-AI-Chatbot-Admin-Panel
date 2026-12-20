@@ -2102,9 +2102,14 @@ class TestAds:
 
         from app.api import chat as chat_api
 
+        from app.services import proactive_decider
+
         moments = set(proactive.TRIGGERS) | {proactive.NOTE}
         assert set(chat_api._PROACTIVE_TRIGGERS) == moments
-        assert set(get_args(ProactiveOfferRequest.model_fields["trigger"].annotation)) == moments
+        # The offer is also asked at a new gen 3 score (proactive_decider): that moment shows the card that fits the
+        # visit, so the chat never opens with it (ProactiveInit below).
+        offer_moments = set(get_args(ProactiveOfferRequest.model_fields["trigger"].annotation))
+        assert offer_moments == moments | {proactive_decider.GEN3}
         from app.api.chat import ProactiveInit
         assert set(get_args(ProactiveInit.model_fields["trigger"].annotation)) == moments
         assert set(get_args(proactive.Trigger)) == set(proactive.TRIGGERS)

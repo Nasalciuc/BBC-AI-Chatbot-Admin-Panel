@@ -29,8 +29,13 @@ export function keepOpening(o: ProactiveOpening): Omit<ProactiveOpening, 'firstR
     ...(o.lang ? { lang: o.lang } : {}),
     ...(o.contactTest ? { contactTest: o.contactTest } : {}),
     ...(o.yesStep ? { yesStep: o.yesStep } : {}),
+    ...(o.why ? { why: o.why } : {}),
+    ...(o.cardId ? { cardId: o.cardId } : {}),
   }
 }
+
+// Why Claude opened the chat (proactive.ts OPENED_WHY, repeated: no runtime imports here).
+const OPENED_WHY = ['warming_up', 'paid_fast', 'stalled_form', 'leaving_soon', 'high_intent', 'other']
 
 // The longest label the field's button takes from the server (api.ts SEND_LABEL_MAX, repeated: no runtime imports here).
 const SEND_LABEL_MAX = 40
@@ -85,6 +90,9 @@ function keptAfter(o: Record<string, unknown>): Partial<ProactiveOpening> {
   }
   if (o.contactTest === 'field' || o.contactTest === 'choice') out.contactTest = o.contactTest
   if (o.yesStep === 'trip' || o.yesStep === 'now') out.yesStep = o.yesStep
+  if (typeof o.why === 'string' && OPENED_WHY.includes(o.why)) out.why = o.why
+  // The card's id as the server makes them (api.ts offerCardId, repeated: no runtime imports here).
+  if (typeof o.cardId === 'string' && /^[0-9a-f]{12}$/.test(o.cardId)) out.cardId = o.cardId
   const [channel] = keptButtons([o.channel])
   if (channel && (channel.kind === 'sms' || channel.kind === 'email')) {
     out.channel = channel as ChatButton & { kind: ChannelKind }

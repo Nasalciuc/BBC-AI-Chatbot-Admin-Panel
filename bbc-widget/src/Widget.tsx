@@ -418,7 +418,9 @@ export function Widget({ apiUrl, embedded = false }: { apiUrl: string; embedded?
     formFlowStartedRef.current = true
     setShowAttention(false)
     setTunnel('sales')
-    setMetadata(proactiveMetadata())
+    // gen 3 plus Claude: why Claude opened this chat, when it did; the chat's prompt is told (/chat/init metadata).
+    const meta: Record<string, string> = { ...proactiveMetadata(), ...(o.why ? { opened_why: o.why } : {}) }
+    setMetadata(meta)
     updateOpeningAttended(attended)
     setOpening(o)
     setSwapped(false)

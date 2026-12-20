@@ -121,6 +121,73 @@ export interface ProactiveOffer {
   /** The yes-step test: this visitor's side on the Kayak card (sent back at /chat/init, on the card's and the field's
    *  events). */
   yes_step?: YesStepSide
+  /** The card's moment as the server answered it: at a gen3 moment, the card that fits the visit (kayak, reader). */
+  trigger?: string
+  /** gen 3 plus Claude (the server's proactive_plan): the id the server gave this card when it kept it with its value
+   *  cell. Sent back at /chat/init with the chat this card opens, so that chat is tagged with this card's cell and no
+   *  other's (a card dropped on the way opens no chat). */
+  card_id?: string
+  /** gen 3 plus Claude (the server's proactive_decider): its word on this moment, when it was asked. */
+  decider?: DeciderWord
+}
+
+/** A card's id as the server makes them (proactive_plan.new_card_id: 12 hex characters), or null. */
+export function offerCardId(v: unknown): string | null {
+  return typeof v === 'string' && /^[0-9a-f]{12}$/.test(v) ? v : null
+}
+
+/** The decider's word, as the server answers it: which mode it runs in, who decided (Claude; the bandit on Claude's
+ *  close call; the visit's plan or the guard, with no call; the rules when Claude gave no word: `fail` says why), what
+ *  and why, how long it took, and for the decision log the model asked, Claude's own word and confidence, the moment's
+ *  value cell and its numbers, and how many of the visit's codes Claude read. */
+export interface DeciderWord {
+  mode: 'shadow' | 'on'
+  by: 'claude' | 'bandit' | 'plan' | 'guard' | 'rules'
+  ms: number
+  action?: 'now' | 'wait' | 'never'
+  reason?: string
+  fail?: 'timeout' | 'error' | 'bad_output' | 'capped'
+  model?: 'haiku' | 'sonnet' | 'opus'
+  confidence?: 'sure' | 'close'
+  claude_action?: 'now' | 'wait' | 'never'
+  cell?: string
+  value_now?: number
+  value_wait?: number
+  stream_n?: number
+}
+
+const DECIDED_BY: readonly string[] = ['claude', 'bandit', 'plan', 'guard', 'rules']
+const ACTIONS: readonly string[] = ['now', 'wait', 'never']
+const FAILS: readonly string[] = ['timeout', 'error', 'bad_output', 'capped']
+const MODELS: readonly string[] = ['haiku', 'sonnet', 'opus']
+const pick = <T extends string>(v: unknown, known: readonly string[]): T | undefined =>
+  typeof v === 'string' && known.includes(v) ? v as T : undefined
+const chance = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1 ? Math.round(v * 10000) / 10000 : undefined
+
+/** The decider's word kept to its known words (anything else: none). */
+export function readDecider(raw: unknown): DeciderWord | null {
+  if (!raw || typeof raw !== 'object') return null
+  const d = raw as Record<string, unknown>
+  const by = pick<DeciderWord['by']>(d.by, DECIDED_BY)
+  if ((d.mode !== 'shadow' && d.mode !== 'on') || !by) return null
+  const ms = typeof d.ms === 'number' && Number.isFinite(d.ms) && d.ms >= 0 ? Math.round(d.ms) : 0
+  const action = pick<NonNullable<DeciderWord['action']>>(d.action, ACTIONS)
+  const reason = typeof d.reason === 'string' && /^[a-z_]{1,24}$/.test(d.reason) ? d.reason : undefined
+  const fail = pick<NonNullable<DeciderWord['fail']>>(d.fail, FAILS)
+  const model = pick<NonNullable<DeciderWord['model']>>(d.model, MODELS)
+  const confidence = d.confidence === 'sure' || d.confidence === 'close' ? d.confidence : undefined
+  const claudeAction = pick<NonNullable<DeciderWord['claude_action']>>(d.claude_action, ACTIONS)
+  const cell = typeof d.cell === 'string' && /^[a-z]{1,8}:[a-e]$/.test(d.cell) ? d.cell : undefined
+  const valueNow = chance(d.value_now)
+  const valueWait = chance(d.value_wait)
+  const streamN = typeof d.stream_n === 'number' && Number.isInteger(d.stream_n) && d.stream_n > 0
+    && d.stream_n <= 200 ? d.stream_n : undefined
+  return { mode: d.mode, by, ms, ...(action ? { action } : {}), ...(reason ? { reason } : {}),
+    ...(fail ? { fail } : {}), ...(model ? { model } : {}), ...(confidence ? { confidence } : {}),
+    ...(claudeAction ? { claude_action: claudeAction } : {}), ...(cell ? { cell } : {}),
+    ...(valueNow !== undefined ? { value_now: valueNow } : {}),
+    ...(valueWait !== undefined ? { value_wait: valueWait } : {}), ...(streamN ? { stream_n: streamN } : {}) }
 }
 
 /** The longest card title the server sends (app/services/proactive.py, TITLE_MAX): the same number. */
@@ -182,6 +249,13 @@ export async function fetchProactiveOffer(
     recovery?: 'ads_panel'
     /** This widget draws the contact field's button as the server names it: it takes part in the yes-step test. */
     send_label?: boolean
+    /** gen 3 plus Claude (proactive.ts): the visit as the moment saw it, the visit's gen 3 scores, and at a gen3 moment
+     *  the card that fits the visit. */
+    visit?: Record<string, string | number | boolean>
+    gen3?: { scores: Record<string, number>; version?: string }
+    card?: 'kayak' | 'ads' | 'reader'
+    /** The visit's own events (gen3.ts readStream): the last codes of gen 3's tracker, `code:seconds`. */
+    stream?: string[]
   },
   timeoutMs: number,
   onTiming?: (t: OfferTiming) => void,
@@ -249,6 +323,9 @@ export async function fetchProactiveOffer(
       ...(data.contact_test === 'field' || data.contact_test === 'choice'
         ? { contact_test: data.contact_test as ContactTestSide } : {}),
       ...(data.yes_step === 'trip' || data.yes_step === 'now' ? { yes_step: data.yes_step as YesStepSide } : {}),
+      ...(typeof data.trigger === 'string' && /^[a-z_]{1,16}$/.test(data.trigger) ? { trigger: data.trigger } : {}),
+      ...(readDecider(data.decider) ? { decider: readDecider(data.decider) as DeciderWord } : {}),
+      ...(offerCardId(data.card_id) ? { card_id: offerCardId(data.card_id) as string } : {}),
     })
   } catch (e) {
     // A timeout or a network error is a "no": the visitor sees nothing. So is a reply that is not JSON (a

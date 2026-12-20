@@ -147,6 +147,25 @@ async def test_seed_budget_sums_every_page():
 
 
 @pytest.mark.asyncio
+async def test_seed_budget_keeps_the_tasks_outside_the_chats_budget_apart():
+    """The decider's calls (asked from a public route) never take the chat's daily budget, after a restart either."""
+    task = next(iter(ledger.OUTSIDE_CHAT_BUDGET))
+    ledger.record_ai_call(task=task, model="claude-sonnet-5-5", cost=0.2)   # recorded while the seed read
+    client, _ = _paged_client([[{"cost_usd": 1.0, "task": "chat_reply"}, {"cost_usd": 3.0, "task": task},
+                                {"cost_usd": 0.5, "task": None}, {"cost_usd": 0.25}]])
+
+    async def _run(fn, idempotent=True, *, label="other"):
+        return fn()
+
+    with patch("app.db.supabase.get_client", lambda: client), patch("app.db.supabase._run_sync", _run):
+        await ledger.seed_budget()
+    assert ledger.today_cost() == 1.75 and ledger.task_cost_today(task) == 3.0
+    ledger.record_ai_call(task=task, model="claude-sonnet-5-5", cost=0.5)
+    assert ledger.today_cost() == 1.75 and ledger.task_cost_today(task) == 3.5
+    assert ledger.task_cost_today("chat_reply") == 0.0
+
+
+@pytest.mark.asyncio
 async def test_seed_budget_keeps_calls_recorded_meanwhile():
     ledger.record_ai_call(task="x", model="claude-sonnet-4-6", cost=5.0)
     client, _ = _paged_client([[{"cost_usd": 1.0}]])

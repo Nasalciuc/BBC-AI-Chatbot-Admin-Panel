@@ -60,7 +60,25 @@ def _bucket_for(ip: str) -> _Bucket:
 
 async def check_rate_limit(request: Request) -> None:
     """FastAPI dependency — raises 429 if any limit is exceeded."""
-    ip = _get_ip(request)
+    _consume(_get_ip(request))
+
+
+async def check_offer_rate_limit(request: Request) -> None:
+    """The offer route's limiter (FastAPI dependency). A gen3 ask (a new gen 3 score of the visit: up to four a visit
+    while the decider asks Claude) has a bucket of its own beside the address's, with the same limits, so the scored
+    visits of an office behind one address never take the chat's or the staff login's share of it (the reviewer of
+    #333). Every other ask is the address's, as before. The body is the one FastAPI read (kept on the request)."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: silent — a body that is no JSON: the address's bucket, and the route's own 422 follows
+        body = None
+    gen3 = isinstance(body, dict) and body.get("trigger") == "gen3"
+    _consume(("gen3:" if gen3 else "") + _get_ip(request))
+
+
+def _consume(key: str) -> None:
+    """One request more for the bucket under `key` (an address, or a scope and an address); 429 past a limit."""
+    ip = key
     now = time.monotonic()
 
     with _lock:

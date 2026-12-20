@@ -496,7 +496,18 @@ PROPS: dict[str, dict[str, object]] = {
         "after_card": "bool",
         "again": "bool",
         "arm": "string",
+        "decider_action": ["now", "wait", "never"],
+        "decider_by": ["claude", "bandit", "plan", "guard", "rules"],
+        "decider_claude_action": ["now", "wait", "never"],
+        "decider_confidence": ["sure", "close"],
+        "decider_fail": ["timeout", "error", "bad_output", "capped"],
+        "decider_mode": ["shadow", "on"],
+        "decider_model": ["haiku", "sonnet", "opus"],
+        "decider_ms": "int",
+        "decider_reason": "string",
         "decision": ["show", "passed", "no", "timeout"],
+        "gen3_p": "number",
+        "gen3_t": "int",
         "has_context": "bool",
         "idle_s": "int",
         "lang": "string",
@@ -514,7 +525,11 @@ PROPS: dict[str, dict[str, object]] = {
         "scrolled": "number",
         "since_prompt_s": "int",
         "site_signals": "bool",
+        "stream_n": "int",
         "trigger": "string",
+        "value_cell": "string",
+        "value_now": "number",
+        "value_wait": "number",
         "visible_s": "int",
         "widget_start_s": "number",
     },
@@ -1009,7 +1024,18 @@ class ProactiveQualifiedProps(TypedDict, total=False):
     after_card: bool
     again: bool
     arm: str
+    decider_action: Literal["now", "wait", "never"]
+    decider_by: Literal["claude", "bandit", "plan", "guard", "rules"]
+    decider_claude_action: Literal["now", "wait", "never"]
+    decider_confidence: Literal["sure", "close"]
+    decider_fail: Literal["timeout", "error", "bad_output", "capped"]
+    decider_mode: Literal["shadow", "on"]
+    decider_model: Literal["haiku", "sonnet", "opus"]
+    decider_ms: int
+    decider_reason: str
     decision: Literal["show", "passed", "no", "timeout"]
+    gen3_p: float
+    gen3_t: int
     has_context: bool
     idle_s: int
     lang: str
@@ -1027,7 +1053,11 @@ class ProactiveQualifiedProps(TypedDict, total=False):
     scrolled: float
     since_prompt_s: int
     site_signals: bool
+    stream_n: int
     trigger: str
+    value_cell: str
+    value_now: float
+    value_wait: float
     visible_s: int
     widget_start_s: float
 

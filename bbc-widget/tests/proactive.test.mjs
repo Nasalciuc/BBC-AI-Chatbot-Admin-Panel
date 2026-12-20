@@ -42,6 +42,7 @@ const widget = read('Widget.tsx')
 const buttons = read('FloatingButtons.tsx')
 const hook = read('proactive.ts')
 const api = read('api.ts')
+const gen3Source = read('gen3.ts')
 const top = read('PanelTop.tsx')
 
 // ── The trip from the page ───────────────────────────────────────────────────────────
@@ -349,8 +350,9 @@ test('a trip that changed under the answer gives the visit its moment back, a fe
   // Wired before the line that drops a passed answer: the reservation it owned goes back ('asked' only, a stop the
   // site said meanwhile stays), evaluate may fire again, and the page counts the asks.
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
-  // Then the row's second chance's own (round 8), then the drop that keeps the moment used.
-  assert.match(ask, /if \(givesMomentBack\(passed, tripAskedAgain\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+tripAskedAgain\+\+\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}\n\s+if \(givesRowBack\(passed, rowOnly\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}\n\s+if \(disposed \|\| !res \|\| !res\.show \|\| !res\.message \|\| passed\) \{/)
+  // Then the row's second chance's own (round 8), a gen3 card's (gen3-chat.test.mjs), then the drop that keeps the
+  // moment used.
+  assert.match(ask, /if \(givesMomentBack\(passed, tripAskedAgain\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+tripAskedAgain\+\+\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}\n\s+if \(givesRowBack\(passed, rowOnly\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}\n\s+if \(isGen3 && \(disposed \|\| passed\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}\n\s+if \(disposed \|\| !res \|\| !res\.show \|\| !res\.message \|\| passed\) \{/)
   // Measured first: the dropped answer keeps its moment_passed on proactive_eligible.
   assert.ok(ask.indexOf('moment_passed: passed') < ask.indexOf('if (givesMomentBack(passed, tripAskedAgain))'))
   // Counted per page: the hook's moments start each page at nothing.
@@ -615,8 +617,9 @@ test('the note\'s variant goes out with the answer and with its measurements, an
   assert.match(api, /const variant = offerVariant\(data\.variant\)/)
   assert.match(hook, /trigger: 'note', message: res\.message[^}]*shownAt: Date\.now\(\),\s*\.\.\.\(res\.variant \? \{ variant: res\.variant \} : \{\}\),\s*\.\.\.\(res\.confirm \? \{ confirm: res\.confirm \} : \{\}\),\s*\.\.\.\(res\.lang \? \{ lang: res\.lang \} : \{\}\),\s*\.\.\.\(res\.contact_test \? \{ contactTest: res\.contact_test \} : \{\}\),\s*\}/)
   // The owner's contact test (22 Nov): the side the offer named, and the field its yes opens, go back with the answer.
-  // The yes-step test (30 Nov): its side goes back too, so the yes is stored with the words shown.
-  assert.match(chat, /proactive: \{\s+trigger: opening\.trigger, \.\.\.\(opening\.variant \? \{ variant: opening\.variant \} : \{\}\),\s+\.\.\.\(opening\.lang \? \{ lang: opening\.lang \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.contactTest \? \{ contact_test: opening\.contactTest \} : \{\}\),\s+\.\.\.\(opening\.confirm\?\.field \? \{ field: opening\.confirm\.field \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.yesStep \? \{ yes_step: opening\.yesStep \} : \{\}\),\s+\}/)
+  // The yes-step test (30 Nov): its side goes back too, so the yes is stored with the words shown. gen 3 plus Claude
+  // (19 Dec): the card's id too, so the chat is tagged with this card's value cell (gen3-chat.test.mjs).
+  assert.match(chat, /proactive: \{\s+trigger: opening\.trigger, \.\.\.\(opening\.variant \? \{ variant: opening\.variant \} : \{\}\),\s+\.\.\.\(opening\.lang \? \{ lang: opening\.lang \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.contactTest \? \{ contact_test: opening\.contactTest \} : \{\}\),\s+\.\.\.\(opening\.confirm\?\.field \? \{ field: opening\.confirm\.field \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.yesStep \? \{ yes_step: opening\.yesStep \} : \{\}\),(?:\s+\/\/[^\n]*)?\s+\.\.\.\(opening\.cardId \? \{ card_id: opening\.cardId \} : \{\}\),\s+\}/)
   for (const ev of ['proactive_dismissed', 'proactive_engaged']) {
     const all = payloads(ev)
     assert.equal(all.length, 1, ev)
@@ -700,12 +703,14 @@ test('the conversation carries the PostHog session for the replay link', () => {
   assert.equal((chat.match(/metadata: withSession\(metadata\)/g) || []).length, 2)
 })
 
-test('the offer has its 3.5 s answer or nothing, and says how it went', () => {
+test('the offer has its 3.5 s answer or nothing (a gen3 moment its 9 s), and says how it went', () => {
   // 18 Nov: 84 of 990 moments got no answer in 1.5 s from a server that answers in under 0.2 s.
   assert.equal(OFFER_TIMEOUT_MS, 3500)
+  // 19 Dec: a gen3 moment is decided by the server's deeper model (up to 6 s), and no card waits on it.
+  assert.match(gen3Source, /export const GEN3_OFFER_TIMEOUT_MS = 9000/)
   assert.match(api, /\/api\/chat\/proactive\/offer/)
   assert.match(api, /ctrl\?\.abort\(\)/)
-  assert.match(hook, /fetchProactiveOffer\(apiUrl, \{\s+visitor_id: askedFor, trigger, trip, site: brand\.id,\s+\.\.\.\(refusedAsked\.length \? \{ refused: refusedAsked \} : \{\}\),\s+\.\.\.\(lang \? \{ lang \} : \{\}\),\s+device,\s+\.\.\.\(rowAt \? \{ place: 'form' as const \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+opens_field: true,\s+send_label: true,\s+\.\.\.\(leftAsked \? \{[\s\S]*?\} : \{\}\),\s+\.\.\.\(afterCard \? \{ after_card: true \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+\.\.\.\(adsRecovery \? \{ recovery: ADS_RECOVERY_ASK \} : \{\}\),\s+\}, OFFER_TIMEOUT_MS, \(t\) => took\.push\(t\)\)/)
+  assert.match(hook, /fetchProactiveOffer\(apiUrl, \{\s+visitor_id: askedFor, trigger, trip, site: brand\.id,\s+\.\.\.\(refusedAsked\.length \? \{ refused: refusedAsked \} : \{\}\),\s+\.\.\.\(lang \? \{ lang \} : \{\}\),\s+device,\s+\.\.\.\(rowAt \? \{ place: 'form' as const \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+opens_field: true,\s+send_label: true,\s+\.\.\.\(leftAsked \? \{[\s\S]*?\} : \{\}\),\s+\.\.\.\(afterCard \? \{ after_card: true \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+visit: \{[\s\S]{0,260}?\},\s+\.\.\.\(share \? \{ gen3: gen3Payload\(share\) \} : \{\}\),\s+\.\.\.\(card \? \{ card \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+\.\.\.\(stream\?\.codes\.length \? \{ stream: stream\.codes \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+\.\.\.\(adsRecovery \? \{ recovery: ADS_RECOVERY_ASK \} : \{\}\),(?:\s+\/\/[^\n]*)*\s+\}, trigger === 'gen3' \? GEN3_OFFER_TIMEOUT_MS : OFFER_TIMEOUT_MS, \(t\) => took\.push\(t\)\)/)
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
   assert.match(ask, /\.\.\.offerMeasures\(took\[0\]\),/)
 })
@@ -1210,7 +1215,7 @@ test('a computer\'s panel says proactive_shown through the on-screen watch; held
   assert.ok(at > 0)
   const wiring = hook.slice(at, hook.indexOf('// E1: wait while a popup of the site covers the page', at))
   assert.match(wiring, /\.\.\.\(heldMs > 0 \? \{ after_held_ms: heldMs \} : \{\}\),\n\s+\}\)/)
-  assert.match(wiring, /if \(surface === 'panel' && device === 'computer'\) \{[\s\S]*?shownWatchRef\.current = whenOnScreen\(\s+document,\s+sayShown,\s+\(\) => posthog\?\.capture\('proactive_held', \{ trigger, surface, site: brand\.id, opening_at: opening\.shownAt \}\),\s+\)\n\s+\} else sayShown\(\)/)
+  assert.match(wiring, /if \(surface === 'panel' && device === 'computer'\) \{[\s\S]*?shownWatchRef\.current = whenOnScreen\(\s+document,\s+sayShown,\s+\(\) => posthog\?\.capture\('proactive_held', \{\s+trigger: shownAs, surface, site: brand\.id, opening_at: opening\.shownAt \}\),\s+\)\n\s+\} else sayShown\(\)/)
   // Nothing personal rides the new event: the moment, the surface, the site and the opening's time.
   const held = wiring.match(/capture\('proactive_held', \{([^}]*)\}/)[1]
   assert.deepEqual(held.split(',').map((s) => s.trim().split(':')[0]), ['trigger', 'surface', 'site', 'opening_at'])
@@ -1227,7 +1232,7 @@ test('the phone\'s card and the row are captured at once, as before (the path th
 test('everything else at the opening stays where it was, before the watch', () => {
   const at = hook.indexOf('const surface: Surface = row ?')
   const block = hook.slice(at, hook.indexOf('// E1: wait while a popup of the site covers the page', at))
-  const order = ["ssSet(ATTENTION_KEY, '1')", 'shownRef.current = opening', 'setOffer(opening)', 'noteAlexShown(trigger)',
+  const order = ["ssSet(ATTENTION_KEY, '1')", 'shownRef.current = opening', 'setOffer(opening)', 'noteAlexShown(shownAs)',
     'const sayShown', 'stopShownWatch()', 'whenOnScreen(']
   const idx = order.map((s) => block.indexOf(s))
   for (const [i, s] of order.entries()) assert.ok(idx[i] > 0, s)

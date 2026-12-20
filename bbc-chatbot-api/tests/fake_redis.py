@@ -94,6 +94,11 @@ class FakeRedis:
         self._check("get")
         return self.kv.get(key) if self._alive(key) else None
 
+    async def mget(self, keys: list[str]) -> list[Optional[str]]:
+        """MGET, as redis-py gives it a list: each key's string, None where there is none."""
+        self._check("mget")
+        return [self.kv.get(k) if self._alive(k) else None for k in keys]
+
     async def delete(self, *keys: str) -> int:
         self._check("delete")
         n = 0
