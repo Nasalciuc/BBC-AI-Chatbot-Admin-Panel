@@ -58,6 +58,9 @@ class BanStore:
         self._counts: dict[str, int] = {}     # ip -> ban count (memory mode)
         self._counts_at: dict[str, float] = {}  # ip -> when that count last grew (it lapses after 30 days, as Redis's)
         self._claiming: dict[str, int] = {}   # ip -> ban() calls now between their SET to Redis and their return
+        # Addresses refused here for a minute at most while a parallel call's claim is still on its way: nobody's
+        # ban yet, so a call that has to claim in this process claims over it (_ban_here).
+        self._provisional: set = set()
         self._strikes: dict[str, list[float]] = {}  # key -> hit times (memory mode)
         self._auth_emails: dict[str, dict[str, float]] = {}  # ip -> {email: last seen}
         self._distinct: dict[str, dict[str, float]] = {}     # key -> {member: last seen}
@@ -130,6 +133,7 @@ class BanStore:
         dropped (a late reply must not bring a lifted ban back)."""
         if self._lifted_since(ip, started):
             return
+        self._provisional.discard(ip)   # known now, whatever was held meanwhile
         self._room(self._mem, ip, lambda k, until: until)
         self._mem[ip] = max(self._mem.get(ip, 0), time.time() + max(1, int(seconds)))
 
@@ -149,6 +153,7 @@ class BanStore:
                 if ttl == -2:
                     if ip not in self._local:
                         self._mem.pop(ip, None)   # Redis says it is gone (expired, or lifted elsewhere)
+                        self._provisional.discard(ip)
                         return False
                     # Claimed here during an outage: Redis never had it, so its "no" says nothing. Kept its time.
                 else:
@@ -162,6 +167,7 @@ class BanStore:
         if exp < time.time():
             self._mem.pop(ip, None)
             self._local.discard(ip)
+            self._provisional.discard(ip)
             return False
         return True
 
@@ -211,6 +217,12 @@ class BanStore:
                 # record. If it fails too it is alone by then (this one has returned) and claims here, once.
                 STORE_HEALTH["redis_failures"] += 1
                 logger.debug(f"[ban-store] ban: Redis failed ({type(e).__name__}); a parallel call has the claim")
+                # Until that call's claim lands the address is refused here all the same, for a minute at most.
+                if self._mem.get(ip, 0) <= time.time() and not self._lifted_since(ip, unbans):
+                    self._remember(ip, min(max(1, int(seconds)), _PROVISIONAL_HOLD), unbans)
+                    if len(self._provisional) >= _MEM_MAX:
+                        self._provisional.intersection_update(self._mem)
+                    self._provisional.add(ip)
                 return int(seconds), False
             logger.debug(f"[ban-store] ban: Redis failed: {type(e).__name__}")
             self._redis_failed("ban", e)
@@ -234,10 +246,13 @@ class BanStore:
         try:
             n = await self._redis.incr(f"bancount:{ip}")
             # Kept here too: a ban made during a later outage counts on from it (the repeat offender's week).
+            # Redis missed the bans made here while it did not answer: this ban is one more than the larger of the
+            # two counts, and its length follows that (the count goes on in this process; Redis keeps its own).
             now = time.time()
-            self._count(ip, max(self._count_so_far(ip, now), int(n)), now)
+            n = max(self._count_so_far(ip, now) + 1, int(n))
+            self._count(ip, n, now)
             await self._redis.expire(f"bancount:{ip}", 30 * 24 * 3600)
-            eff = ban_length(seconds, int(n), escalate)
+            eff = ban_length(seconds, n, escalate)
             if eff != seconds:
                 await self._redis.expire(f"ban:{ip}", eff)
             self._remember(ip, eff, unbans)
@@ -268,8 +283,10 @@ class BanStore:
             return 0, False
         now = time.time()
         exp = self._mem.get(ip)
-        if exp is not None and exp > now:
+        if exp is not None and exp > now and ip not in self._provisional:
             return int(exp - now), False
+        self._provisional.discard(ip)
+        self._mem.pop(ip, None)   # a provisional hold gives way to the ban's own length
         if repeat:
             n = self._count_so_far(ip, now) + 1
             self._count(ip, n, now)
@@ -290,12 +307,21 @@ class BanStore:
         """Count one strike for key inside a sliding-ish fixed window; returns
         the count so far (counted in this process while Redis does not answer)."""
         if self._redis is not None:
+            counted = None
             try:
-                n = await self._redis.incr(f"strike:{key}")
-                if int(n) == 1:
+                counted = int(await self._redis.incr(f"strike:{key}"))
+                # The window starts with the first strike. A count left without an end (its first EXPIRE failed)
+                # would add up strikes across windows for good: -1 says so, and it is given its window then.
+                if counted == 1 or int(await self._redis.ttl(f"strike:{key}") or 0) == -1:
                     await self._redis.expire(f"strike:{key}", window)
-                return int(n)
+                return counted
             except Exception as e:
+                if counted is not None:
+                    # Redis counted the strike; only its window is not set yet (the next strike sets it). Its
+                    # count is the answer, not a second count started in this process.
+                    STORE_HEALTH["redis_failures"] += 1
+                    logger.warning(f"[ban-store] strike counted, its window not set: {type(e).__name__}")
+                    return counted
                 logger.debug(f"[ban-store] strike: Redis failed: {type(e).__name__}")
                 self._redis_failed("strike", e)
         now = time.time()
@@ -372,6 +398,7 @@ class BanStore:
                 return False
         self._mem.pop(ip, None)
         self._local.discard(ip)
+        self._provisional.discard(ip)
         # A ban's reply still on its way was read before this: it must not put the ban back (_remember).
         if ip not in self._unbans and len(self._unbans) >= _MEM_MAX:
             self._unban_floor = self._unban_seq   # every unban forgotten here is numbered at most this

@@ -1226,11 +1226,18 @@ async def test_a_ban_whose_set_fails_is_not_claimed_here_while_a_parallel_call_i
     await asyncio.sleep(0)                                 # the first is at its SET
     assert await store.ban(IP, "scan", HOUR) == (HOUR, False), "the ban is the first call's to record"
     assert IP not in store._local
+    assert 0 < store._mem[IP] - time.time() <= 60, "refused here meanwhile, a minute at most"
+    redis.down = True
+    assert await store.is_banned(IP) is True, "even if the next read of Redis fails too"
+    redis.down = False
     redis.go.set()
     assert await first == (HOUR, True), "claimed once: in Redis, or here when its SET failed too"
     assert store._claiming == {} and (IP in store._local) is first_fails
-    assert ban_store.STORE_HEALTH["memory_answers"] == (1 if first_fails else 0)
-    assert ban_store.STORE_HEALTH["redis_failures"] == (2 if first_fails else 1), "each failed SET is counted"
+    assert store._provisional == set(), "the hold gave way: to the ban Redis holds, or to the one claimed here"
+    assert HOUR - 60 < store._mem[IP] - time.time() <= HOUR, "the ban's own length, not the minute"
+    # (one of each is the failed read of the ban above)
+    assert ban_store.STORE_HEALTH["memory_answers"] == (2 if first_fails else 1)
+    assert ban_store.STORE_HEALTH["redis_failures"] == (3 if first_fails else 2), "each failed SET is counted"
 
 
 @pytest.mark.asyncio
@@ -1316,5 +1323,91 @@ async def test_one_parallel_call_returning_leaves_the_other_s_mark_in_place():
 async def test_a_count_grown_here_during_an_outage_is_not_lowered_by_redis_s_smaller_one():
     store = ban_store.BanStore(LiveRedis())
     store._counts[IP], store._counts_at[IP] = 3, time.time() - DAY     # three bans, two of them only Redis missed
-    await store.ban(IP, "scan", HOUR)                      # Redis counts its first
-    assert store._counts[IP] == 3
+    # Redis counts its first; it is this address's fourth, and with the repeat offender's rule that is a week.
+    assert await store.ban(IP, "scan", HOUR, escalate=True) == (WEEK, True)
+    assert store._counts[IP] == 4
+
+
+# ── the fourth control of #338 (20 Dec 2026) ──────────────────────
+
+
+class ExpireFailsOnce(LiveRedis):
+    """The first EXPIRE fails: the counter it was for is left without an end (TTL -1)."""
+
+    def __init__(self):
+        super().__init__()
+        self.ends, self.failed = {}, False
+
+    async def expire(self, key, seconds):
+        if not self.failed:
+            self.failed = True
+            raise ConnectionError("reply lost")
+        self.ends[key] = seconds
+        return True
+
+    async def ttl(self, key):
+        return self.ends.get(key, -1 if key in self.keys else -2)
+
+
+@pytest.mark.asyncio
+async def test_a_strike_count_left_without_an_end_is_given_its_window_at_the_next_strike():
+    redis = ExpireFailsOnce()
+    store = ban_store.BanStore(redis)
+    assert await store.strike("scan-own:x", 300) == 1      # counted in Redis, its window lost
+    assert "strike:scan-own:x" not in redis.ends and "scan-own:x" not in store._strikes, "no second count here"
+    assert ban_store.STORE_HEALTH == {"redis_failures": 1, "memory_answers": 0, "lifted_meanwhile": 0}
+    assert await store.strike("scan-own:x", 300) == 2
+    assert redis.ends["strike:scan-own:x"] == 300
+
+
+@pytest.mark.asyncio
+async def test_a_strike_count_that_has_its_window_keeps_it():
+    redis = ExpireFailsOnce()
+    redis.failed = True
+    store = ban_store.BanStore(redis)
+    await store.strike("scan:x", 300)
+    redis.ends["strike:scan:x"] = 120                      # 120 seconds of its window are left
+    assert await store.strike("scan:x", 300) == 2
+    assert redis.ends["strike:scan:x"] == 120, "a later strike does not start the window again"
+
+
+@pytest.mark.asyncio
+async def test_a_hold_while_a_parallel_claim_is_pending_does_not_replace_a_ban_already_known():
+    redis = OneSetWaits(first_fails=False)
+    store = ban_store.BanStore(redis)
+    store._mem[IP] = time.time() + DAY                     # already banned a day, known here
+    first = asyncio.ensure_future(store.ban(IP, "scan", HOUR))
+    await asyncio.sleep(0)
+    assert await store.ban(IP, "scan", HOUR) == (HOUR, False)
+    assert IP not in store._provisional and store._mem[IP] - time.time() > HOUR
+    redis.go.set()
+    await first
+
+
+@pytest.mark.asyncio
+async def test_a_hold_while_a_parallel_claim_is_pending_ends_with_an_unban_or_with_redis_saying_no():
+    redis = OneSetWaits(first_fails=False)
+    store = ban_store.BanStore(redis)
+    first = asyncio.ensure_future(store.ban(IP, "scan", HOUR))
+    await asyncio.sleep(0)
+    await store.ban(IP, "scan", HOUR)
+    assert IP in store._provisional
+    assert await store.is_banned(IP) is False, "Redis answers and has no such ban yet"
+    assert IP not in store._provisional and IP not in store._mem
+    redis.go.set()
+    assert await first == (HOUR, True)
+    assert await store.unban(IP) is True and IP not in store._provisional
+
+
+@pytest.mark.asyncio
+async def test_an_unban_ends_the_hold_kept_while_a_parallel_claim_is_pending():
+    redis = OneSetWaits(first_fails=False)
+    store = ban_store.BanStore(redis)
+    first = asyncio.ensure_future(store.ban(IP, "scan", HOUR))
+    await asyncio.sleep(0)
+    await store.ban(IP, "scan", HOUR)
+    assert IP in store._provisional and IP in store._mem
+    assert await store.unban(IP) is True
+    assert IP not in store._provisional and IP not in store._mem
+    redis.go.set()
+    await first
