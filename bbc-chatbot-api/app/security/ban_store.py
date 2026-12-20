@@ -328,11 +328,11 @@ class BanStore:
             except Exception as e:
                 # Kept by name: not believed when Redis shows it (is_banned), taken back at the next call.
                 STORE_HEALTH["redis_failures"] += 1
-                if len(self._overtaken) >= _MEM_MAX:
-                    now = time.time()
-                    self._overtaken = {k: v for k, v in self._overtaken.items() if v[1] > now}
-                if len(self._overtaken) < _MEM_MAX:
-                    self._overtaken[ip] = (mine, time.time() + max(1, int(seconds)))
+                # Always kept, also when the table is full of claims still running: this one is in Redis now, and
+                # forgotten it would be believed at the next read (the lifted ban back). Room is made like for
+                # any other table: the ended go, then the ones that end soonest, counted (evicted_live).
+                self._room(self._overtaken, ip, lambda _k, claim: claim[1])
+                self._overtaken[ip] = (mine, time.time() + max(1, int(seconds)))
                 logger.warning(f"[ban-store] a ban claimed after an unban could not be taken back: {type(e).__name__}")
             return 0, False
         if not repeat:

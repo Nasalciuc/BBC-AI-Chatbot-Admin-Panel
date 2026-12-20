@@ -1867,3 +1867,65 @@ async def test_expired_entries_that_leave_a_full_memory_are_not_counted_as_runni
     store._mem.update({f"198.51.100.{i}": time.time() - 1 for i in range(20)})
     await store.ban("203.0.113.50", "scan", HOUR)
     assert ban_store.STORE_HEALTH["evicted_live"] == 0 and len(store._mem) == 1
+
+
+# ── the threads of #338 answered after the eleventh control (20 Dec 2026) ──────────────────────
+
+
+class StrikesArriveTogether(StrikesInRedis):
+    """Each strike waits on the network before Redis runs its script; `started`: the windows Redis began."""
+
+    started = 0
+
+    async def eval(self, script, numkeys, key, arg):
+        await asyncio.sleep(0)
+        had = key in self.ends
+        n = await super().eval(script, numkeys, key, arg)
+        self.started += (not had) and key in self.ends
+        return n
+
+
+@pytest.mark.asyncio
+async def test_two_strikes_at_once_on_one_key_are_both_counted_and_its_window_is_started_once():
+    redis = StrikesArriveTogether()
+    store = ban_store.BanStore(redis)
+    counts = await asyncio.gather(store.strike("scan-own:x", 300), store.strike("scan-own:x", 300))
+    assert sorted(counts) == [1, 2] and redis.keys["strike:scan-own:x"] == 2
+    assert redis.started == 1 and redis.ends == {"strike:scan-own:x": 300}
+    assert redis.evals == 2 and "scan-own:x" not in store._strikes, "one step in Redis each, nothing counted here"
+
+
+@pytest.mark.asyncio
+async def test_two_strikes_at_once_on_a_count_left_without_an_end_give_it_one_window():
+    redis = StrikesArriveTogether()
+    redis.keys["strike:scan:x"] = 4                        # counted four times, its window lost
+    store = ban_store.BanStore(redis)
+    counts = await asyncio.gather(store.strike("scan:x", 300), store.strike("scan:x", 300))
+    assert sorted(counts) == [5, 6] and redis.started == 1 and redis.ends == {"strike:scan:x": 300}
+
+
+@pytest.mark.asyncio
+async def test_an_overtaken_claim_is_kept_by_name_also_when_the_table_is_full_of_claims_still_running(monkeypatch):
+    monkeypatch.setattr(ban_store, "_MEM_MAX", 20)
+    redis = TakeBackFails()
+    store = redis.store = ban_store.BanStore(redis)
+    soon = time.time() + 60
+    store._overtaken.update({f"198.51.100.{i}": (f"scan:old{i}", soon + i) for i in range(20)})
+    assert await store.ban(IP, "scan", HOUR) == (0, False)
+    assert store._overtaken[IP][0] == redis.values[f"ban:{IP}"], "the claim that is in Redis now is the one kept"
+    assert len(store._overtaken) == 19 and ban_store.STORE_HEALTH["evicted_live"] == 2
+    assert "198.51.100.0" not in store._overtaken and "198.51.100.2" in store._overtaken, "the soonest to end went"
+    redis.evals_fail = True
+    assert await store.is_banned(IP) is False, "still in Redis, and still not believed"
+
+
+@pytest.mark.asyncio
+async def test_a_full_table_of_overtaken_claims_that_ended_makes_room_without_dropping_a_running_one(monkeypatch):
+    monkeypatch.setattr(ban_store, "_MEM_MAX", 20)
+    redis = TakeBackFails()
+    store = redis.store = ban_store.BanStore(redis)
+    store._overtaken.update({f"198.51.100.{i}": (f"scan:old{i}", time.time() - 1) for i in range(19)})
+    store._overtaken["203.0.113.77"] = ("scan:running", time.time() + HOUR)
+    assert await store.ban(IP, "scan", HOUR) == (0, False)
+    assert set(store._overtaken) == {"203.0.113.77", IP} and ban_store.STORE_HEALTH["evicted_live"] == 0
+
