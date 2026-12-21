@@ -1227,6 +1227,8 @@ async def run_queue_stall_alert() -> dict:
                     _QUEUE_ALERT["told"] = left
                     _QUEUE_ALERT["last_count"] = 0
                     _QUEUE_ALERT["recovery_tries"] = tries + 1
+                    # super@ was told it is over: "said once with nobody online" was about that alert, not the next.
+                    _QUEUE_ALERT["told_offline"] = False
                     return {"state": "recovered", "emailed": True, "people_left": len(left)}
                 if left:
                     logger.error(f"[queue-alert] {len(left)} of the people never heard the queue recovered: "
@@ -1247,8 +1249,8 @@ async def run_queue_stall_alert() -> dict:
         # Said with nobody online, the open alert is said once: every 15 minutes through a night nobody works was
         # twenty e-mails about a chat nobody could take (21 Dec 2026). It is said again the minute an agent is
         # online and the chat still waits. Asked only when the answer changes what happens this minute.
-        # (told_offline is set only by an alert that went, and the recovery clears it: it is never left from an
-        # alert that is over.)
+        # (told_offline is set only by an alert that went, and the recovery clears it, also the recovery only
+        # super@ heard: it is never left from an alert that is over.)
         _held = bool(_QUEUE_ALERT.get("told_offline"))
         nobody = await _nobody_online(stats) if (_cooled or _grew or _held) else False
         if _held and nobody:

@@ -6731,22 +6731,62 @@ async def get_idle_open_conversations(started_before: str, limit: int = 500) -> 
     return res.data or []
 
 
+_FOLLOW_UP_COLUMNS = ("id, status, mode, tunnel, assigned_agent_id, metadata, last_user_message_at, last_reply_at, "
+                      "visitor_email, visitor_phone")
+
+
 async def get_messenger_follow_up_candidates(wrote_after: str, wrote_before: str, limit: int = 20) -> list[dict]:
-    """Open sales chats on Messenger in AI mode that no agent holds, whose person last wrote between `wrote_after`
-    and `wrote_before` (the longest quiet first): what app.services.messenger_follow_up decides on, row by row (it
+    """Open chats on Messenger in AI mode that no agent holds and no follow-up was decided for, whose person last
+    wrote between `wrote_after` and `wrote_before` (the longest quiet first; a chat decided leaves this read, so it
+    never stands before one that is not): what app.services.messenger_follow_up decides on, row by row (it
     checks each again). A read that fails raises: "nobody to write to" is never told from "could not read"."""
     db_client = get_client()
     res = await _run_sync(
         lambda: db_client.table("conversations")
-        .select("id, status, mode, tunnel, assigned_agent_id, metadata, last_user_message_at, last_reply_at, "
-                "visitor_email, visitor_phone")
+        .select(_FOLLOW_UP_COLUMNS)
         .in_("status", list(OPEN_STATUSES))
         .eq("mode", "ai")
         .is_("assigned_agent_id", "null")
         .eq("metadata->>chat_channel", "messenger")
+        .is_("metadata->>messenger_follow_up", "null")
         .gt("last_user_message_at", wrote_after)
         .lte("last_user_message_at", wrote_before)
         .order("last_user_message_at")
+        .limit(limit)
+        .execute(),
+        label="cron",
+    )
+    return res.data or []
+
+
+async def get_messenger_follow_up_chat(conversation_id: str) -> Optional[dict]:
+    """One chat as it is now, in the candidates' columns: what the follow-up checks again right before it decides.
+    {} when the chat is gone, None when it could not be read (rule 7): nothing is sent on a chat not read."""
+    try:
+        db_client = get_client()
+        res = await _run_sync(
+            lambda: db_client.table("conversations")
+            .select(_FOLLOW_UP_COLUMNS)
+            .eq("id", conversation_id)
+            .limit(1)
+            .execute(),
+            label="cron",
+        )
+        rows = res.data or []
+        return dict(rows[0]) if rows else {}
+    except Exception as e:
+        logger.warning(f"get_messenger_follow_up_chat failed conv={conversation_id}: {type(e).__name__}: {e}")
+        return None
+
+
+async def get_messenger_follow_up_notes_owed(limit: int = 20) -> list[dict]:
+    """Chats whose follow-up Messenger did not confirm and whose line saying so to the agents is not stored yet
+    (metadata.messenger_follow_up.note = "owed"). A read that fails raises."""
+    db_client = get_client()
+    res = await _run_sync(
+        lambda: db_client.table("conversations")
+        .select("id, metadata")
+        .eq("metadata->messenger_follow_up->>note", "owed")
         .limit(limit)
         .execute(),
         label="cron",

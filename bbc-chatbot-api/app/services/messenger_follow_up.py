@@ -14,15 +14,20 @@ The words are fixed lines, never the model's: the contact when the lead already 
 dates when it does not. No price, no long dash.
 
 MESSENGER_FOLLOW_UP (app.flags): "shadow" (the default: a chat that would be written to is counted and marked,
-nothing is sent), "on", "off". A chat is decided once, whatever the answer: its metadata.messenger_follow_up says
-when and what became of it (shadow, sending, sent, failed, unconfirmed), written BEFORE the send starts, so a
-process that stops in the middle never writes twice. A send Messenger did not confirm is not said to have gone:
-the agents get a line in the chat instead. Nothing here logs what a person wrote, a name or a contact.
+nothing is sent), "on", "off". A chat is decided once, whatever the answer, shadow's included (a chat shadow marked
+gets no follow-up after the switch goes on): its metadata.messenger_follow_up says when and what became of it
+(shadow, sending, sent, failed, unconfirmed), written BEFORE the send starts, so a process that stops in the middle
+never writes twice. The chat is read again right before that mark, on a new clock: one an agent took, or whose
+person wrote, or whose 23 hours ran out while its lead was read, is left alone. (Read, then marked: two steps, not
+one. An agent who takes the chat between them still sees Skye's line arrive, once.) A send Messenger did not
+confirm is not said to have gone: the agents get a line in the chat instead, owed until it is stored. Nothing here
+logs what a person wrote, a name or a contact.
 """
 
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -36,8 +41,11 @@ KEY = "messenger_follow_up"
 # How long the person has been quiet before Skye writes again, and how long after their last message she still may.
 AFTER_MINUTES = 20
 WINDOW_HOURS = 23
-# Chats read a minute, the longest quiet first.
+# Chats written to a minute at the most, the longest quiet first, and the pages of BATCH rows read to find them:
+# a row with a contact, or not a sales chat, is told only on the row (due), and must not stand in the way of one
+# behind it.
 BATCH = 20
+PAGES = 10
 MODEL = "follow_up"
 
 ASK_CONTACT = ("Hi again, it's Skye from BuyBusinessClass. I still have your trip here. What is the best e-mail or "
@@ -56,6 +64,7 @@ FOLLOW_UP_HEALTH: dict[str, int] = {
     "mark_failed": 0,    # chats whose decision could not be written: nothing sent, tried again next minute
     "row_unsaved": 0,    # follow-ups sent whose line could not be stored in the chat
     "no_target": 0,      # Messenger chats with no Page and person to write to
+    "note_unsaved": 0,   # tries to store the agents' "not confirmed" line that failed: owed, tried again next minute
 }
 
 
@@ -67,6 +76,15 @@ def mode() -> str:
     """shadow unless the flag says on or off: a value that is neither sends nothing."""
     raw = str(flag(FLAG, "shadow") or "").strip().lower()
     return raw if raw in MODES else "shadow"
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def note_id(conversation_id: str) -> str:
+    """The id of a chat's "not confirmed" line: one a chat, so a save made again never shows it twice."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"messenger-follow-up-note:{conversation_id}"))
 
 
 def _when(value) -> Optional[datetime]:
@@ -119,32 +137,52 @@ async def run_messenger_follow_up() -> dict:
     out = {"state": how, "would_send": 0, "sent": 0, "failed": 0}
     if how == "off" or not messenger_channel.enabled():
         return {**out, "state": "off"}
-    now = datetime.now(timezone.utc)
-    try:
-        rows = await db.get_messenger_follow_up_candidates(
-            (now - timedelta(hours=WINDOW_HOURS)).isoformat(), (now - timedelta(minutes=AFTER_MINUTES)).isoformat(),
-            limit=BATCH)
-    except Exception as e:
-        FOLLOW_UP_HEALTH["read_failed"] += 1
-        logger.error(f"[follow-up] the chats could not be read: {type(e).__name__}: {e}")
-        return {**out, "state": "read_failed"}
-    for conv in rows:
-        if not due(conv, now):
-            continue
+    await _owed_notes()
+    now = _now()
+    after = (now - timedelta(hours=WINDOW_HOURS)).isoformat()
+    before = (now - timedelta(minutes=AFTER_MINUTES)).isoformat()
+    seen: set = set()
+    taken = 0
+    for _ in range(PAGES):
         try:
-            what = await _one(conv, how, now)
+            rows = await db.get_messenger_follow_up_candidates(after, before, limit=BATCH)
         except Exception as e:
-            FOLLOW_UP_HEALTH["failed"] += 1
-            what = "failed"
-            logger.error(f"[follow-up] conv {conv.get('id')}: not followed up: {type(e).__name__}: {e}")
-        if what in out:
-            out[what] += 1
+            FOLLOW_UP_HEALTH["read_failed"] += 1
+            logger.error(f"[follow-up] the chats could not be read: {type(e).__name__}: {e}")
+            return {**out, "state": "read_failed"}
+        for conv in rows:
+            if conv.get("id") in seen or taken >= BATCH:
+                continue
+            seen.add(conv.get("id"))
+            if not due(conv, now):
+                continue
+            taken += 1
+            try:
+                what = await _one(conv, how)
+            except Exception as e:
+                FOLLOW_UP_HEALTH["failed"] += 1
+                what = "failed"
+                logger.error(f"[follow-up] conv {conv.get('id')}: not followed up: {type(e).__name__}: {e}")
+            if what in out:
+                out[what] += 1
+        # The next page starts after this one's last row (the read is in the order of the person's last message).
+        last = rows[-1].get("last_user_message_at") if rows else None
+        if taken >= BATCH or len(rows) < BATCH or not last or last == after:
+            break
+        after = last
     return out
 
 
-async def _one(conv: dict, how: str, now: datetime) -> Optional[str]:
+async def _mark(cid: str, mark: dict) -> bool:
+    from app.db import supabase as db
+
+    return bool(await db.patch_conversation_presence(cid, {KEY: mark}))
+
+
+async def _one(conv: dict, how: str) -> Optional[str]:
     """One chat's follow-up: "would_send", "sent", "failed" (also not confirmed), or None when nothing was decided
-    (its lead not read, its decision not written: the next minute tries again)."""
+    (its lead or the chat not read, its decision not written: the next minute tries again; or the chat is no longer
+    owed it)."""
     from app.db import supabase as db
     from app.services import messenger_channel
     from app.services.conversation_service import add_message
@@ -157,7 +195,7 @@ async def _one(conv: dict, how: str, now: datetime) -> Optional[str]:
         logger.warning(f"[follow-up] conv {cid}: a Messenger chat with nobody to write to")
         return None
     if how == "shadow":
-        if not await db.patch_conversation_presence(cid, {KEY: {"state": "shadow", "at": now.isoformat()}}):
+        if not await _mark(cid, {"state": "shadow", "at": _now().isoformat()}):
             FOLLOW_UP_HEALTH["mark_failed"] += 1
             return None
         FOLLOW_UP_HEALTH["would_send"] += 1
@@ -168,8 +206,18 @@ async def _one(conv: dict, how: str, now: datetime) -> Optional[str]:
         FOLLOW_UP_HEALTH["read_failed"] += 1
         return None
     text = words(lead)
+    # The chat as it is NOW, on a new clock: the row in hand was read before this chat's turn came (other chats'
+    # sends, this one's lead). An agent may have taken it since, its person may have written, its window closed.
+    fresh = await db.get_messenger_follow_up_chat(cid)
+    if fresh is None:
+        FOLLOW_UP_HEALTH["read_failed"] += 1
+        return None
+    at = _now()
+    if not due(fresh, at):
+        logger.info(f"[follow-up] conv {cid}: no longer owed it, left alone")
+        return None
     # The decision first: a process that stops after this line never writes to the chat twice.
-    if not await db.patch_conversation_presence(cid, {KEY: {"state": "sending", "at": now.isoformat()}}):
+    if not await _mark(cid, {"state": "sending", "at": at.isoformat()}):
         FOLLOW_UP_HEALTH["mark_failed"] += 1
         logger.warning(f"[follow-up] conv {cid}: its decision not written, nothing sent")
         return None
@@ -182,17 +230,69 @@ async def _one(conv: dict, how: str, now: datetime) -> Optional[str]:
     else:
         state = "failed"
     FOLLOW_UP_HEALTH[state] += 1
-    if not await db.patch_conversation_presence(cid, {KEY: {"state": state, "at": now.isoformat(),
-                                                           **({"why": kind} if kind else {})}}):
+    mark = {"state": state, "at": at.isoformat(), **({"why": kind} if kind else {}),
+            **({"note": "owed"} if state == "unconfirmed" else {})}
+    if not await _mark(cid, mark):
         # It reads "sending" for good: never sent again, which is the point of the mark.
         logger.warning(f"[follow-up] conv {cid}: what became of its follow-up ({state}) was not written")
     if state == "sent":
-        if not await add_message(cid, "ai", text, model_used=MODEL, outbound=False):
+        row = await add_message(cid, "ai", text, model_used=MODEL, outbound=False)
+        if not row:
             FOLLOW_UP_HEALTH["row_unsaved"] += 1
             logger.error(f"[follow-up] conv {cid}: sent, and its line was not stored in the chat")
+        else:
+            await _show(cid, row)
         logger.info(f"[follow-up] conv {cid}: sent")
         return "sent"
     if state == "unconfirmed":
-        await add_message(cid, "system", UNCONFIRMED_NOTE, model_used="template", outbound=False)
+        await _say_unconfirmed(cid, mark)
     logger.warning(f"[follow-up] conv {cid}: not sent ({kind or 'no answer'}, {state})")
     return "failed"
+
+
+async def _show(cid: str, row: dict) -> None:
+    """Skye's stored line to the panel that has the chat open: add_message publishes no AI row (a reply's own
+    stream brings it), and a panel on the live stream does not poll, so without this the agent saw the line only
+    after the next refetch."""
+    try:
+        from app.realtime.manager import manager
+        await manager.push_stream_end(cid, dict(row))
+    except Exception as e:
+        logger.warning(f"[follow-up] conv {cid}: its line is stored and was not shown live: {type(e).__name__}: {e}")
+
+
+async def _say_unconfirmed(cid: str, mark: dict) -> bool:
+    """The agents' line for a follow-up Messenger did not confirm, under the chat's one id for it (a save made
+    again brings the row stored before). Not stored: the mark keeps saying it is owed, and the next minute tries."""
+    from app.services.conversation_service import add_message
+
+    if not await add_message(cid, "system", UNCONFIRMED_NOTE, model_used="template", outbound=False,
+                             message_id=note_id(cid)):
+        FOLLOW_UP_HEALTH["note_unsaved"] += 1
+        logger.warning(f"[follow-up] conv {cid}: the agents' line (not confirmed) was not stored, owed")
+        return False
+    if not await _mark(cid, {**mark, "note": "said"}):
+        logger.warning(f"[follow-up] conv {cid}: its line is stored, and that was not written: said again next minute")
+    return True
+
+
+async def _owed_notes() -> None:
+    """The "not confirmed" lines that could not be stored when their follow-up went: only the line, never the send."""
+    from app.db import supabase as db
+
+    try:
+        rows = await db.get_messenger_follow_up_notes_owed(limit=BATCH)
+    except Exception as e:
+        FOLLOW_UP_HEALTH["read_failed"] += 1
+        logger.warning(f"[follow-up] the lines still owed could not be read: {type(e).__name__}: {e}")
+        return
+    for conv in rows:
+        meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+        mark = meta.get(KEY) if isinstance(meta.get(KEY), dict) else {}
+        if not conv.get("id") or mark.get("note") != "owed":
+            continue
+        try:
+            await _say_unconfirmed(conv["id"], mark)
+        except Exception as e:
+            FOLLOW_UP_HEALTH["note_unsaved"] += 1
+            logger.warning(f"[follow-up] conv {conv.get('id')}: its owed line failed: {type(e).__name__}: {e}")

@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
-os.environ.setdefault("SUPABASE_KEY", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoieCJ9.sig")
+os.environ.setdefault("SUPABASE_KEY", "test-key")
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
 
 from app.db import supabase as db
@@ -40,11 +40,19 @@ class World:
         self.sends: list[tuple] = []
         self.rows: list[tuple] = []
         self.order: list[str] = []
+        self.ids: list = []
         self.patch_ok = [True] * 10
         self.lead = {"origin_code": "LAX", "destination_code": "LHR"} if lead is None else lead
         self.result = {"sent": 1, "parts": 1, "parts_sent": 1} if sent is None else sent
         self.read = AsyncMock(return_value=rows)
+        self.now = {c["id"]: c for c in rows}          # each chat as the second read finds it
+        self.owed = AsyncMock(return_value=[])
+        self.shown: list[tuple] = []
         monkeypatch.setattr(db, "get_messenger_follow_up_candidates", self.read)
+        monkeypatch.setattr(db, "get_messenger_follow_up_chat", self._again)
+        monkeypatch.setattr(db, "get_messenger_follow_up_notes_owed", self.owed)
+        from app.realtime.manager import manager
+        monkeypatch.setattr(manager, "push_stream_end", self._show)
         monkeypatch.setattr(db, "get_lead_trip", AsyncMock(side_effect=lambda cid: self.lead))
         monkeypatch.setattr(db, "patch_conversation_presence", self._patch)
         monkeypatch.setattr(mc, "send", self._send)
@@ -62,10 +70,18 @@ class World:
             raise self.result
         return self.result
 
+    async def _again(self, cid):
+        self.order.append("again")
+        return self.now.get(cid, {})
+
+    async def _show(self, cid, row):
+        self.shown.append((cid, row))
+
     async def _add(self, cid, role, content, model_used=None, **kw):
         self.order.append("row")
         self.rows.append((cid, role, content, model_used, kw.get("outbound")))
-        return {"id": "r1"}
+        self.ids.append(kw.get("message_id"))
+        return {"id": "r1", "role": role, "content": content}
 
     def states(self):
         return [p[1][fu.KEY]["state"] for p in self.patches]
@@ -142,11 +158,172 @@ async def test_on_the_chat_is_marked_then_written_to_then_the_line_is_kept(monke
     w = World(monkeypatch, [chat()])
     out = await fu.run_messenger_follow_up()
     assert out == {"state": "on", "would_send": 0, "sent": 1, "failed": 0}
-    assert w.order == ["patch", "send", "patch", "row"], "the decision is written before the send starts"
+    assert w.order == ["again", "patch", "send", "patch", "row"], \
+        "read again, then the decision, written before the send starts"
     assert w.states() == ["sending", "sent"]
     assert w.sends == [("PAGE1", "PSID1", [{"text": fu.ASK_CONTACT}])]
     assert w.rows == [("c1", "ai", fu.ASK_CONTACT, fu.MODEL, False)], "kept in the chat, never sent a second time"
     assert fu.FOLLOW_UP_HEALTH["sent"] == 1 and fu.FOLLOW_UP_HEALTH["failed"] == 0
+    assert w.shown == [("c1", {"id": "r1", "role": "ai", "content": fu.ASK_CONTACT})], \
+        "an agent with the chat open on the live stream sees the line without a refetch"
+    assert w.ids == [None]
+
+
+@pytest.mark.asyncio
+async def test_a_line_that_cannot_be_shown_live_is_still_sent_and_stored(monkeypatch, caplog):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+
+    async def down(cid, row):
+        raise RuntimeError("no stream")
+
+    from app.realtime.manager import manager
+    monkeypatch.setattr(manager, "push_stream_end", down)
+    with caplog.at_level("WARNING", logger="app.services.messenger_follow_up"):
+        out = await fu.run_messenger_follow_up()
+    assert out["sent"] == 1 and out["failed"] == 0 and len(w.rows) == 1
+    assert any("not shown live" in r.getMessage() and "no stream" in r.getMessage() for r in caplog.records)
+
+
+# ── the chat is read again right before it is decided ─────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("since", [
+    {"assigned_agent_id": "agent-7", "mode": "human"},      # an agent took it while its lead was read
+    {"mode": "human"},
+    {"last_user_message_at": "just now"},                   # its person wrote
+    {"visitor_email": "client@example.org"},                # ... and left a contact
+    {"status": "closed"},
+    {"metadata": "decided"},                                # another process decided it
+])
+async def test_a_chat_that_changed_since_the_read_is_left_alone_and_not_marked(monkeypatch, since):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+    if since.get("last_user_message_at"):
+        since = {"last_user_message_at": ago(seconds=5)}
+    if since.get("metadata"):
+        since = {"metadata": {**chat()["metadata"], fu.KEY: {"state": "sending"}}}
+    w.now["c1"] = chat(**since)
+    out = await fu.run_messenger_follow_up()
+    assert out == {"state": "on", "would_send": 0, "sent": 0, "failed": 0}
+    assert w.order == ["again"] and not w.sends and not w.patches and not w.rows
+    assert not any(fu.FOLLOW_UP_HEALTH.values())
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_is_gone_is_left_alone(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+    w.now.clear()
+    assert (await fu.run_messenger_follow_up())["sent"] == 0 and not w.sends and not w.patches
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_cannot_be_read_again_is_not_written_to_and_is_tried_next_minute(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+    monkeypatch.setattr(db, "get_messenger_follow_up_chat", AsyncMock(return_value=None))
+    out = await fu.run_messenger_follow_up()
+    assert out["sent"] == 0 and out["failed"] == 0 and not w.sends and not w.patches, "not marked"
+    assert fu.FOLLOW_UP_HEALTH["read_failed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_the_window_is_asked_of_a_new_clock_right_before_the_send(monkeypatch):
+    """A chat 22 h 59 min quiet when the run began: read late (other chats' sends first), its 23 hours are over."""
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    began = datetime(2026, 12, 21, 13, 0, tzinfo=timezone.utc)
+    edge = (began - timedelta(hours=22, minutes=59, seconds=59)).isoformat()
+    clock = iter([began, began + timedelta(seconds=2)])
+    monkeypatch.setattr(fu, "_now", lambda: next(clock))
+    w = World(monkeypatch, [chat(last_user_message_at=edge)])
+    out = await fu.run_messenger_follow_up()
+    assert out["sent"] == 0 and not w.sends and not w.patches
+    # The same chat a second earlier in its window is written to, and its mark carries the later clock.
+    w = World(monkeypatch, [chat(last_user_message_at=(began - timedelta(hours=22, minutes=59, seconds=58))
+                                 .isoformat())])
+    clock = iter([began, began + timedelta(seconds=1)])
+    assert (await fu.run_messenger_follow_up())["sent"] == 1
+    assert {p[1][fu.KEY]["at"] for p in w.patches} == {(began + timedelta(seconds=1)).isoformat()}
+
+
+# ── the pages ─────────────────────────────────────────────────────
+
+
+def _page(n, start, **over):
+    return [chat(id=f"x{start + i}", last_user_message_at=ago(minutes=600 - start - i), **over) for i in range(n)]
+
+
+@pytest.mark.asyncio
+async def test_rows_not_owed_it_do_not_stand_before_a_chat_that_is(monkeypatch):
+    """A batch of chats with a contact (told only on the row) came back every minute and the chat behind them was
+    never looked at."""
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    with_contact = _page(fu.BATCH, 0, visitor_email="client@example.org")
+    behind = chat(id="behind")
+    w = World(monkeypatch, [])
+    w.now["behind"] = behind
+    w.read.side_effect = [with_contact, [behind]]
+    out = await fu.run_messenger_follow_up()
+    assert out["sent"] == 1 and [s[1] for s in w.sends] == ["PSID1"] and w.patches[0][0] == "behind"
+    first, second = w.read.await_args_list
+    assert second.args[0] == with_contact[-1]["last_user_message_at"], "the next page starts after the last row"
+    assert second.args[1] == first.args[1] and second.kwargs == {"limit": fu.BATCH}
+
+
+@pytest.mark.asyncio
+async def test_a_short_page_is_the_last_one(monkeypatch):
+    w = World(monkeypatch, _page(fu.BATCH - 1, 0, visitor_email="client@example.org"))
+    await fu.run_messenger_follow_up()
+    assert w.read.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_the_pages_end_at_their_number_and_when_the_read_stops_moving(monkeypatch):
+    w = World(monkeypatch, [])
+    pages = [_page(fu.BATCH, i * fu.BATCH, mode="human") for i in range(fu.PAGES + 3)]
+    w.read.side_effect = pages
+    await fu.run_messenger_follow_up()
+    assert w.read.await_count == fu.PAGES == 10
+    # A read that brings the same full page again (every row of one instant) is asked once more, not for ever.
+    same = [chat(id=f"s{i}", mode="human", last_user_message_at="2026-12-21T10:00:00+00:00") for i in range(fu.BATCH)]
+    w = World(monkeypatch, same)
+    await fu.run_messenger_follow_up()
+    assert w.read.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_run_writes_to_a_batch_at_the_most_and_no_chat_twice(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    first, second = _page(fu.BATCH, 0), _page(fu.BATCH, fu.BATCH)
+    w = World(monkeypatch, first + second)
+    w.patch_ok = [True] * 200
+    w.read.side_effect = [first, second]
+    out = await fu.run_messenger_follow_up()
+    assert out["sent"] == fu.BATCH == 20 and w.read.await_count == 1, "a full batch is the run's work"
+    # A page that brings a chat of the page before again (the read moved under it) does not write to it twice.
+    w = World(monkeypatch, first + second)
+    w.patch_ok = [True] * 200
+    held = [dict(c, mode="human") for c in first[:-1]] + [first[-1]]
+    w.read.side_effect = [held, [first[-1]] + second[:3]]
+    out = await fu.run_messenger_follow_up()
+    assert out["sent"] == 4 and len(w.sends) == 4
+    # A batch is the run's, not a page's: 5 of the first page and the whole second one would be 25.
+    w = World(monkeypatch, first + second)
+    w.patch_ok = [True] * 200
+    w.read.side_effect = [[dict(c, mode="human") for c in first[:15]] + first[15:], second]
+    assert (await fu.run_messenger_follow_up())["sent"] == fu.BATCH and len(w.sends) == fu.BATCH
+    assert [p[0] for p in w.patches if p[1][fu.KEY]["state"] == "sending"].count(first[-1]["id"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_later_page_that_cannot_be_read_ends_the_run_counted(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [])
+    w.read.side_effect = [_page(fu.BATCH, 0, mode="human"), ConnectionError("no route")]
+    assert (await fu.run_messenger_follow_up())["state"] == "read_failed"
+    assert fu.FOLLOW_UP_HEALTH["read_failed"] == 1
 
 
 @pytest.mark.asyncio
@@ -204,6 +381,7 @@ async def test_a_follow_up_known_not_to_have_gone_is_counted_and_not_kept_in_the
     assert out == {"state": "on", "would_send": 0, "sent": 0, "failed": 1}
     assert w.states() == ["sending", state] and w.patches[-1][1][fu.KEY].get("why") == why
     assert not w.rows, "what did not go is not shown as said"
+    assert "note" not in w.patches[-1][1][fu.KEY], "known not to have gone: no line is owed about it"
     assert fu.FOLLOW_UP_HEALTH["failed"] == 1 and fu.FOLLOW_UP_HEALTH["sent"] == 0
 
 
@@ -217,9 +395,79 @@ async def test_a_follow_up_messenger_did_not_confirm_is_told_to_the_agents_and_n
     monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
     w = World(monkeypatch, [chat()], sent=result)
     out = await fu.run_messenger_follow_up()
-    assert out["failed"] == 1 and out["sent"] == 0 and w.states() == ["sending", "unconfirmed"]
+    assert out["failed"] == 1 and out["sent"] == 0 and w.states() == ["sending", "unconfirmed", "unconfirmed"]
     assert w.rows == [("c1", "system", fu.UNCONFIRMED_NOTE, "template", False)]
     assert fu.FOLLOW_UP_HEALTH["unconfirmed"] == 1 and fu.FOLLOW_UP_HEALTH["failed"] == 0
+    assert [p[1][fu.KEY].get("note") for p in w.patches] == [None, "owed", "said"], \
+        "owed from the moment it is known, said once the line is stored"
+    assert w.ids == [fu.note_id("c1")] and not w.shown
+    assert w.patches[-1][1][fu.KEY] == {**w.patches[-2][1][fu.KEY], "note": "said"}
+
+
+def test_the_agents_line_has_one_id_a_chat():
+    assert fu.note_id("c1") == fu.note_id("c1") != fu.note_id("c2")
+    import uuid
+    assert uuid.UUID(fu.note_id("c1")).version == 5
+
+
+@pytest.mark.asyncio
+async def test_the_agents_line_not_stored_stays_owed_and_is_stored_by_a_later_run_without_a_send(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()], sent={"sent": 0, "failed": {"kind": "unknown"}})
+    monkeypatch.setattr(conversation_service, "add_message", AsyncMock(return_value=None))
+    await fu.run_messenger_follow_up()
+    mark = w.patches[-1][1][fu.KEY]
+    assert mark["note"] == "owed" and mark["state"] == "unconfirmed" and len(w.patches) == 2, "never said to be said"
+    assert fu.FOLLOW_UP_HEALTH["note_unsaved"] == 1
+    # The next minute: the chat is no candidate any more (decided), and its line is still owed.
+    later = World(monkeypatch, [])
+    later.owed.return_value = [{"id": "c1", "metadata": {fu.KEY: mark}},
+                               {"id": "c2", "metadata": {fu.KEY: {"state": "unconfirmed", "note": "said"}}},
+                               {"id": "c3", "metadata": None}, {"metadata": {fu.KEY: {"note": "owed"}}}]
+    out = await fu.run_messenger_follow_up()
+    assert out == {"state": "on", "would_send": 0, "sent": 0, "failed": 0} and not later.sends
+    assert later.rows == [("c1", "system", fu.UNCONFIRMED_NOTE, "template", False)]
+    assert later.ids == [fu.note_id("c1")], "the same id: a save made again never shows the line twice"
+    assert later.patches == [("c1", {fu.KEY: {**mark, "note": "said"}})]
+    assert later.owed.await_args.kwargs == {"limit": fu.BATCH}
+    assert fu.FOLLOW_UP_HEALTH["note_unsaved"] == 1, "a row with no id is passed over, not a failure"
+
+
+@pytest.mark.asyncio
+async def test_the_owed_lines_are_stored_in_shadow_too_and_not_with_the_switch_off(monkeypatch):
+    mark = {"state": "unconfirmed", "at": "2026-12-21T12:00:00+00:00", "note": "owed"}
+    w = World(monkeypatch, [])
+    w.owed.return_value = [{"id": "c1", "metadata": {fu.KEY: mark}}]
+    await fu.run_messenger_follow_up()
+    assert len(w.rows) == 1
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "off")
+    w = World(monkeypatch, [])
+    w.owed.return_value = [{"id": "c1", "metadata": {fu.KEY: mark}}]
+    await fu.run_messenger_follow_up()
+    assert not w.rows and w.owed.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_owed_lines_that_cannot_be_read_or_stored_do_not_stop_the_run(monkeypatch, caplog):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+    w.owed.side_effect = ConnectionError("no route")
+    with caplog.at_level("WARNING", logger="app.services.messenger_follow_up"):
+        assert (await fu.run_messenger_follow_up())["sent"] == 1
+    assert fu.FOLLOW_UP_HEALTH["read_failed"] == 1
+    assert any("still owed could not be read" in r.getMessage() for r in caplog.records)
+    w = World(monkeypatch, [chat()])
+    w.owed.return_value = [{"id": "c9", "metadata": {fu.KEY: {"note": "owed"}}}] * 2
+    real = w._add
+
+    async def add(cid, *a, **kw):
+        if cid == "c9":
+            raise RuntimeError("boom")
+        return await real(cid, *a, **kw)
+
+    monkeypatch.setattr(conversation_service, "add_message", add)
+    assert (await fu.run_messenger_follow_up())["sent"] == 1
+    assert fu.FOLLOW_UP_HEALTH["note_unsaved"] == 2
 
 
 @pytest.mark.asyncio
@@ -228,7 +476,7 @@ async def test_a_send_that_raises_is_counted_and_the_chat_stays_decided(monkeypa
     w = World(monkeypatch, [chat(), chat(id="c2")], sent=RuntimeError("boom"))
     out = await fu.run_messenger_follow_up()
     assert out["failed"] == 2 and out["sent"] == 0, "one chat's failure does not stop the next one's turn"
-    assert w.states() == ["sending", "sending"] and len(w.sends) == 2
+    assert w.states() == ["sending", "sending"] and len(w.sends) == 2 and not w.shown
     assert fu.FOLLOW_UP_HEALTH["failed"] == 2
 
 
@@ -240,6 +488,7 @@ async def test_sent_with_its_line_not_stored_is_still_sent_and_counted(monkeypat
     out = await fu.run_messenger_follow_up()
     assert out["sent"] == 1 and len(w.sends) == 1
     assert fu.FOLLOW_UP_HEALTH["row_unsaved"] == 1 and fu.FOLLOW_UP_HEALTH["sent"] == 1
+    assert not w.shown, "nothing stored, nothing to show"
 
 
 @pytest.mark.asyncio
@@ -387,6 +636,8 @@ async def inline(fn, *a, **kw):
 
 
 REAL_CANDIDATES = db.get_messenger_follow_up_candidates
+REAL_CHAT = db.get_messenger_follow_up_chat
+REAL_OWED = db.get_messenger_follow_up_notes_owed
 REAL_LEAD_TRIP = db.get_lead_trip
 
 
@@ -400,7 +651,9 @@ async def test_the_candidates_are_open_ai_unheld_messenger_chats_in_the_window_l
     assert asked["table"] == "conversations"
     assert asked["in_"] == [("status", list(db.OPEN_STATUSES))]
     assert asked["eq"] == [("mode", "ai"), ("metadata->>chat_channel", "messenger")]
-    assert asked["is_"] == [("assigned_agent_id", "null")] and "negated" not in asked
+    assert asked["is_"] == [("assigned_agent_id", "null"), ("metadata->>messenger_follow_up", "null")], \
+        "a chat decided leaves the read: it never stands before one that is not"
+    assert "negated" not in asked
     assert asked["gt"] == [("last_user_message_at", "2026-12-20T14:00:00+00:00")]
     assert asked["lte"] == [("last_user_message_at", "2026-12-21T12:40:00+00:00")]
     assert asked["order"] == [("last_user_message_at",)] and asked["limit"] == [(7,)]
@@ -418,6 +671,45 @@ async def test_a_candidates_read_that_fails_raises(monkeypatch):
     monkeypatch.setattr(db, "_run_sync", down)
     with pytest.raises(ConnectionError):
         await REAL_CANDIDATES("a", "b")
+
+
+@pytest.mark.asyncio
+async def test_the_chat_read_again_is_that_one_row_empty_when_gone_and_none_when_not_read(monkeypatch, caplog):
+    client = Client([{"id": "c1", "mode": "human"}])
+    monkeypatch.setattr(db, "get_client", lambda: client)
+    monkeypatch.setattr(db, "_run_sync", inline)
+    assert await REAL_CHAT("c1") == {"id": "c1", "mode": "human"}
+    asked, = client.log
+    assert asked["table"] == "conversations" and asked["eq"] == [("id", "c1")] and asked["limit"] == [(1,)]
+    assert asked["select"] == [(db._FOLLOW_UP_COLUMNS,)], "the columns the candidates are judged on"
+    monkeypatch.setattr(db, "get_client", lambda: Client([]))
+    assert await REAL_CHAT("c1") == {}
+
+    async def down(*a, **kw):
+        raise ConnectionError("no route")
+
+    monkeypatch.setattr(db, "_run_sync", down)
+    with caplog.at_level("WARNING", logger="app.db.supabase"):
+        assert await REAL_CHAT("c1") is None
+    assert any("get_messenger_follow_up_chat failed" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_the_lines_owed_are_read_by_their_mark_and_a_read_that_fails_raises(monkeypatch):
+    client = Client([{"id": "c1", "metadata": {}}])
+    monkeypatch.setattr(db, "get_client", lambda: client)
+    monkeypatch.setattr(db, "_run_sync", inline)
+    assert await REAL_OWED(limit=7) == [{"id": "c1", "metadata": {}}]
+    asked, = client.log
+    assert asked["table"] == "conversations" and asked["limit"] == [(7,)]
+    assert asked["eq"] == [("metadata->messenger_follow_up->>note", "owed")]
+
+    async def down(*a, **kw):
+        raise ConnectionError("no route")
+
+    monkeypatch.setattr(db, "_run_sync", down)
+    with pytest.raises(ConnectionError):
+        await REAL_OWED()
 
 
 @pytest.mark.asyncio

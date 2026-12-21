@@ -117,8 +117,10 @@ What the API does with an event:
   30 minutes: the person's messages meanwhile are kept, not answered, and the 30 minutes not saved fail the echo's
   event (delivered again). A message heard in standby is kept, not answered, whatever the switch.
 - **One follow-up.** A sales chat whose person went quiet for 20 minutes with no contact gets one more message
-  from Skye, inside 23 hours of their last one (`MESSENGER_FOLLOW_UP`: `shadow` by default, which only counts;
-  `on`; `off`). Decided once a chat (`metadata.messenger_follow_up`), written before the send starts.
+  from Skye, inside 23 hours of their last one (`MESSENGER_FOLLOW_UP`: `shadow` by default, which sends nothing:
+  it counts the chat and marks it; `on`; `off`). Decided once a chat (`metadata.messenger_follow_up`), written
+  before the send starts, after the chat was read again. Shadow's mark is a decision too: a chat marked in shadow
+  gets no follow-up when the switch goes `on` (only chats not yet decided do).
 - **Saved once.** What an event stores itself (the person's words kept without a reply, a photo's placeholder and
   Skye's ask for words, an echo) is saved before anything answers it, and never twice: the row's id is made from
   the event's key and the row's part (UUID v5), so an insert made again (a delivery made again, the recovery, after

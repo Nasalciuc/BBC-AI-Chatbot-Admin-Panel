@@ -1110,6 +1110,30 @@ class TestNobodyOnline:
         assert email.await_count == 2 and _QUEUE_ALERT["told_offline"] is False
 
     @pytest.mark.asyncio
+    async def test_a_recovery_only_super_heard_ends_the_hold_too(self, monkeypatch):
+        """Said with nobody online, recovered (super@ told, one person's e-mail lost), stalled again with nobody
+        online: for super@ a new alert, said once. The hold of the alert that is over must not swallow it."""
+        _reset()
+        self._online(monkeypatch, 0)
+        people = AsyncMock(return_value=_many(21))
+        monkeypatch.setattr(cron.db, "get_queue_alert_recipients", people)
+        #                  alert: 2 e-mails   recovery: super@'s went, the one's did not   the new alert: 2
+        email = AsyncMock(side_effect=[True, True, True, False, True, True])
+        with patch("app.services.email.send_queue_alert_email", email):
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+                assert _QUEUE_ALERT["told_offline"] is True
+            with patch.object(cron.db, "get_queue_stats", _stats(0, 0)):
+                assert (await run_queue_stall_alert())["people_left"] == 1
+                assert _QUEUE_ALERT["told_offline"] is False
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+                again = await run_queue_stall_alert()
+                assert again["state"] == "alerted", "a new stall, told"
+                assert email.await_args.kwargs.get("nobody_online") is True
+                assert (await run_queue_stall_alert()).get("nobody_online") is True, "and from here said once"
+        assert email.await_count == 6
+
+    @pytest.mark.asyncio
     async def test_with_someone_online_it_repeats_every_cooldown_as_before(self, monkeypatch):
         """Rule 5, the branch not taken."""
         _reset()
