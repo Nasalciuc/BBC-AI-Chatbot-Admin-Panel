@@ -6800,8 +6800,8 @@ async def get_messenger_follow_up_chat(conversation_id: str) -> Optional[dict]:
 
 
 async def get_messenger_follow_up_notes_owed(limit: int = 20) -> list[dict]:
-    """Chats whose follow-up may owe the agents a line (metadata.messenger_follow_up.note = "owed"): not confirmed
-    by Messenger with its line not stored yet, or still "sending". A read that fails raises."""
+    """Chats whose follow-up may owe the chat a line (metadata.messenger_follow_up.note = "owed"): sent or not
+    confirmed by Messenger with its line not stored yet, or still "sending". A read that fails raises."""
     db_client = get_client()
     res = await _run_sync(
         lambda: db_client.table("conversations")

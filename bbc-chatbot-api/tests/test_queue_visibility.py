@@ -26,7 +26,7 @@ COUNT_ONLINE = cron.db.count_online_operators
 
 def _reset():
     _QUEUE_ALERT.update({"last_sent_at": None, "last_count": 0, "active": False, "told": (),
-                         "recovery_tries": 0, "told_offline": False})
+                         "recovery_tries": 0, "told_offline": ()})
 
 
 def _stats(waiting, oldest, stalled=None):
@@ -1107,7 +1107,7 @@ class TestNobodyOnline:
             assert email.await_args.kwargs == {"waiting": 1, "oldest_seconds": 200}, "someone is online: not said"
             # From here the usual rule: nothing more inside the cooldown.
             assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 1}
-        assert email.await_count == 2 and _QUEUE_ALERT["told_offline"] is False
+        assert email.await_count == 2 and _QUEUE_ALERT["told_offline"] == ()
 
     @pytest.mark.asyncio
     async def test_a_recovery_only_super_heard_ends_the_hold_too(self, monkeypatch):
@@ -1122,10 +1122,10 @@ class TestNobodyOnline:
         with patch("app.services.email.send_queue_alert_email", email):
             with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
                 assert (await run_queue_stall_alert())["state"] == "alerted"
-                assert _QUEUE_ALERT["told_offline"] is True
+                assert _QUEUE_ALERT["told_offline"] == ("sales",)
             with patch.object(cron.db, "get_queue_stats", _stats(0, 0)):
                 assert (await run_queue_stall_alert())["people_left"] == 1
-                assert _QUEUE_ALERT["told_offline"] is False
+                assert _QUEUE_ALERT["told_offline"] == ()
             with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
                 again = await run_queue_stall_alert()
                 assert again["state"] == "alerted", "a new stall, told"
@@ -1204,11 +1204,56 @@ class TestNobodyOnline:
             with patch.object(cron.db, "get_queue_stats", _stats(0, 0)):
                 assert await run_queue_stall_alert() == {"state": "recovered", "emailed": True}
             assert email.await_args.kwargs == {"waiting": 0, "oldest_seconds": 0, "recovered": True}
-            assert _QUEUE_ALERT["told_offline"] is False
+            assert _QUEUE_ALERT["told_offline"] == ()
             # The next stall, still with nobody online, is a new alert: said once again.
             with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
                 assert (await run_queue_stall_alert())["state"] == "alerted"
         assert email.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_a_tunnel_that_stalls_during_the_hold_is_said_once_too(self, monkeypatch):
+        """Sales was said with nobody online. Support stalls an hour later: its people were not on the sales
+        e-mail, and the hold must not keep it from them."""
+        _reset()
+        count = self._online(monkeypatch, 0)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email):
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1, "support": 0})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+                assert _QUEUE_ALERT["told_offline"] == ("sales",)
+                assert (await run_queue_stall_alert()).get("nobody_online") is True
+            with patch.object(cron.db, "get_queue_stats", _stats(2, 300, {"sales": 1, "support": 1})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+                assert count.await_args.args[0] == ["sales", "support"]
+                assert email.await_args.kwargs["nobody_online"] is True
+                assert _QUEUE_ALERT["told_offline"] == ("sales", "support")
+                assert (await run_queue_stall_alert()) == {"state": "suppressed", "waiting": 2,
+                                                           "nobody_online": True}
+            # Sales alone again: held, it was said.
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 400, {"sales": 1})):
+                assert (await run_queue_stall_alert()).get("nobody_online") is True
+        assert email.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_the_hold_starts_only_when_everybody_meant_got_the_alert(self, monkeypatch):
+        """A person whose e-mail was lost: the alert goes on every cooldown as before (their next try), it is not
+        held on the word of an e-mail they never got."""
+        _reset()
+        self._online(monkeypatch, 0)
+        monkeypatch.setattr(cron.db, "get_queue_alert_recipients", AsyncMock(return_value=_many(21)))
+        #                  super@ + 20: went   the 21st: lost   |  after the cooldown: both went
+        email = AsyncMock(side_effect=[True, False, True, True])
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+            assert _QUEUE_ALERT["told_offline"] == (), "not everybody heard: no hold"
+            assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 1}, "the cooldown still holds"
+            self._later(16)
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+            assert _QUEUE_ALERT["told_offline"] == ("sales",), "now everybody did"
+            self._later(16)
+            assert (await run_queue_stall_alert()).get("nobody_online") is True
+        assert email.await_count == 4
 
     @pytest.mark.asyncio
     async def test_an_alert_that_did_not_go_is_not_held(self, monkeypatch):
@@ -1218,7 +1263,7 @@ class TestNobodyOnline:
         with patch("app.services.email.send_queue_alert_email", email), \
              patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
             assert (await run_queue_stall_alert())["state"] == "email_failed"
-            assert _QUEUE_ALERT["told_offline"] is False
+            assert _QUEUE_ALERT["told_offline"] == ()
             assert (await run_queue_stall_alert())["state"] == "alerted"
 
     @pytest.mark.asyncio
@@ -1335,4 +1380,5 @@ class TestAReopenedChatsAgeInTheLine:
         at = src.index("client wrote again, reopening")
         block = src[at:at + 700]
         assert 'if reopen_mode == "ai":' in block and "await db.restart_queue_age(req.conversation_id)" in block
-        assert block.index("update_conversation") < block.index("restart_queue_age")
+        assert block.index("restart_queue_age") < block.index("update_conversation"), \
+            "the age first: a queue read between the two writes must not cache the open chat with its old age"

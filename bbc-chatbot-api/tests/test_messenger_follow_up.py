@@ -53,7 +53,8 @@ class World:
         monkeypatch.setattr(db, "get_messenger_follow_up_notes_owed", self.owed)
         from app.realtime.manager import manager
         monkeypatch.setattr(manager, "push_stream_end", self._show)
-        monkeypatch.setattr(db, "get_lead_trip", AsyncMock(side_effect=lambda cid: self.lead))
+        self.lead_read = AsyncMock(side_effect=lambda cid: self.lead)
+        monkeypatch.setattr(db, "get_lead_trip", self.lead_read)
         monkeypatch.setattr(db, "patch_conversation_presence", self._patch)
         monkeypatch.setattr(mc, "send", self._send)
         monkeypatch.setattr(conversation_service, "add_message", self._add)
@@ -134,6 +135,8 @@ async def test_shadow_counts_and_marks_the_chat_and_sends_nothing(monkeypatch):
     assert out == {"state": "shadow", "would_send": 1, "sent": 0, "failed": 0}
     assert not w.sends and not w.rows and w.states() == ["shadow"]
     assert fu.FOLLOW_UP_HEALTH["would_send"] == 1
+    assert w.order == ["again", "patch"], "read again before its mark, as a real one is"
+    assert w.lead_read.await_count == 0, "shadow says nothing, so it does not read what would be said"
     # Marked: the next minute's read brings it back, and it is not counted twice.
     marked = chat(metadata={**chat()["metadata"], fu.KEY: w.patches[0][1][fu.KEY]})
     w2 = World(monkeypatch, [marked])
@@ -158,16 +161,19 @@ async def test_on_the_chat_is_marked_then_written_to_then_the_line_is_kept(monke
     w = World(monkeypatch, [chat()])
     out = await fu.run_messenger_follow_up()
     assert out == {"state": "on", "would_send": 0, "sent": 1, "failed": 0}
-    assert w.order == ["again", "patch", "send", "patch", "row"], \
+    assert w.order == ["again", "patch", "send", "patch", "row", "patch"], \
         "read again, then the decision, written before the send starts"
-    assert w.states() == ["sending", "sent"]
+    assert w.states() == ["sending", "sent", "sent"]
     assert w.sends == [("PAGE1", "PSID1", [{"text": fu.ASK_CONTACT}])]
     assert w.rows == [("c1", "ai", fu.ASK_CONTACT, fu.MODEL, False)], "kept in the chat, never sent a second time"
     assert fu.FOLLOW_UP_HEALTH["sent"] == 1 and fu.FOLLOW_UP_HEALTH["failed"] == 0
     assert w.shown == [("c1", {"id": "r1", "role": "ai", "content": fu.ASK_CONTACT})], \
         "an agent with the chat open on the live stream sees the line without a refetch"
-    assert w.ids == [None]
-    assert [p[1][fu.KEY].get("note") for p in w.patches] == ["owed", None], "sent and written: no line is owed"
+    assert w.ids == [fu.line_id("c1")] and fu.line_id("c1") != fu.note_id("c1") != fu.line_id("c2")
+    assert [p[1][fu.KEY].get("note") for p in w.patches] == ["owed", "owed", "said"], \
+        "its line is owed to the chat until it is stored"
+    assert w.patches[1][1][fu.KEY]["words"] == "contact"
+    assert w.patches[2][1][fu.KEY] == {**w.patches[1][1][fu.KEY], "note": "said"}
 
 
 @pytest.mark.asyncio
@@ -198,8 +204,9 @@ async def test_a_line_that_cannot_be_shown_live_is_still_sent_and_stored(monkeyp
     {"status": "closed"},
     {"metadata": "decided"},                                # another process decided it
 ])
-async def test_a_chat_that_changed_since_the_read_is_left_alone_and_not_marked(monkeypatch, since):
-    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+@pytest.mark.parametrize("how", ["on", "shadow"])
+async def test_a_chat_that_changed_since_the_read_is_left_alone_and_not_marked(monkeypatch, since, how):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", how)
     w = World(monkeypatch, [chat()])
     if since.get("last_user_message_at"):
         since = {"last_user_message_at": ago(seconds=5)}
@@ -207,9 +214,9 @@ async def test_a_chat_that_changed_since_the_read_is_left_alone_and_not_marked(m
         since = {"metadata": {**chat()["metadata"], fu.KEY: {"state": "sending"}}}
     w.now["c1"] = chat(**since)
     out = await fu.run_messenger_follow_up()
-    assert out == {"state": "on", "would_send": 0, "sent": 0, "failed": 0}
+    assert out == {"state": how, "would_send": 0, "sent": 0, "failed": 0}
     assert w.order == ["again"] and not w.sends and not w.patches and not w.rows
-    assert not any(fu.FOLLOW_UP_HEALTH.values())
+    assert not any(fu.FOLLOW_UP_HEALTH.values()), "in shadow too: its mark is a decision"
 
 
 @pytest.mark.asyncio
@@ -221,12 +228,14 @@ async def test_a_chat_that_is_gone_is_left_alone(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_chat_that_cannot_be_read_again_is_not_written_to_and_is_tried_next_minute(monkeypatch):
-    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+@pytest.mark.parametrize("how", ["on", "shadow"])
+async def test_a_chat_that_cannot_be_read_again_is_not_written_to_and_is_tried_next_minute(monkeypatch, how):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", how)
     w = World(monkeypatch, [chat()])
     monkeypatch.setattr(db, "get_messenger_follow_up_chat", AsyncMock(return_value=None))
     out = await fu.run_messenger_follow_up()
-    assert out["sent"] == 0 and out["failed"] == 0 and not w.sends and not w.patches, "not marked"
+    assert out["sent"] == 0 and out["failed"] == 0 and out["would_send"] == 0
+    assert not w.sends and not w.patches, "not marked"
     assert fu.FOLLOW_UP_HEALTH["read_failed"] == 1
 
 
@@ -415,6 +424,7 @@ async def test_a_follow_up_messenger_did_not_confirm_is_told_to_the_agents_and_n
     assert [p[1][fu.KEY].get("note") for p in w.patches] == ["owed", "owed", "said"], \
         "owed from the decision on, said once the line is stored"
     assert w.ids == [fu.note_id("c1")] and not w.shown
+    assert not any("words" in p[1][fu.KEY] for p in w.patches), "nothing of Skye's is owed to the chat"
     assert w.patches[-1][1][fu.KEY] == {**w.patches[-2][1][fu.KEY], "note": "said"}
 
 
@@ -452,7 +462,7 @@ async def test_a_follow_up_left_at_sending_is_told_to_the_agents_after_five_minu
     """The process stopped in the middle of a send, or what became of it could not be written."""
     monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
     w = World(monkeypatch, [chat()])
-    w.patch_ok = [True, False]                       # the decision is written, what became of the send is not
+    w.patch_ok = [True, False, False]                # the decision is written, what became of the send is not
     assert (await fu.run_messenger_follow_up())["sent"] == 1
     left = w.patches[0][1][fu.KEY]
     assert left["state"] == "sending" and left["note"] == "owed"
@@ -549,6 +559,66 @@ async def test_sent_with_its_line_not_stored_is_still_sent_and_counted(monkeypat
     assert out["sent"] == 1 and len(w.sends) == 1
     assert fu.FOLLOW_UP_HEALTH["row_unsaved"] == 1 and fu.FOLLOW_UP_HEALTH["sent"] == 1
     assert not w.shown, "nothing stored, nothing to show"
+    mark = w.patches[-1][1][fu.KEY]
+    assert len(w.patches) == 2 and mark["state"] == "sent" and mark["note"] == "owed", "its line is still owed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words, text", [("contact", fu.ASK_CONTACT), ("trip", fu.ASK_TRIP)])
+async def test_the_line_of_a_follow_up_that_went_is_stored_by_a_later_run_and_never_sent_again(
+        monkeypatch, words, text):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    mark = {"state": "sent", "at": "2026-12-21T12:00:00+00:00", "note": "owed", "words": words}
+    w = World(monkeypatch, [])
+    w.owed.return_value = [{"id": "c1", "metadata": {fu.KEY: mark}}]
+    out = await fu.run_messenger_follow_up()
+    assert out == {"state": "on", "would_send": 0, "sent": 0, "failed": 0} and not w.sends
+    assert w.rows == [("c1", "ai", text, fu.MODEL, False)] and w.ids == [fu.line_id("c1")]
+    assert w.shown == [("c1", {"id": "r1", "role": "ai", "content": text})], "and shown live"
+    assert w.patches == [("c1", {fu.KEY: {**mark, "note": "said"}})]
+    assert fu.FOLLOW_UP_HEALTH["row_unsaved"] == 0 and fu.FOLLOW_UP_HEALTH["sent"] == 0
+    # Still not stored: counted, still owed.
+    again = World(monkeypatch, [])
+    again.owed.return_value = [{"id": "c1", "metadata": {fu.KEY: mark}}]
+    monkeypatch.setattr(conversation_service, "add_message", AsyncMock(return_value=None))
+    await fu.run_messenger_follow_up()
+    assert fu.FOLLOW_UP_HEALTH["row_unsaved"] == 1 and not again.patches and not again.shown
+
+
+@pytest.mark.asyncio
+async def test_a_line_stored_with_its_mark_not_written_is_kept_again_under_the_same_id(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+    w.patch_ok = [True, True, False]
+    assert (await fu.run_messenger_follow_up())["sent"] == 1
+    assert fu.FOLLOW_UP_HEALTH["row_unsaved"] == 0 and len(w.rows) == 1, "stored is stored"
+
+
+# ── a switch that changes under the run ───────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("began, turned", [
+    ("on", ("MESSENGER_FOLLOW_UP", "off")), ("on", ("MESSENGER_FOLLOW_UP", "shadow")),
+    ("on", ("MESSENGER_CHANNEL", "false")), ("shadow", ("MESSENGER_FOLLOW_UP", "on")),
+    ("shadow", ("MESSENGER_FOLLOW_UP", "off")), ("shadow", ("MESSENGER_CHANNEL", "false")),
+])
+async def test_a_switch_turned_while_the_run_waits_stops_it_and_spends_no_chat_s_decision(
+        monkeypatch, began, turned):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", began)
+    w = World(monkeypatch, [chat(), chat(id="c2")])
+    real = w._again
+
+    async def again(cid):
+        monkeypatch.setenv(*turned)          # someone turns the switch while the chat is read
+        return await real(cid)
+
+    monkeypatch.setattr(db, "get_messenger_follow_up_chat", again)
+    out = await fu.run_messenger_follow_up()
+    assert out["sent"] == 0 and out["would_send"] == 0 and out["failed"] == 0
+    assert not w.sends and not w.patches and not w.rows, "not marked: the chat is still owed its one decision"
+    assert w.order == ["again"], "and the next chat is not started"
+    assert not any(fu.FOLLOW_UP_HEALTH.values())
 
 
 @pytest.mark.asyncio
