@@ -10,7 +10,10 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 const rowSamePage = await import('../src/rowSamePage.ts')
-const { ROW_SAME_PAGE_OFF_ARM, noteRowSamePage, rowSamePageRunning, opensRowOnPage, resetRowSamePageForTests } = rowSamePage
+const {
+  ROW_SAME_PAGE_OFF_ARM, ROW_SAME_PAGE_NONE_ARM, noteRowSamePage, rowSamePageRunning, opensRowOnPage,
+  resetRowSamePageForTests, samePageAsks, samePageNo, samePageWidthHolds,
+} = rowSamePage
 const { withCardPage, noteCardPage, resetCardPageForTests } = await import('../src/api.ts')
 const { readConfig } = await import('../src/liveRead.ts')
 const { givesRowBack } = await import('../src/triggers.ts')
@@ -118,6 +121,43 @@ test('only the row\'s ask on the card\'s own page says so; every other request g
   assert.equal(withCardPage(row), row)
 })
 
+test('this test\'s own "no": the off arm\'s and the stopped test\'s, nothing else', () => {
+  assert.equal(ROW_SAME_PAGE_NONE_ARM, 'row_same_page_none')
+  assert.equal(samePageNo({ show: false, arm: ROW_SAME_PAGE_OFF_ARM }), true)
+  // The test switched off after this page's watch started: its "no" spends no chance either.
+  assert.equal(samePageNo({ show: false, arm: ROW_SAME_PAGE_NONE_ARM }), true)
+  // The branches not taken: the "on" arm's row, any other "no" (the control side, the quote moment off), no answer.
+  assert.equal(samePageNo({ show: true, arm: 'row_same_page_on' }), false)
+  assert.equal(samePageNo({ show: true, arm: ROW_SAME_PAGE_OFF_ARM }), false)
+  for (const arm of ['control', 'off', 'trigger_off', 'proactive', undefined]) {
+    assert.equal(samePageNo({ show: false, arm }), false, String(arm))
+  }
+  assert.equal(samePageNo(null), false)
+  assert.equal(samePageNo(undefined), false)
+})
+
+test('the row on the card\'s page is a phone\'s and is asked once after its "no"; a later page\'s row keeps neither rule', () => {
+  const page = { rowOnly: true, samePage: true, phone: true, answered: false }
+  assert.equal(samePageAsks(page), true)
+  // Asked once a page after this test's "no".
+  assert.equal(samePageAsks({ ...page, answered: true }), false)
+  // A window turned or widened past a phone's width since the card showed.
+  assert.equal(samePageAsks({ ...page, phone: false }), false)
+  assert.equal(samePageWidthHolds({ rowOnly: true, samePage: true, phone: false }), false)
+  // The row's second chance on a later page is not this test's: asked at a computer's width, as before the test.
+  assert.equal(samePageAsks({ rowOnly: true, samePage: false, phone: false, answered: false }), true)
+  assert.equal(samePageWidthHolds({ rowOnly: true, samePage: false, phone: false }), true)
+  // A watch that is not the row's own is never stopped here, whatever the page remembers.
+  for (const phone of [true, false]) {
+    for (const answered of [true, false]) {
+      for (const samePage of [true, false]) {
+        assert.equal(samePageAsks({ rowOnly: false, samePage, phone, answered }), true)
+        assert.equal(samePageWidthHolds({ rowOnly: false, samePage, phone }), true)
+      }
+    }
+  }
+})
+
 test('wired: the watch starts again after the card, and the off arm keeps its chance for the next page', () => {
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
   // Decided where the card is marked shown, after the visit's moment is 'shown' (the new run reads it: rowAgainOpen).
@@ -132,28 +172,27 @@ test('wired: the watch starts again after the card, and the off arm keeps its ch
   // The new run decides at its start what it watches for, as a new page's does: nothing of that is new.
   assert.match(hook, /const rowChance = rowAgain && rowAgainNow\(\)/)
   assert.match(hook, /const rowOnly = rowChance && !formOnly/)
-  // The off arm: a "no" by that name gives the chance back (the generic "no" below it would keep it used), and the
-  // branch stands before the line that drops every other "no".
-  const off = ask.indexOf('res.arm === ROW_SAME_PAGE_OFF_ARM')
+  // This test's own "no" (the "off" arm's, or the stopped test's) gives the chance back, where the generic "no" below
+  // it would keep it used; so does an answer that comes to a window no longer a phone's. The branch stands before the
+  // line that drops every other "no", and the page remembers the answer also when its run has ended.
+  const ends = ask.indexOf('const samePageEnds = !passed && (samePageNo(res)')
   const dropped = ask.indexOf('if (disposed || !res || !res.show || !res.message || passed) {')
-  assert.ok(off > 0 && dropped > off)
-  assert.match(ask, /if \(!disposed && !passed && res && !res\.show && res\.arm === ROW_SAME_PAGE_OFF_ARM\) \{\n(?:\s*\/\/[^\n]*\n)*\s+samePageOffRef\.current = true\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
-  // Whether the moment passed while the answer was on its way is read for the "off" arm as for the "on" arm, before
-  // the decision is logged (so both say `decision: passed`), and a passed moment never reaches the off branch: it
+  assert.ok(ends > 0 && dropped > ends)
+  assert.match(ask, /const samePageEnds = !passed && \(samePageNo\(res\)\n\s+\|\| \(!!res\?\.show && !samePageWidthHolds\(\{ rowOnly, samePage: samePageRef\.current, phone: matches\(PHONE\) \}\)\)\)\n\s+if \(samePageEnds\) samePageOffRef\.current = true\n\s+if \(samePageEnds && !disposed\) \{\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
+  // Whether the moment passed while the answer was on its way is read for this test's "no" as for the "on" arm, before
+  // the decision is logged (so both say `decision: passed`), and a passed moment never reaches the branch above: it
   // ends as the "on" arm's does. A form pressed again is a new send, asked again (the flag stays down).
-  assert.match(ask, /let passed = dropped \?\? [^\n]+\n(?:\s*\/\/[^\n]*\n)*\s+if \(!passed && !disposed && !dropped && !!res && !res\.show && res\.arm === ROW_SAME_PAGE_OFF_ARM\) \{\n\s+passed = momentPassed\(trigger, before, askedTrip\)\n\s+\}/)
+  assert.match(ask, /let passed = dropped \?\? [^\n]+\n(?:\s*\/\/[^\n]*\n)*\s+if \(!passed && !disposed && !dropped && samePageNo\(res\)\) \{\n\s+passed = momentPassed\(trigger, before, askedTrip\)\n\s+\}/)
   assert.ok(ask.indexOf('passed = momentPassed(trigger, before, askedTrip)\n      }') < ask.indexOf("posthog?.capture('proactive_eligible'"))
-  assert.ok(off < ask.indexOf('if (givesRowBack(passed, rowOnly)) {'))
+  assert.ok(ends < ask.indexOf('if (givesRowBack(passed, rowOnly)) {'))
   assert.equal(givesRowBack('quote_form', true), true)
   for (const other of [null, 'typing', 'hidden', 'popup', 'chat_opened']) assert.equal(givesRowBack(other, true), false)
-  // The chance given back and the refusal still standing, the next tick would ask and count again: this page asks no
-  // more after that answer (CodeRabbit #340); the next page starts with the chance free.
+  // evaluate asks through one rule (samePageAsks, tested below by what it answers), right after the chance is read.
   const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'), hook.indexOf('const pointerEvents = ['))
-  assert.match(evaluate, /if \(rowOnly && !rowAgainNow\(\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(rowOnly && samePageOffRef\.current\) return/)
-  // A phone's test: a window no longer a phone's width asks for no row on the card's page; the next page's second
-  // chance (samePageRef false there) is asked on any width, as before the test.
-  assert.match(evaluate, /if \(rowOnly && samePageRef\.current && !matches\(PHONE\)\) return/)
-  assert.doesNotMatch(evaluate, /if \(rowOnly && !matches\(PHONE\)\) return/)
+  assert.match(evaluate, /if \(rowOnly && !rowAgainNow\(\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(!samePageAsks\(\{\n\s+rowOnly, samePage: samePageRef\.current, phone: matches\(PHONE\), answered: samePageOffRef\.current,\n\s+\}\)\) return/)
+  // The form pressed before the watch started again is handed to the new run while it is still on the page.
+  assert.match(hook, /keptPressRef\.current = samePageRef\.current && press \? \{ press, refused, refusedUnread \} : null/)
+  assert.match(hook, /const keptPress = keptPressRef\.current\n\s+keptPressRef\.current = null\n\s+if \(rowOnly && samePageRef\.current && keptPress\?\.press\?\.form\?\.isConnected\) \{\n\s+press = keptPress\.press\n\s+refused = keptPress\.refused\n\s+refusedUnread = keptPress\.refusedUnread\n\s+\}/)
   assert.equal(ROW_SAME_PAGE_OFF_ARM, 'row_same_page_off')
   // The request is told apart in api.ts, on its way out: the hook's own request is as it was.
   assert.doesNotMatch(hook, /same_page/)

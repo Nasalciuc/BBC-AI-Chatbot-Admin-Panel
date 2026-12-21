@@ -22,7 +22,9 @@
  * form we recognise (the site's HTML changed: the quote moment would otherwise die silently).
  */
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { ROW_SAME_PAGE_OFF_ARM, onRowSamePage, opensRowOnPage, rowSamePageRunning } from './rowSamePage'
+import {
+  onRowSamePage, opensRowOnPage, rowSamePageRunning, samePageAsks, samePageNo, samePageWidthHolds,
+} from './rowSamePage'
 import { alexWaitLeftMs, holdAlex, noteAlexAnswer, noteAlexShown, noteSide } from './agentTest'
 import {
   ensureVisitorId, fetchProactiveOffer, getVisitorId, noteCardPage, offerMeasures, type ContactTestSide, type DeciderWord,
@@ -546,6 +548,8 @@ export function useProactive({
   const samePageRef = useRef(false)
   // That test's "off" arm answered on this page: the page asks for the row no more.
   const samePageOffRef = useRef(false)
+  // The pressed form and its refusal, handed from the run that ends to the one that starts for the row (below).
+  const keptPressRef = useRef<{ press: Press; refused: FieldKind[]; refusedUnread: boolean } | null>(null)
   // A card that would have opened that watch showed before /chat/live said whether the test runs: it opens when the
   // answer names an arm (CodeRabbit #340), once a page as the other.
   const samePageWaitsRef = useRef(false)
@@ -855,6 +859,17 @@ export function useProactive({
     let refusedUnread = false
     const contactOnlyRefusal = () => refused.length > 0 && !refusedUnread
       && refused.every(kind => kind === 'email' || kind === 'phone' || kind === 'name')
+    // The row's watch started again on the card's own page (rowSamePage.ts): the form the visitor pressed before that,
+    // and what its send was refused for, are the earlier run's own. Taken over while that form is still on the page,
+    // so a refusal that came before the server named the arm is still the row's moment (CodeRabbit #340). The site's
+    // events are said again below; they cannot give the form itself back.
+    const keptPress = keptPressRef.current
+    keptPressRef.current = null
+    if (rowOnly && samePageRef.current && keptPress?.press?.form?.isConnected) {
+      press = keptPress.press
+      refused = keptPress.refused
+      refusedUnread = keptPress.refusedUnread
+    }
     // The press the site's last refusal belonged to: a second word of the site with no press of ours
     // between is a send of its own, and starts a list of its own (CodeRabbit #268, round 3).
     let siteSaidFor: number | null = null
@@ -1186,7 +1201,7 @@ export function useProactive({
       // The "off" arm of the row on the card's own page shows nothing, so it is no answer that `comes` (no popup is
       // waited for); but whether its moment passed while it was on its way is read as the "on" arm's is, before the
       // decision is logged: the two arms say `passed` of the same visits (CodeRabbit #340).
-      if (!passed && !disposed && !dropped && !!res && !res.show && res.arm === ROW_SAME_PAGE_OFF_ARM) {
+      if (!passed && !disposed && !dropped && samePageNo(res)) {
         passed = momentPassed(trigger, before, askedTrip)
       }
       // E1: a popup of the site opened while the answer was on its way — the card waits for it to close. The
@@ -1356,13 +1371,18 @@ export function useProactive({
         release()
         return
       }
-      if (!disposed && !passed && res && !res.show && res.arm === ROW_SAME_PAGE_OFF_ARM) {
-        // The "off" arm of the row on the card's own page: asked and counted by the server, never shown. Its second
-        // chance goes back, so the next page may still bring the row, as before the test. This page asks no more
-        // (`samePageOffRef`, read by evaluate): the refusal still stands, and each tick would ask and count it anew
-        // (CodeRabbit #340). A moment that passed meanwhile (read above) ends below as the "on" arm's does: given
-        // back for a new press of the form, or used.
-        samePageOffRef.current = true
+      // The row on the card's own page ends here, with nothing shown, when the server said this test's "no" (the
+      // "off" arm: asked and counted, never shown; or the test stopped meanwhile), or when the window is no longer a
+      // phone's at the answer (the test is a phone's: no row at a computer's width, whatever the arm). The page
+      // remembers it also when its run has ended (the server counted the ask), and asks no more (`samePageOffRef`,
+      // read by evaluate): the refusal still stands, and each tick would ask and count it anew. The row's second
+      // chance goes back, so the next page may still bring the row, as before the test. A moment that passed
+      // meanwhile (read above) ends below as the "on" arm's does: given back for a new press, or used
+      // (CodeRabbit #340).
+      const samePageEnds = !passed && (samePageNo(res)
+        || (!!res?.show && !samePageWidthHolds({ rowOnly, samePage: samePageRef.current, phone: matches(PHONE) })))
+      if (samePageEnds) samePageOffRef.current = true
+      if (samePageEnds && !disposed) {
         giveBack()
         release()
         return
@@ -1604,12 +1624,12 @@ export function useProactive({
       // The row's second chance, read again each time: a contact left in a chat that sent while this ran (a send
       // finishing after the chat closed), or the site's stop, closes it.
       if (rowOnly && !rowAgainNow()) return
-      // The row on the card's own page, answered "off" on this page: asked once (rowSamePage.ts).
-      if (rowOnly && samePageOffRef.current) return
-      // That test is a phone's (the computer's row in the panel's place is the recovery test's): a window turned or
-      // widened past a phone's width since the card showed asks for no row on this page (CodeRabbit #340). The row's
-      // second chance on the next page is not this test's, and keeps no such rule, as before.
-      if (rowOnly && samePageRef.current && !matches(PHONE)) return
+      // The row on the card's own page (rowSamePage.ts samePageAsks): asked once a page after that test's "no", and
+      // only while the window is a phone's (the computer's row in the panel's place is the recovery test's). The
+      // row's second chance on the next page is not this test's, and keeps no such rule, as before (CodeRabbit #340).
+      if (!samePageAsks({
+        rowOnly, samePage: samePageRef.current, phone: matches(PHONE), answered: samePageOffRef.current,
+      })) return
       // The quote form went away after the press: it was sent in place. Nothing on this page after that.
       if (press?.form && !press.form.isConnected) {
         sentInline = true
@@ -1743,6 +1763,8 @@ export function useProactive({
       // An answer still undecided when its run ends is never shown (disposed): its reservation goes back now.
       if (pending && ssGet(held) === 'asked') ssSet(held, '')
       pending = false
+      // For the run that starts again for the row on the card's own page (above); any other run finds nothing kept.
+      keptPressRef.current = samePageRef.current && press ? { press, refused, refusedUnread } : null
       clearInterval(tick)
       offSite()
       offLeft()

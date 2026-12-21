@@ -19,6 +19,29 @@
 
 /** The "off" arm's answer: asked and counted, never shown. */
 export const ROW_SAME_PAGE_OFF_ARM = 'row_same_page_off'
+/** The answer when there is no arm to name any more (the test was switched off after this page's watch started). */
+export const ROW_SAME_PAGE_NONE_ARM = 'row_same_page_none'
+
+/** Whether an answer is this test's own "no": the "off" arm's, or the stopped test's. Neither shows anything, and
+ *  neither spends the row's second chance: the next page may still bring the row, as before the test. */
+export function samePageNo(res: { show?: unknown; arm?: unknown } | null | undefined): boolean {
+  return !!res && !res.show && (res.arm === ROW_SAME_PAGE_OFF_ARM || res.arm === ROW_SAME_PAGE_NONE_ARM)
+}
+
+/** Whether a window is still this test's on the card's own page: the test is a phone's, so a window turned or widened
+ *  past a phone's width since the card showed is not. False only there; the row's second chance on a later page
+ *  (`samePage` false) is asked on any width, as before the test. */
+export function samePageWidthHolds(s: { rowOnly: boolean; samePage: boolean; phone: boolean }): boolean {
+  return !(s.rowOnly && s.samePage && !s.phone)
+}
+
+/** Whether this page's watch for the row still asks: not after this test answered "no" on this page (asked once a
+ *  page: the refusal still stands, and each tick would ask and count it anew), and not at a width that is not the
+ *  test's. A watch that is not the row's own is not this function's to stop. */
+export function samePageAsks(s: { rowOnly: boolean; samePage: boolean; phone: boolean; answered: boolean }): boolean {
+  if (!s.rowOnly) return true
+  return !s.answered && samePageWidthHolds(s)
+}
 
 let running = false
 const listeners = new Set<() => void>()
