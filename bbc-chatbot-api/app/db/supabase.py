@@ -7341,21 +7341,72 @@ def _stalled_by_tunnel(rows: list, now) -> dict:
     return out
 
 
+# The people with users.queue_alerts on are read a page at a time, up to this many.
+QUEUE_ALERT_PEOPLE_PAGE = 200
+QUEUE_ALERT_PEOPLE_MAX = 2000
+# get_queue_stats reads this many waiting chats, the oldest first.
+QUEUE_SAMPLE_ROWS = 200
+# conversations.tunnel: a chat with none is a sales chat (the column's default).
+QUEUE_TUNNELS = ("sales", "support")
+
+
+async def _stalled_beyond_the_sample(db_client, stalled: dict, now) -> dict:
+    """When the queue read came back full (QUEUE_SAMPLE_ROWS, the oldest first), a tunnel with no stalled chat
+    in it may still have one further down the line: each such tunnel is asked for on its own. A tunnel found is
+    counted 1 ("at least one"). One that could not be asked is taken as stalled: its people are told once too
+    often rather than not at all, and the log says so."""
+    from datetime import timedelta
+
+    out = dict(stalled)
+    cutoff = (now - timedelta(seconds=QUEUE_STALLED_AFTER_SECONDS)).isoformat()
+    for tunnel in QUEUE_TUNNELS:
+        if out.get(tunnel):
+            continue
+        try:
+            def ask(tunnel=tunnel):
+                q = (db_client.table("conversations").select("id")
+                     .not_.is_("queued_at", "null").lte("queued_at", cutoff)
+                     .is_("assigned_agent_id", "null").in_("status", list(OPEN_STATUSES)))
+                q = q.eq("tunnel", tunnel) if tunnel != "sales" else q.or_("tunnel.is.null,tunnel.eq.sales")
+                return q.limit(1).execute()
+
+            res = await _run_sync(ask)
+            if res.data:
+                out[tunnel] = 1
+        except Exception as e:
+            logger.warning(f"get_queue_stats: the {tunnel} tunnel could not be asked for a stalled chat past the "
+                           f"sample, taken as stalled: {type(e).__name__}: {e}")
+            out[tunnel] = 1
+    return out
+
+
 async def get_queue_alert_recipients() -> Optional[list]:
     """The active people who asked to be told when the line stalls (users.queue_alerts, 060), as
     [{"email", "tunnel_scope"}]. [] when nobody did. None when they could not be read (the column missing included):
     the caller then tells super@ alone, and counts it."""
     try:
         db_client = get_client()
-        res = await _run_sync(
-            lambda: db_client.table("users")
-            .select("email, tunnel_scope")
-            .eq("queue_alerts", True)
-            .eq("is_active", True)
-            .limit(50)
-            .execute()
-        )
-        return [r for r in (res.data or []) if (r.get("email") or "").strip()]
+        people: list = []
+        # Every one of them, a page at a time: who is copied is decided after, by the tunnel that stalled, so a
+        # read cut short could keep only people of the other tunnel.
+        for start in range(0, QUEUE_ALERT_PEOPLE_MAX, QUEUE_ALERT_PEOPLE_PAGE):
+            res = await _run_sync(
+                lambda start=start: db_client.table("users")
+                .select("email, tunnel_scope")
+                .eq("queue_alerts", True)
+                .eq("is_active", True)
+                .order("id")
+                .range(start, start + QUEUE_ALERT_PEOPLE_PAGE - 1)
+                .execute()
+            )
+            page = res.data or []
+            people.extend(page)
+            if len(page) < QUEUE_ALERT_PEOPLE_PAGE:
+                break
+        else:
+            logger.warning(f"get_queue_alert_recipients: more than {QUEUE_ALERT_PEOPLE_MAX} people asked for the "
+                           "queue alert, the rest are not read")
+        return [r for r in people if (r.get("email") or "").strip()]
     except Exception as e:
         logger.warning(f"get_queue_alert_recipients error: {type(e).__name__}: {e}")
         return None
@@ -7411,18 +7462,23 @@ async def get_queue_stats() -> dict:
             .is_("assigned_agent_id", "null")
             .in_("status", list(OPEN_STATUSES))
             .order("queued_at", desc=False)
-            .limit(200)
+            .limit(QUEUE_SAMPLE_ROWS)
             .execute()
         )
         rows = res.data or []
+        # One clock for both ages: a chat crossing the threshold between two reads of it would raise the alert
+        # (oldest_seconds) and leave its tunnel's people out (stalled_by_tunnel).
+        now = datetime.now(timezone.utc)
         out["waiting_now"] = len(rows)
-        out["stalled_by_tunnel"] = _stalled_by_tunnel(rows, datetime.now(timezone.utc))
+        out["stalled_by_tunnel"] = _stalled_by_tunnel(rows, now)
+        if len(rows) >= QUEUE_SAMPLE_ROWS:
+            out["stalled_by_tunnel"] = await _stalled_beyond_the_sample(db_client, out["stalled_by_tunnel"], now)
         if rows:
             _oldest = str(rows[0].get("queued_at"))
             try:
                 out["oldest_seconds"] = int(
                     (
-                        datetime.now(timezone.utc)
+                        now
                         - datetime.fromisoformat(_oldest.replace("Z", "+00:00"))
                     ).total_seconds()
                 )
