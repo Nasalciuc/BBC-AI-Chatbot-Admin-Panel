@@ -50,6 +50,23 @@ def test_click_ids_only_those_present():
     assert feed.click_ids(_conv()) == {}
 
 
+def test_googles_other_click_ids_and_chatgpts_travel_too():
+    """gbraid and wbraid are Google's where it sets no gclid (Apple devices, apps): a lead without them cannot be tied
+    to its click. The branch not taken: a chat whose link had none of them carries none."""
+    conv = _conv(gbraid="GB-1", wbraid=" WB-1 ", oppref="OP-1", kayak_click_id="K-1")
+    assert feed.click_ids(conv) == {"gbraid": "GB-1", "wbraid": "WB-1", "kayak_click_id": "K-1", "oppref": "OP-1"}
+    assert feed.click_ids(_conv(gbraid=None, wbraid="", oppref="  ")) == {}
+    assert len(feed.click_ids(_conv(gbraid="x" * 600))["gbraid"]) == 512
+    # Each id the feed sends is one the read asks the database for, and one the contract names.
+    from pathlib import Path
+
+    from app.db import supabase as db
+    contract = (Path(__file__).resolve().parents[2] / "contracts" / "marketing.md").read_text(encoding="utf-8")
+    for k in feed.CLICK_ID_KEYS:
+        assert f"{k}:metadata->>{k}" in db._MARKETING_CONV_BASE, k
+        assert f"`{k}`" in contract, k
+
+
 # ── What we have ──
 
 def test_campaign_rows_count_what_came_of_each_chat_by_day_in_the_readers_zone():
