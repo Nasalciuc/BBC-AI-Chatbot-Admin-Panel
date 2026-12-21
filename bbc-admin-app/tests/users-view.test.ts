@@ -12,6 +12,7 @@ import {
   emailTypo,
   lastActive,
   logWhen,
+  queueAlertHint,
   roleChange,
   statusOf,
   tunnelFor,
@@ -114,4 +115,19 @@ test('the access log in sentences', () => {
   assert.equal(accessSentence({ ...base, kind: 'invited', role: 'sales' }).text, 'invited Elena Vasile as Sales agent.')
   assert.equal(accessSentence({ ...base, kind: 'chats_on' }).text, 'turned on “Receives chats” for Elena Vasile.')
   assert.equal(accessSentence({ ...base, kind: 'deactivated' }).text, 'deactivated Elena Vasile.')
+})
+
+test('the e-mail-when-a-chat-waits switch: shown only when the server tells, and it says which chats', async () => {
+  assert.equal(queueAlertHint('supervisor'), 'When any chat has waited 2 minutes with nobody on it. One e-mail per stall, not per chat.')
+  assert.match(queueAlertHint('support'), /^When a Ticketing \/ CS chat has waited 2 minutes/)
+  assert.match(queueAlertHint('sales'), /^When a sales chat has waited 2 minutes/)
+  const { readFileSync } = await import('node:fs')
+  const panel = readFileSync(new URL('../src/features/users/components/person-panel.tsx', import.meta.url), 'utf8')
+  // No field from the server (migration 060 not applied, or a reader who is no owner/admin/dev): no switch, rather
+  // than one that reads "off" for everybody.
+  assert.match(panel, /\{user\.queue_alerts !== undefined && \(/)
+  assert.match(panel, /checked=\{user\.queue_alerts === true\}/)
+  assert.match(panel, /save\.mutate\(\s*\{ queue_alerts: v \}/)
+  const api = readFileSync(new URL('../src/lib/api.ts', import.meta.url), 'utf8')
+  assert.match(api, /queue_alerts\?: boolean/)
 })

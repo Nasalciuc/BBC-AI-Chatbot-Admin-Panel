@@ -538,6 +538,9 @@ export interface PanelUser {
   created_at: string
   updated_at?: string
   chat_enabled?: boolean
+  /** Owner/admin/dev only: e-mailed when a chat of their tunnel waits with nobody on it. Absent = the server
+   * can't tell (migration 060 not applied): no switch is shown. */
+  queue_alerts?: boolean
   /** Owner/admin/dev only. Never the hash. */
   has_password?: boolean
   /** The newest set-password invite (owner/admin/dev only). */

@@ -212,6 +212,16 @@ export function validEmail(email: string): boolean {
   return /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email.trim())
 }
 
+// ── E-mail when a chat waits ──────────────────────────────────────────
+
+/** What the "E-mail when a chat waits" switch covers for this role: the tunnel the role sees (the server reads the
+ * person's tunnel, and the role decides it). */
+export function queueAlertHint(role: string): string {
+  const tunnel = tunnelFor(role)
+  const which = tunnel === 'all' ? 'any chat' : tunnel === 'support' ? 'a Ticketing / CS chat' : 'a sales chat'
+  return `When ${which} has waited 2 minutes with nobody on it. One e-mail per stall, not per chat.`
+}
+
 // ── Access log ────────────────────────────────────────────────────────
 
 export type LogFilter = 'all' | 'roles' | 'invites' | 'status' | 'chats'
