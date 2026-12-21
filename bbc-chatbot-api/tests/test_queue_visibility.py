@@ -26,7 +26,8 @@ COUNT_ONLINE = cron.db.count_online_operators
 
 def _reset():
     _QUEUE_ALERT.update({"last_sent_at": None, "last_count": 0, "active": False, "told": (),
-                         "recovery_tries": 0, "told_offline": ()})
+                         "recovery_tries": 0, "told_offline": (),
+                         "offline_pending": False})
 
 
 def _stats(waiting, oldest, stalled=None):
@@ -1339,17 +1340,74 @@ class TestNobodyOnline:
             self._online(monkeypatch, 0)
             with patch.object(cron.db, "get_queue_stats", _stats(2, 400, {"sales": 1, "support": 1})):
                 assert (await run_queue_stall_alert())["state"] == "alerted"
-            # The only held tunnel recovers as another stalls, who is online not known: the hold is kept, so the
-            # new tunnel is said the minute it is known that nobody is online.
+            # The only held tunnel recovers as another stalls, who is online not known: the recovered tunnel's
+            # name goes, and the alert owed to the new one is kept for the minute it is known who is online.
             _QUEUE_ALERT["told_offline"] = ("sales",)
             self._online(monkeypatch, None)
             with patch.object(cron.db, "get_queue_stats", _stats(2, 500, {"sales": 0, "support": 2})):
                 assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 2}
-                assert _QUEUE_ALERT["told_offline"] == ("sales",)
+                assert _QUEUE_ALERT["told_offline"] == () and _QUEUE_ALERT["offline_pending"] is True
                 self._online(monkeypatch, 0)
                 assert (await run_queue_stall_alert())["state"] == "alerted"
-                assert _QUEUE_ALERT["told_offline"] == ("support",)
+                assert _QUEUE_ALERT["told_offline"] == ("support",) and _QUEUE_ALERT["offline_pending"] is False
         assert email.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_a_recovered_tunnel_s_name_is_not_left_to_hold_its_next_stall(self, monkeypatch):
+        """Sales held. Sales recovers as support stalls, who is online not known, nothing sent. Then support
+        recovers and sales stalls again, nobody online: a new stall, said. The name left behind held it."""
+        _reset()
+        self._online(monkeypatch, 0)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email):
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+            self._online(monkeypatch, None)
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 300, {"sales": 0, "support": 1})):
+                assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 1}
+            self._online(monkeypatch, 0)
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 400, {"sales": 1, "support": 0})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+                assert (await run_queue_stall_alert()).get("nobody_online") is True
+        assert email.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_an_alert_owed_to_a_tunnel_that_then_recovers_is_not_sent_for_the_one_already_said(
+            self, monkeypatch):
+        _reset()
+        self._online(monkeypatch, 0)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email):
+            with patch.object(cron.db, "get_queue_stats", _stats(2, 200, {"sales": 2})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+            self._online(monkeypatch, None)
+            with patch.object(cron.db, "get_queue_stats", _stats(2, 300, {"sales": 1, "support": 1})):
+                assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 2}
+                assert _QUEUE_ALERT["offline_pending"] is True
+            self._online(monkeypatch, 0)
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 400, {"sales": 1, "support": 0})):
+                assert (await run_queue_stall_alert()).get("nobody_online") is True, "sales was said: held"
+                assert _QUEUE_ALERT["offline_pending"] is False
+        assert email.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("people, lost", [(0, False), (21, True)])
+    async def test_a_recovery_ends_the_alert_that_was_owed_too(self, monkeypatch, people, lost):
+        """Whole, or heard by super@ alone: nothing of the alert that is over is left for the next one."""
+        _reset()
+        self._online(monkeypatch, 0)
+        monkeypatch.setattr(cron.db, "get_queue_alert_recipients", AsyncMock(return_value=_many(people)))
+        email = AsyncMock(side_effect=[True] * (2 if people else 1) + ([True, False] if lost else [True]))
+        with patch("app.services.email.send_queue_alert_email", email):
+            with patch.object(cron.db, "get_queue_stats", _stats(2, 200, {"sales": 2})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+            self._online(monkeypatch, None)
+            with patch.object(cron.db, "get_queue_stats", _stats(2, 300, {"sales": 1, "support": 1})):
+                await run_queue_stall_alert()
+                assert _QUEUE_ALERT["offline_pending"] is True
+            with patch.object(cron.db, "get_queue_stats", _stats(0, 0)):
+                assert (await run_queue_stall_alert())["state"] == "recovered"
+        assert _QUEUE_ALERT["offline_pending"] is False and _QUEUE_ALERT["told_offline"] == ()
 
     @pytest.mark.asyncio
     async def test_people_who_could_not_be_read_are_not_everybody_having_heard(self, monkeypatch):

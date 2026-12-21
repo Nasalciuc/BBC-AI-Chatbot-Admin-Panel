@@ -1097,8 +1097,9 @@ async def run_db_saturation_alert() -> dict:
 # QUEUE_RECOVERY_TRIES times in all (0 = super@ has not heard yet).
 # "told_offline": the tunnels whose stall the open alert said with nobody online, to everybody it was meant for
 # (it is then not repeated until someone is online; a tunnel not among them is still said once).
+# "offline_pending": that hold was on and a stalled tunnel is outside it: one alert is owed outside the cooldown.
 _QUEUE_ALERT: dict = {"last_sent_at": None, "last_count": 0, "active": False, "told": (), "recovery_tries": 0,
-                      "told_offline": ()}
+                      "told_offline": (), "offline_pending": False}
 QUEUE_RECOVERY_TRIES = 5
 # In /health (`queue_alert`), per instance: the e-mails that went and those that didn't. A stall nobody was told
 # about is one the waiting client discovers (rule 2).
@@ -1236,6 +1237,7 @@ async def run_queue_stall_alert() -> dict:
                     _QUEUE_ALERT["recovery_tries"] = tries + 1
                     # super@ was told it is over: "said once with nobody online" was about that alert, not the next.
                     _QUEUE_ALERT["told_offline"] = ()
+                    _QUEUE_ALERT["offline_pending"] = False
                     return {"state": "recovered", "emailed": True, "people_left": len(left)}
                 if left:
                     logger.error(f"[queue-alert] {len(left)} of the people never heard the queue recovered: "
@@ -1245,6 +1247,7 @@ async def run_queue_stall_alert() -> dict:
                 _QUEUE_ALERT["told"] = ()
                 _QUEUE_ALERT["recovery_tries"] = 0
                 _QUEUE_ALERT["told_offline"] = ()
+                _QUEUE_ALERT["offline_pending"] = False
                 return {"state": "recovered", "emailed": True}
             return {"state": "ok", "waiting": waiting}
         _last = _QUEUE_ALERT["last_sent_at"]
@@ -1261,24 +1264,26 @@ async def run_queue_stall_alert() -> dict:
         # Held are the tunnels its last e-mail was said for: support stalling after sales was said is said once
         # too (its people were not on the sales e-mail).
         _tunnels = _stalled_tunnels(stats)
-        _held = bool(_QUEUE_ALERT.get("told_offline"))
-        # A tunnel that is no longer stalled leaves the hold: stalled again, it is a new stall, said once. (Written
-        # back only where nothing is sent, below: an alert that is tried and does not go leaves the hold as it
-        # was, so the next minute tries again instead of waiting out a cooldown.)
-        _told_offline = tuple(t for t in (_QUEUE_ALERT.get("told_offline") or ()) if t in _tunnels)
+        _was = tuple(_QUEUE_ALERT.get("told_offline") or ())
+        # A tunnel that is no longer stalled leaves the hold: stalled again, it is a new stall, said once.
+        _told_offline = tuple(t for t in _was if t in _tunnels)
+        # Owed one alert outside the cooldown: a hold was on and a stalled tunnel is not in it (it stalled later,
+        # or took the place of one that recovered). Kept apart from the tunnels' names, so an alert that does not
+        # go, or a minute in which who is online is not known, loses neither the try nor leaves a recovered
+        # tunnel's name behind.
+        _uncovered = not set(_tunnels) <= set(_told_offline)
+        _pending = _uncovered and (bool(_was) or bool(_QUEUE_ALERT.get("offline_pending")))
+        _QUEUE_ALERT["told_offline"] = _told_offline
+        _QUEUE_ALERT["offline_pending"] = _pending
+        _held = bool(_told_offline) or _pending
         who = await _nobody_online(stats) if (_cooled or _grew or _held) else None
         nobody = who is True
-        if _held and nobody and set(_tunnels) <= set(_told_offline):
-            _QUEUE_ALERT["told_offline"] = _told_offline
+        if nobody and _told_offline and not _pending:
             QUEUE_ALERT_HEALTH["offline_held"] += 1
             return {"state": "suppressed", "waiting": waiting, "nobody_online": True}
         # The hold alone says it again only when someone is KNOWN to be online (or a tunnel was not said). Who is
         # online not known: the cooldown and the growth decide, and the hold stays for the minute it is known.
         if not (_cooled or _grew or (_held and who is not None)):
-            if _told_offline:
-                # Here too a recovered tunnel leaves the hold. Not when that would empty it: the hold is then
-                # what lets the tunnel that took its place be said the minute it is known who is online.
-                _QUEUE_ALERT["told_offline"] = _told_offline
             return {"state": "suppressed", "waiting": waiting}
         sent = False
         people: tuple = ()
@@ -1312,6 +1317,7 @@ async def run_queue_stall_alert() -> dict:
         _everybody = found is not None and set(meant) <= set(people)
         _QUEUE_ALERT["told_offline"] = (
             tuple(_tunnels) if (nobody and _everybody) else ())
+        _QUEUE_ALERT["offline_pending"] = False
         _QUEUE_ALERT["last_sent_at"] = now
         _QUEUE_ALERT["last_count"] = waiting
         _QUEUE_ALERT["active"] = True
