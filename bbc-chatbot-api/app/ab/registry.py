@@ -191,6 +191,14 @@ EXPERIMENTS: tuple[Experiment, ...] = (
                     "247 a side, about 5 weeks at ~100 eligible a week; +5 points would need about 18.",
     ),
     Experiment(
+        "row_same_page", VISITOR, ("off", "on"), TEST, _two_arms("ROW_SAME_PAGE_PERCENT", 0),
+        question="A phone visit whose card showed, then the quote form refused for the contact alone on that same "
+                 "page: does the row beside the form bring more requests with a valid contact?",
+        metric=CONTACT,
+        plan_source="Owner's plan of 21 Dec 2026, S1. About 110 such phone visits a week on 14-20 Dec (PostHog). No "
+                    "base rate measured for them yet: counts are shown, never a verdict, until one is filled in here.",
+    ),
+    Experiment(
         "after_contact_next_detail", CONVERSATION, ("same", "next"), TEST,
         _two_arms("AFTER_CONTACT_NEXT_DETAIL_PERCENT", 50),
         question="Right after the contact, asking the first missing detail: do more clients leave a new detail "

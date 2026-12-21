@@ -16,6 +16,7 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { alexAt, alexCard, alexShown, noteSide } from './agentTest'
 import { noteFormLeftArm } from './formLeftTest'
 import { noteAdsRecoveryArm } from './adsRecoveryTest'
+import { noteRowSamePage } from './rowSamePage'
 import { noteProactiveArm } from './proactiveArm'
 import { apiFetch, ensureVisitorId, getVisitorId } from './api'
 import {
@@ -143,6 +144,8 @@ export async function askConfig(apiUrl: string): Promise<LiveConfig> {
   if (res.ok && ensureVisitorId() === visitorId) noteAdsRecoveryArm(cfg.ads_recovery, visitorId)
   // The proactive chat's side, kept the same way (proactiveArm.ts): an answer without one means everyone gets cards.
   // The session is tagged with it at once (posthog.ts), so the site's own events carry it before the widget's next one.
+  // Whether the row's second chance on the card's own page runs (rowSamePage.ts): an answer without an arm means off.
+  if (res.ok) noteRowSamePage(cfg.row_same_page)
   if (res.ok && ensureVisitorId() === visitorId) {
     noteProactiveArm(cfg.proactive_chat, visitorId)
     posthog.tagVisit()

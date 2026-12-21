@@ -264,5 +264,5 @@ test('an offer request with gen 3 scores names the visit\'s session; one without
       assert.equal(withSession(body, now), body)
     })
   }
-  assert.match(src('api.ts'), /body: JSON\.stringify\(withSession\(body\)\),/)
+  assert.match(src('api.ts'), /body: JSON\.stringify\(withCardPage\(withSession\(body\)\)\),/)
 })

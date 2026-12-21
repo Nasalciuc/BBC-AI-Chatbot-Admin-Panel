@@ -358,7 +358,11 @@ async def chat_live(payload: LivePassRequest, request: Request):
     # The proactive chat's own side ("proactive" or "control"), while some visitors get no card (proactive.visit_arm):
     # on every answer, as the two above, so the whole visit's events carry it. Nothing while everyone gets cards.
     _pc = proactive.visit_arm(payload.visitor_id)
-    arms = {**form_left, **({"ads_recovery": _ar} if _ar else {}), **({"proactive_chat": _pc} if _pc else {})}
+    # The row on the card's own page (proactive.row_same_page_arm): this visitor's arm while that test runs, as the ones
+    # above. Nothing while it is off, and the widget then never starts its watch again after a card.
+    _rs = proactive.row_same_page_arm(payload.visitor_id)
+    arms = {**form_left, **({"ads_recovery": _ar} if _ar else {}), **({"proactive_chat": _pc} if _pc else {}),
+            **({"row_same_page": _rs} if _rs else {})}
     if side == agent_first_test.ALEX and not visit_registry.registry_enabled():
         return JSONResponse({"enabled": False, "test": side, **arms}, headers={"Cache-Control": "no-store"})
     # The address as the rate limiter reads it (X-Forwarded-For, then the peer): a cf-connecting-ip header is the
@@ -411,6 +415,9 @@ class ProactiveOfferRequest(BaseModel):
     # The recovery test (proactive.ads_recovery_arm): the row asked for in place of an Ads panel the visitor left
     # untouched, answered by the test's arms. Anything but that word is dropped, never a 422.
     recovery: Optional[Literal["ads_panel"]] = None
+    # The row asked for on the page that showed the visit's card (proactive.row_same_page_arm; bbc-widget
+    # rowSamePage.ts), answered by that test's arms. Anything but true is false.
+    same_page: bool = False
     # gen 3 plus Claude (app.services.proactive_decider, owner 19 Dec 2026): the visit as the widget saw it when the
     # moment came (triggers.ts decisionProps, the source, the quote form), the visit's gen 3 scores ({"scores":
     # {"15": 0.21, ...}, "version": ...}) and, at a gen3 moment, the card that fits the visit. Kept to known words and
@@ -494,7 +501,7 @@ class ProactiveOfferRequest(BaseModel):
     def _trip_or_none(cls, v):
         return v if isinstance(v, (dict, TripContext)) else None
 
-    @field_validator("opens_field", "send_label", mode="before")
+    @field_validator("opens_field", "send_label", "same_page", mode="before")
     @classmethod
     def _true_or_false(cls, v):
         return v is True
@@ -579,8 +586,9 @@ async def proactive_offer(
     decider_mode = decider.mode()
     decision = None
     # The moments the decider weighs are the ones whose cards are counted per value cell (proactive_value). Not test 1,
-    # the rows, the recovery or the note.
-    weighed = payload.trigger in decider.DECIDED_TRIGGERS and not payload.after_card and payload.recovery is None
+    # the rows, the recovery, the row on the card's own page or the note.
+    weighed = (payload.trigger in decider.DECIDED_TRIGGERS and not payload.after_card and payload.recovery is None
+               and not payload.same_page)
     # While the decider is off nothing of it runs: no cell, no count, no plan. The route answers as before it existed.
     _cell = decider.value_cell(payload.trigger, payload.visit) if weighed and decider_mode != "off" else None
     # C4: the early side asks whether it still runs (a count, read where every process sees it). Read before anything
@@ -736,7 +744,7 @@ async def proactive_offer(
         lang=payload.lang, device=payload.device, place=payload.place, c4=payload.c4,
         c4_open=_c4_open, team_online=_team_online, opens_field=payload.opens_field,
         after_card=payload.after_card, agent_online=_agent_online, how=(payload.left or {}).get("how"),
-        send_label=payload.send_label, recovery=payload.recovery,
+        send_label=payload.send_label, recovery=payload.recovery, same_page=payload.same_page,
     )
     if out.get("show") and trigger == "kayak" and payload.c4 and not is_gen3:
         # (a gen3 moment's Kayak card is Claude's, not the C4 test's, and its answer has no time left for the count)

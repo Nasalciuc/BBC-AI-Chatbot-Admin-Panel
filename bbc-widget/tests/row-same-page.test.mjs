@@ -1,0 +1,116 @@
+// The row's second chance on the card's own page (src/rowSamePage.ts; owner's plan of 21 Dec 2026, S1).
+// Run: npm test (node --experimental-strip-types).
+//
+// Pins: off at merge (the server names no arm), nothing here runs and the page that showed a card asks no other
+// moment, as before; while the test runs, a phone card that was the visit's first moment starts the watch again once,
+// for the row alone; that watch's ask says it is the card's own page, and only that ask does; the "off" arm's "no"
+// gives the row's chance back, so the next page may still bring the row as today.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+const { ROW_SAME_PAGE_OFF_ARM, noteRowSamePage, rowSamePageRunning, opensRowOnPage, resetRowSamePageForTests } =
+  await import('../src/rowSamePage.ts')
+const { withCardPage, noteCardPage, resetCardPageForTests } = await import('../src/api.ts')
+const { readConfig } = await import('../src/liveRead.ts')
+
+const src = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8')
+const hook = src('proactive.ts')
+
+// A phone's Kayak card, shown by the page's first run, with the test running.
+const CARD = {
+  running: true, surface: 'card', trigger: 'kayak', row: false, afterCard: false,
+  rowOnly: false, formOnly: false, adsRecovery: false, already: false,
+}
+
+test('the test runs only while the server names an arm; an answer without one switches it off', () => {
+  resetRowSamePageForTests()
+  assert.equal(rowSamePageRunning(), false)
+  for (const arm of ['on', 'off']) {
+    noteRowSamePage(arm)
+    assert.equal(rowSamePageRunning(), true, arm)
+  }
+  for (const none of [undefined, null, '', 'yes', true, 1, 'ON', {}]) {
+    noteRowSamePage('on')
+    noteRowSamePage(none)
+    assert.equal(rowSamePageRunning(), false, String(none))
+  }
+  // The server's word, read from POST /chat/live: two arms, anything else no arm; it rides on "off" and "later" too.
+  assert.equal(readConfig({ enabled: false, row_same_page: 'on' }).row_same_page, 'on')
+  assert.equal(readConfig({ later: true, row_same_page: 'off' }).row_same_page, 'off')
+  for (const bad of ['yes', true, 1, null]) {
+    assert.equal('row_same_page' in readConfig({ enabled: false, row_same_page: bad }), false)
+  }
+  assert.equal('row_same_page' in readConfig({ enabled: false }), false)
+  // live.ts says it at every answer, also one that names no arm (the test switched off meanwhile).
+  assert.match(src('live.ts'), /if \(res\.ok\) noteRowSamePage\(cfg\.row_same_page\)/)
+  resetRowSamePageForTests()
+})
+
+test('a phone card that was the visit\'s first moment opens the row on its own page, once', () => {
+  assert.equal(opensRowOnPage(CARD), true)
+  for (const trigger of ['ads', 'social', 'reader', 'gen3', 'exit']) {
+    assert.equal(opensRowOnPage({ ...CARD, trigger }), true, trigger)
+  }
+  // The branches not taken.
+  const not = {
+    'the test is off': { running: false },
+    'this page already started that watch': { already: true },
+    'the card was the row itself': { row: true, surface: 'row' },
+    'the computer\'s panel (the chat itself; its row is the recovery test\'s)': { surface: 'panel' },
+    'the quote form\'s own card: it already answered the refusal': { trigger: 'quote' },
+    'test 1\'s card': { trigger: 'form_left' },
+    'the note': { trigger: 'note' },
+    'test 1\'s row after a card': { afterCard: true },
+    'the run was already the row\'s own': { rowOnly: true },
+    'test 1\'s form-only round': { formOnly: true },
+    'the recovery test\'s run': { adsRecovery: true },
+  }
+  for (const [why, change] of Object.entries(not)) {
+    assert.equal(opensRowOnPage({ ...CARD, ...change }), false, why)
+  }
+})
+
+test('only the row\'s ask on the card\'s own page says so; every other request goes out as it is', () => {
+  resetCardPageForTests()
+  const row = { trigger: 'quote', place: 'form', visitor_id: 'v-1' }
+  // Before a card showed on this page (and on every page while the test is off): nothing is added.
+  assert.equal(withCardPage(row), row)
+  noteCardPage()
+  assert.deepEqual(withCardPage(row), { ...row, same_page: true })
+  // Not the quote card over the page (no form to stand beside), not test 1's row, not the recovery's, no other moment.
+  for (const other of [
+    { trigger: 'quote' },
+    { trigger: 'quote', place: 'form', after_card: true },
+    { trigger: 'quote', place: 'form', recovery: 'ads_panel' },
+    { trigger: 'kayak', place: 'form' },
+    { trigger: 'form_left', place: 'form' },
+    { trigger: 'gen3' },
+  ]) {
+    assert.equal(withCardPage(other), other, JSON.stringify(other))
+  }
+  resetCardPageForTests()
+  assert.equal(withCardPage(row), row)
+})
+
+test('wired: the watch starts again after the card, and the off arm keeps its chance for the next page', () => {
+  const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
+  // Decided where the card is marked shown, after the visit's moment is 'shown' (the new run reads it: rowAgainOpen).
+  assert.match(ask, /if \(row\) ssSet\(ROW_AGAIN_KEY, 'used'\)\n\s+if \(opensRowOnPage\(\{\n\s+running: rowSamePageRunning\(\), surface, trigger, row, afterCard, rowOnly, formOnly, adsRecovery,\n\s+already: samePageRef\.current,\n\s+\}\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+samePageRef\.current = true\n\s+noteCardPage\(\)\n\s+setRowWatch\(n => n \+ 1\)\n\s+\}/)
+  // The run starts again because `rowWatch` is one of its dependencies; nothing else changes it.
+  assert.match(hook, /\}, \[allowed, rowAgain, step, apiUrl, recoveryOpen, embedded, rowWatch\]\)/)
+  assert.equal(hook.split('setRowWatch(').length - 1, 1)
+  // The new run decides at its start what it watches for, as a new page's does: nothing of that is new.
+  assert.match(hook, /const rowChance = rowAgain && rowAgainNow\(\)/)
+  assert.match(hook, /const rowOnly = rowChance && !formOnly/)
+  // The off arm: a "no" by that name gives the chance back (the generic "no" below it would keep it used), and the
+  // branch stands before the line that drops every other "no".
+  const off = ask.indexOf('res.arm === ROW_SAME_PAGE_OFF_ARM')
+  const dropped = ask.indexOf('if (disposed || !res || !res.show || !res.message || passed) {')
+  assert.ok(off > 0 && dropped > off)
+  assert.match(ask, /if \(!disposed && !passed && res && !res\.show && res\.arm === ROW_SAME_PAGE_OFF_ARM\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
+  assert.equal(ROW_SAME_PAGE_OFF_ARM, 'row_same_page_off')
+  // The request is told apart in api.ts, on its way out: the hook's own request is as it was.
+  assert.doesNotMatch(hook, /same_page/)
+  assert.match(src('api.ts'), /body: JSON\.stringify\(withCardPage\(withSession\(body\)\)\),/)
+})

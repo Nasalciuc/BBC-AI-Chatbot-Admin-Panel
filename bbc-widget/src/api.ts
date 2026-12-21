@@ -231,6 +231,30 @@ export function offerMeasures(t: OfferTiming | undefined): { offer_ms?: number; 
  * writes nothing). No answer within `timeoutMs`, an error or a reply of the wrong shape: null, and
  * nothing is shown. `onTiming` hears how it went, once, whatever the outcome.
  */
+// This page showed the visit's card and its watch started again for the row alone (rowSamePage.ts, proactive.ts).
+let cardPage = false
+
+/** The page that showed the visit's card now watches for the row beside a refused form (rowSamePage.ts). */
+export function noteCardPage(): void {
+  cardPage = true
+}
+
+export function resetCardPageForTests(): void {
+  cardPage = false
+}
+
+/** The offer request saying it is asked on the page that showed the visit's card (`same_page`), so the server answers
+ *  it by that test's arms: only the quote moment's ask for the row beside the form, and never test 1's row
+ *  (`after_card`) nor the recovery's (`recovery`), which have arms of their own. Any other request goes out as it is.
+ *  Said here and not where the request is built: after that page's watch started again, the quote moment's ask for
+ *  the row is the row's second chance and nothing else (proactive.ts `rowOnly`). */
+export function withCardPage<T extends { trigger?: unknown; place?: unknown; after_card?: unknown; recovery?: unknown }>(
+  body: T,
+): T & { same_page?: boolean } {
+  if (!cardPage || body.trigger !== 'quote' || body.place !== 'form' || body.after_card || body.recovery) return body
+  return { ...body, same_page: true }
+}
+
 /** Where the site leaves gen 3's scores of the visit, with the visit's PostHog session (gen3.ts GEN3_KEY, the same
  *  key; this file takes no imports that run, so the tests load it in node), and how long a share says anything about
  *  now (gen3.ts GEN3_FRESH_MS, GEN3_AHEAD_MS). */
@@ -299,7 +323,7 @@ export async function fetchProactiveOffer(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       // With the visit's PostHog session when the request carries gen 3's scores (gen3.ts withSession).
-      body: JSON.stringify(withSession(body)),
+      body: JSON.stringify(withCardPage(withSession(body))),
       signal: ctrl?.signal,
     })
     if (!res.ok) return done('http', null)

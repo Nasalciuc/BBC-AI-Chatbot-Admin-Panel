@@ -142,6 +142,8 @@ PROACTIVE_HEALTH: dict = {
     # The recovery test (ads_recovery, below): the rows asked for in place of an untouched Ads panel; the "off" arm's
     # (counted, not shown); the rows given to the "on" arm.
     "ads_recovery_offers": 0, "ads_recovery_off": 0, "ads_recovery_shown": 0,
+    # The row on the card's own page (row_same_page, below): its asks; the "off" arm's counted "no"; the rows shown.
+    "row_same_page_offers": 0, "row_same_page_off": 0, "row_same_page_shown": 0,
     # The page's place a client took with the card, put on the lead as it leaves for the CRM (places_taken): written;
     # not written (the lead refused the write, or the page trip could not be marked); the messages after the question
     # could not be read (nothing written then).
@@ -403,6 +405,71 @@ def _ads_recovery_offer(
     if lang:
         out["lang"] = lang
     return out
+
+
+# --- the row on the card's own page ----------------------------------------
+#
+# The owner's plan of 21 Dec 2026, S1. A visit has one moment, and the page that showed its card asks no other. A
+# phone visitor who got the Kayak or the Ads card and was then refused by the site's quote form for the contact
+# alone, on that same page, got no row beside the form: the row's second chance came only with the next page. On
+# 14-20 Dec about 110 phone visits a week ended there (PostHog: a card shown or put aside, `quote_form_invalid` for
+# the contact fields, no row), while the row, where it came, brought a contact from 21 of the 169 who saw it.
+#
+# While ROW_SAME_PAGE_PERCENT (app_settings.flags, 0 at merge) is above 0, POST /chat/live names this visitor's arm
+# and the widget starts its watch again once a phone card showed (bbc-widget rowSamePage.ts); that watch asks for the
+# row alone and says it is the card's own page (`same_page`). Both arms ask, at the same refusal: "on" gets the row
+# the quote moment gives today, "off" a counted "no" (the widget gives its chance back, so the next page may still
+# bring the row, as before the test). Exposed where the arms part: an ask the row would have answered. At 0,
+# /chat/live names no arm and the widget never asks: nothing changes for anyone.
+ROW_SAME_PAGE_EXPERIMENT = "row_same_page"
+ROW_SAME_PAGE_ON = "row_same_page_on"
+ROW_SAME_PAGE_OFF = "row_same_page_off"
+# No arm to name (the test switched off after a widget started its watch, or no visitor id): no row on that page.
+ROW_SAME_PAGE_NONE = "row_same_page_none"
+
+
+def row_same_page_percent() -> int:
+    """How many of a hundred visitors are on the "on" arm (ROW_SAME_PAGE_PERCENT; 0: the test is off). A value that
+    is no number reads as off, and is said."""
+    from app.flags import flag
+    try:
+        return max(0, min(100, int(flag("ROW_SAME_PAGE_PERCENT", 0) or 0)))
+    except (TypeError, ValueError) as e:
+        logger.warning(f"[proactive] ROW_SAME_PAGE_PERCENT is no number ({type(e).__name__}: {e}): the test is off")
+        return 0
+
+
+def row_same_page_arm(visitor_id: Optional[str]) -> Optional[str]:
+    """"on" or "off" for this visitor while the test runs; None while it is off, while the proactive chat is off, or
+    with no visitor id."""
+    from app.experiments import in_arm
+
+    percent = row_same_page_percent()
+    if not visitor_id or percent <= 0 or not enabled():
+        return None
+    return "on" if in_arm(ROW_SAME_PAGE_EXPERIMENT, visitor_id, percent) else "off"
+
+
+def _row_same_page_offer(visitor_id: Optional[str], trigger: str, trip: Optional[TripContext],
+                         site: Optional[str], **asked) -> dict:
+    """The answer to the row asked for on the page that showed the visit's card: the quote moment's own answer for
+    the "on" arm, a counted "no" for the "off" arm. An answer that is not the row (the control side, the quote moment
+    off, no form to stand beside) is the same for both arms and is given as it is: the arms do not part there."""
+    PROACTIVE_HEALTH["row_same_page_offers"] += 1
+    arm = row_same_page_arm(visitor_id)
+    if arm is None:
+        return _no(trigger, ROW_SAME_PAGE_NONE, reason="no_visitor_id" if not visitor_id else "test_off")
+    out = offer(visitor_id, trigger, trip, site, **asked)
+    if not (out.get("show") and out.get("variant") == ROW):
+        return {**out, "row_same_page": arm}
+    _exposed(ROW_SAME_PAGE_EXPERIMENT, visitor_id, arm, site, trigger)
+    if arm == "off":
+        # offer() counted a row shown: this one is not.
+        PROACTIVE_HEALTH["shown"] -= 1
+        PROACTIVE_HEALTH["row_same_page_off"] += 1
+        return _no(trigger, ROW_SAME_PAGE_OFF, row_same_page=arm)
+    PROACTIVE_HEALTH["row_same_page_shown"] += 1
+    return {**out, "arm": ROW_SAME_PAGE_ON, "row_same_page": arm}
 
 
 # --- the words ------------------------------------------------------------
@@ -1021,7 +1088,7 @@ def offer(
     refused: Optional[list[str]] = None, lang: Optional[str] = None, device: Optional[str] = None,
     place: Optional[str] = None, c4: Optional[str] = None, c4_open: bool = True, team_online: bool = False,
     opens_field: bool = False, after_card: bool = False, agent_online: bool = False, how: Optional[str] = None,
-    send_label: bool = False, recovery: Optional[str] = None,
+    send_label: bool = False, recovery: Optional[str] = None, same_page: bool = False,
 ) -> dict:
     """Should this visitor see the card now, and what does it say.
 
@@ -1055,9 +1122,20 @@ def offer(
 
     `recovery="ads_panel"` on the quote moment: the row asked for in place of an untouched Ads panel (the recovery
     test): _ads_recovery_offer, by its own arms. On any other moment the word says nothing.
+
+    `same_page` on the quote moment's ask for the row beside the form: asked on the page that showed the visit's card
+    (the row_same_page test): _row_same_page_offer, by its own arms. Test 1's row and the recovery's have arms of
+    their own and are never answered by this one; on any other ask the word says nothing.
     """
     from app.services import card_words, contact_field_test
 
+    if (same_page and trigger == "quote" and place == "form" and not after_card and recovery != ADS_RECOVERY):
+        # Its own answer is this function's, asked again without the word (counted there).
+        return _row_same_page_offer(
+            visitor_id, trigger, trip, site, refused=refused, lang=lang, device=device, place=place, c4=c4,
+            c4_open=c4_open, team_online=team_online, opens_field=opens_field, agent_online=agent_online, how=how,
+            send_label=send_label,
+        )
     PROACTIVE_HEALTH["offers"] += 1
     if recovery == ADS_RECOVERY and trigger == "quote":
         return _ads_recovery_offer(visitor_id, trigger, trip, site, lang, place)

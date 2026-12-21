@@ -22,9 +22,10 @@
  * form we recognise (the site's HTML changed: the quote moment would otherwise die silently).
  */
 import { useEffect, useRef, useState } from 'preact/hooks'
+import { ROW_SAME_PAGE_OFF_ARM, opensRowOnPage, rowSamePageRunning } from './rowSamePage'
 import { alexWaitLeftMs, holdAlex, noteAlexAnswer, noteAlexShown, noteSide } from './agentTest'
 import {
-  ensureVisitorId, fetchProactiveOffer, getVisitorId, offerMeasures, type ContactTestSide, type DeciderWord,
+  ensureVisitorId, fetchProactiveOffer, getVisitorId, noteCardPage, offerMeasures, type ContactTestSide, type DeciderWord,
   type OfferConfirm, type OfferTiming, type YesStepSide,
 } from './api'
 import { rowField, type ChannelKind, type ChatButton, type RowField } from './channel'
@@ -539,6 +540,10 @@ export function useProactive({
   useEffect(() => { if (step !== 'chat') setPanelChat(null) }, [step])
   const [quiet, setQuiet] = useState(() => quoteSentInVisit() || ssGet(DONE_KEY) === 'shown')
   const [rowForm, setRowForm] = useState<HTMLFormElement | null>(null)
+  // The row's second chance on the card's own page (rowSamePage.ts): once a phone card showed, the watch below starts
+  // again as a new page's would (`rowWatch` is one of its dependencies), and asks for the row alone, saying so.
+  const [rowWatch, setRowWatch] = useState(0)
+  const samePageRef = useRef(false)
   // The form the row stands beside now, for the watch below (it starts again when the Ads panel makes room for the row).
   const rowFormRef = useRef<HTMLFormElement | null>(null)
   rowFormRef.current = rowForm
@@ -1331,6 +1336,13 @@ export function useProactive({
         release()
         return
       }
+      if (!disposed && !passed && res && !res.show && res.arm === ROW_SAME_PAGE_OFF_ARM) {
+        // The "off" arm of the row on the card's own page: asked and counted by the server, never shown. Its second
+        // chance goes back, so the next page may still bring the row, as before the test; this run asks no more.
+        giveBack()
+        release()
+        return
+      }
       if (recoveryOff && !disposed && !passed) {
         // The recovery test's "off" arm: asked and counted (proactive_eligible above), never shown. The panel stays and
         // the row's second chance goes back, as before the test (the comparison rests on it); the visit asks no more.
@@ -1430,6 +1442,15 @@ export function useProactive({
         if (!done || done === 'asked') ssSet(DONE_KEY, 'shown')
       } else if (!rowOnly) ssSet(DONE_KEY, 'shown')
       if (row) ssSet(ROW_AGAIN_KEY, 'used')
+      if (opensRowOnPage({
+        running: rowSamePageRunning(), surface, trigger, row, afterCard, rowOnly, formOnly, adsRecovery,
+        already: samePageRef.current,
+      })) {
+        // This page's watch has asked its one moment (`fired`): a new one starts, for the row alone (rowSamePage.ts).
+        samePageRef.current = true
+        noteCardPage()
+        setRowWatch(n => n + 1)
+      }
       ssSet(ATTENTION_KEY, '1')
       // A new opening on screen: its answer is measured too (the card's, earlier in the visit, may have been).
       engagedRef.current = false
@@ -1705,7 +1726,7 @@ export function useProactive({
       document.removeEventListener('visibilitychange', onVisibility)
       if (exitWatch) document.documentElement.removeEventListener('mouseleave', onLeave)
     }
-  }, [allowed, rowAgain, step, apiUrl, recoveryOpen, embedded])
+  }, [allowed, rowAgain, step, apiUrl, recoveryOpen, embedded, rowWatch])
 
   return {
     offer,

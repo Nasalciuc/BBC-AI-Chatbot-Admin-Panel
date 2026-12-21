@@ -776,8 +776,9 @@ test('the second chance is wired: its own reservation, given back as the first i
   // an Ads panel that can no longer be retired, the recovery test's off arm (ads-recovery.test.mjs), an answer a
   // prompt of the site held (promptClock.ts, prompt-clock.test.mjs), and gen 3 plus Claude's four: a wait and a never
   // at a card's own moment, a moment a never said beside it switched off while its answer was on the way, and a gen3
-  // card a prompt, a popup or the run's end dropped after it took the visit's moment (gen3-chat.test.mjs).
-  assert.equal(ask.split('giveBack()').length - 1, 16)
+  // card a prompt, a popup or the run's end dropped after it took the visit's moment (gen3-chat.test.mjs); and the
+  // off arm of the row on the card's own page (row-same-page.test.mjs).
+  assert.equal(ask.split('giveBack()').length - 1, 17)
   assert.doesNotMatch(ask, /ssSet\(DONE_KEY, ''\)/)
   // Only the row may come of it: any other answer gives the chance back.
   assert.match(ask, /if \(\(res\.variant === 'row' \|\| \(rowOnly && trigger !== 'form_left'\)\) && !row\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
@@ -794,7 +795,8 @@ test('the second chance is wired: its own reservation, given back as the first i
   const stopFor = hook.slice(hook.indexOf("const stopFor = (stop: 'sent' | 'contact') => {"))
   assert.match(stopFor, /const again = ssGet\(ROW_AGAIN_KEY\)\n\s+if \(!again \|\| again === 'asked'\) ssSet\(ROW_AGAIN_KEY, stop\)/)
   // `recoveryOpen`: an untouched Ads panel in a visit of the recovery test (ads-recovery.test.mjs); never in any other.
-  assert.match(hook, /\}, \[allowed, rowAgain, step, apiUrl, recoveryOpen, embedded\]\)/)
+  // `rowWatch`: once a phone card showed, the run starts again for the row alone (row-same-page.test.mjs).
+  assert.match(hook, /\}, \[allowed, rowAgain, step, apiUrl, recoveryOpen, embedded, rowWatch\]\)/)
 })
 
 test('a contact left in the chat closes the second chance; one the server asked for again is no contact', () => {
