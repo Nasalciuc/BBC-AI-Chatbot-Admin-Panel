@@ -7317,6 +7317,71 @@ async def get_queue_for_operator(
     return out
 
 
+# A chat that has waited this long with nobody on it is the queue alert's (app.api.cron.QUEUE_ALERT_AFTER_SECONDS
+# reads this one number).
+QUEUE_STALLED_AFTER_SECONDS = 120
+
+
+def _stalled_by_tunnel(rows: list, now) -> dict:
+    """{"sales": 2, "support": 1}: the waiting chats past QUEUE_STALLED_AFTER_SECONDS, per tunnel. A row with no
+    tunnel is a sales chat (the column's default); a queued_at that is no time is left out."""
+    from datetime import datetime, timezone
+
+    out: dict = {}
+    for row in rows:
+        try:
+            at = datetime.fromisoformat(str(row.get("queued_at")).replace("Z", "+00:00"))
+        except (ValueError, TypeError):  # noqa: silent — a malformed timestamp: waiting_now still counts the row
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        if (now - at).total_seconds() >= QUEUE_STALLED_AFTER_SECONDS:
+            tunnel = str(row.get("tunnel") or "sales")
+            out[tunnel] = out.get(tunnel, 0) + 1
+    return out
+
+
+async def get_queue_alert_recipients() -> Optional[list]:
+    """The active people who asked to be told when the line stalls (users.queue_alerts, 060), as
+    [{"email", "tunnel_scope"}]. [] when nobody did. None when they could not be read (the column missing included):
+    the caller then tells super@ alone, and counts it."""
+    try:
+        db_client = get_client()
+        res = await _run_sync(
+            lambda: db_client.table("users")
+            .select("email, tunnel_scope")
+            .eq("queue_alerts", True)
+            .eq("is_active", True)
+            .limit(50)
+            .execute()
+        )
+        return [r for r in (res.data or []) if (r.get("email") or "").strip()]
+    except Exception as e:
+        logger.warning(f"get_queue_alert_recipients error: {type(e).__name__}: {e}")
+        return None
+
+
+async def get_queue_alert_flags(user_ids: list) -> Optional[dict]:
+    """{user id: True} for the people of this list with users.queue_alerts on (060), for the switch in Users &
+    access. None when it cannot be told: the column is not there yet (060 not applied; said once at INFO, the page
+    then shows no switch) or the read failed (WARNING)."""
+    ids = [i for i in (user_ids or []) if i]
+    if not ids:
+        return {}
+    try:
+        db_client = get_client()
+        res = await _run_sync(
+            lambda: db_client.table("users").select("id").in_("id", ids).eq("queue_alerts", True).execute()
+        )
+        return {r["id"]: True for r in (res.data or [])}
+    except Exception as e:
+        if _is_missing_column_error(e):
+            logger.info("get_queue_alert_flags: users.queue_alerts is not there yet (migration 060 not applied)")
+        else:
+            logger.warning(f"get_queue_alert_flags error: {type(e).__name__}: {e}")
+        return None
+
+
 async def get_queue_stats() -> dict:
     """Numbers for /health.queue: how long are clients waiting, and how fast are
     they picked up.
@@ -7329,6 +7394,8 @@ async def get_queue_stats() -> dict:
     out = {
         "waiting_now": 0,
         "oldest_seconds": 0,
+        # Per tunnel, the chats waiting past the queue alert's threshold: who is told by name depends on it (060).
+        "stalled_by_tunnel": {},
         "claimed_today": 0,
         "avg_time_to_claim_seconds": None,
     }
@@ -7339,7 +7406,7 @@ async def get_queue_stats() -> dict:
         db_client = get_client()
         res = await _run_sync(
             lambda: db_client.table("conversations")
-            .select("queued_at")
+            .select("queued_at, tunnel")
             .not_.is_("queued_at", "null")
             .is_("assigned_agent_id", "null")
             .in_("status", list(OPEN_STATUSES))
@@ -7349,6 +7416,7 @@ async def get_queue_stats() -> dict:
         )
         rows = res.data or []
         out["waiting_now"] = len(rows)
+        out["stalled_by_tunnel"] = _stalled_by_tunnel(rows, datetime.now(timezone.utc))
         if rows:
             _oldest = str(rows[0].get("queued_at"))
             try:

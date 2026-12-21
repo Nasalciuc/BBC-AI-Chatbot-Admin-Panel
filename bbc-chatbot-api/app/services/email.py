@@ -312,8 +312,10 @@ def _minutes(seconds: int) -> str:
     return f"{m} min" if m < 60 else f"{m // 60} h {m % 60:02d} min"
 
 
-async def send_queue_alert_email(*, waiting: int = 0, oldest_seconds: int = 0, recovered: bool = False) -> bool:
-    """The queue's own e-mail to super@ (cron.run_queue_stall_alert): how many wait for a person and since
+async def send_queue_alert_email(*, waiting: int = 0, oldest_seconds: int = 0, recovered: bool = False,
+                                 also_to: tuple = ()) -> bool:
+    """The queue's own e-mail to super@ (cron.run_queue_stall_alert), with the people who asked for it by name
+    copied (also_to; users.queue_alerts, 060): how many wait for a person and since
     when, or that the line moves again. It names no chat and links to the chats list, where the queue is: it
     used to borrow the chat-waiting e-mail with "-" for a chat id, so its subject read "Chat (-) waiting" and
     its link opened a chat that doesn't exist (GET /api/conversations/- → 502, 20-21 Nov 2026).
@@ -344,7 +346,20 @@ async def send_queue_alert_email(*, waiting: int = 0, oldest_seconds: int = 0, r
         ),
         text_body=f"{lead}\n" + (f"{detail}\n" if detail else "") + f"\nOpen the chats: {link}",
         what="queue recovered email" if recovered else "queue stalled email",
+        cc=_copied(also_to),
     )
+
+
+def _copied(addresses) -> str | None:
+    """The Cc of an alert: each address once, never super@ itself (it is the To), at most 20 (Postmark takes 50
+    recipients in all). None when nobody is copied."""
+    to = (settings.super_alert_email or "").strip().lower()
+    seen: list[str] = []
+    for a in addresses or ():
+        a = (a or "").strip()
+        if a and "@" in a and a.lower() != to and a.lower() not in (s.lower() for s in seen):
+            seen.append(a)
+    return ", ".join(seen[:20]) or None
 
 
 async def send_ops_alert_email(subject: str, body: str, *, cc_super: bool = False) -> bool:

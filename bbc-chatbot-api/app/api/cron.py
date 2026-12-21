@@ -1092,13 +1092,32 @@ async def run_db_saturation_alert() -> dict:
 
 
 # Anti-spam state for the queue alert. Per-instance, like the other counters.
-_QUEUE_ALERT: dict = {"last_sent_at": None, "last_count": 0, "active": False}
+# "told": the people copied by name on the alert that is open (users.queue_alerts): its recovery goes to the same.
+_QUEUE_ALERT: dict = {"last_sent_at": None, "last_count": 0, "active": False, "told": ()}
 # In /health (`queue_alert`), per instance: the e-mails that went and those that didn't. A stall nobody was told
 # about is one the waiting client discovers (rule 2).
 QUEUE_ALERT_HEALTH: dict[str, int] = {"alerts_sent": 0, "alerts_failed": 0, "recoveries_sent": 0,
-                                      "recoveries_failed": 0}
+                                      "recoveries_failed": 0,
+                                      # Alerts for which the people to copy could not be read: super@ alone was told.
+                                      "recipients_unread": 0,
+                                      # People copied by name on the alerts that went (one per person per alert).
+                                      "people_copied": 0}
 QUEUE_ALERT_COOLDOWN_MINUTES = 15
-QUEUE_ALERT_AFTER_SECONDS = 120
+QUEUE_ALERT_AFTER_SECONDS = db.QUEUE_STALLED_AFTER_SECONDS
+
+
+async def _queue_alert_people(stats: dict) -> tuple:
+    """The addresses to copy on this alert: the people with users.queue_alerts on who see a tunnel in which a chat
+    has waited past the threshold ("all" sees every tunnel). () when nobody, and when they could not be read:
+    counted, and super@ is told all the same."""
+    people = await db.get_queue_alert_recipients()
+    if people is None:
+        QUEUE_ALERT_HEALTH["recipients_unread"] += 1
+        logger.warning("[queue-alert] the people to copy could not be read: super@ alone is told")
+        return ()
+    stalled = {t for t, n in (stats.get("stalled_by_tunnel") or {}).items() if n}
+    return tuple(p["email"].strip() for p in people
+                 if (p.get("tunnel_scope") or "sales") == "all" or (p.get("tunnel_scope") or "sales") in stalled)
 
 
 async def run_queue_stall_alert() -> dict:
@@ -1125,7 +1144,9 @@ async def run_queue_stall_alert() -> dict:
                 try:
                     # The queue's own e-mail: it names no chat and links to the chats list.
                     from app.services.email import send_queue_alert_email
-                    sent = await send_queue_alert_email(waiting=waiting, oldest_seconds=oldest, recovered=True)
+                    told = tuple(_QUEUE_ALERT.get("told") or ())
+                    sent = await send_queue_alert_email(waiting=waiting, oldest_seconds=oldest, recovered=True,
+                                                        **({"also_to": told} if told else {}))
                 except Exception as e:
                     logger.warning(f"[queue-alert] recovery email failed: {e}")
                 if not sent:
@@ -1135,6 +1156,7 @@ async def run_queue_stall_alert() -> dict:
                     return {"state": "recovered", "emailed": False}
                 _QUEUE_ALERT["active"] = False
                 _QUEUE_ALERT["last_count"] = 0
+                _QUEUE_ALERT["told"] = ()
                 QUEUE_ALERT_HEALTH["recoveries_sent"] += 1
                 return {"state": "recovered", "emailed": True}
             return {"state": "ok", "waiting": waiting}
@@ -1147,9 +1169,12 @@ async def run_queue_stall_alert() -> dict:
         if not (_cooled or _grew):
             return {"state": "suppressed", "waiting": waiting}
         sent = False
+        people: tuple = ()
         try:
             from app.services.email import send_queue_alert_email
-            sent = await send_queue_alert_email(waiting=waiting, oldest_seconds=oldest)
+            people = await _queue_alert_people(stats)
+            sent = await send_queue_alert_email(waiting=waiting, oldest_seconds=oldest,
+                                                **({"also_to": people} if people else {}))
         except Exception as e:
             logger.warning(f"[queue-alert] email failed: {e}")
         if not sent:
@@ -1158,6 +1183,9 @@ async def run_queue_stall_alert() -> dict:
             logger.warning(f"[queue-alert] {waiting} waiting, and the e-mail did not go")
             return {"state": "email_failed", "waiting": waiting}
         QUEUE_ALERT_HEALTH["alerts_sent"] += 1
+        QUEUE_ALERT_HEALTH["people_copied"] += len(people)
+        # Everybody told while this alert is open hears that it is over, also one told only at its first e-mail.
+        _QUEUE_ALERT["told"] = tuple(dict.fromkeys((*(_QUEUE_ALERT.get("told") or ()), *people)))
         _QUEUE_ALERT["last_sent_at"] = now
         _QUEUE_ALERT["last_count"] = waiting
         _QUEUE_ALERT["active"] = True

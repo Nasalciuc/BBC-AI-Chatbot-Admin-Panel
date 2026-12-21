@@ -19,14 +19,26 @@ from app.api import cron
 from app.api.cron import _QUEUE_ALERT, run_queue_stall_alert
 from app.services.routing import STICKY_HEALTH
 
+# The read itself, kept before the fixture below replaces it for every test.
+READ_THE_PEOPLE = cron.db.get_queue_alert_recipients
+
 
 def _reset():
-    _QUEUE_ALERT.update({"last_sent_at": None, "last_count": 0, "active": False})
+    _QUEUE_ALERT.update({"last_sent_at": None, "last_count": 0, "active": False, "told": ()})
 
 
-def _stats(waiting, oldest):
+def _stats(waiting, oldest, stalled=None):
     return AsyncMock(return_value={"waiting_now": waiting, "oldest_seconds": oldest,
+                                   "stalled_by_tunnel": stalled or {},
                                    "claimed_today": 0, "avg_time_to_claim_seconds": None})
+
+
+@pytest.fixture(autouse=True)
+def nobody_asked_for_the_alert_by_name(monkeypatch):
+    """users.queue_alerts (060) is on for nobody unless a test says who: the alert goes to super@ alone."""
+    people = AsyncMock(return_value=[])
+    monkeypatch.setattr(cron.db, "get_queue_alert_recipients", people)
+    return people
 
 
 # ══════════════════════════════════════════════════════════════
@@ -144,7 +156,8 @@ class TestStallAlert:
         assert after["state"] == "ok" and email.await_count == 3
         assert [k.kwargs for k in email.await_args_list[1:]] == [{"waiting": 0, "oldest_seconds": 0, "recovered": True}] * 2
         delta = {k: cron.QUEUE_ALERT_HEALTH[k] - before[k] for k in before}
-        assert delta == {"alerts_sent": 1, "alerts_failed": 0, "recoveries_sent": 1, "recoveries_failed": 1}
+        assert delta == {"alerts_sent": 1, "alerts_failed": 0, "recoveries_sent": 1, "recoveries_failed": 1,
+                         "recipients_unread": 0, "people_copied": 0}
 
     @pytest.mark.asyncio
     async def test_an_alert_that_did_not_go_is_counted(self):
@@ -297,3 +310,285 @@ def test_operator_load_is_a_signal_never_a_barrier():
     from app.services import routing as rt
 
     assert "get_operator_load" not in inspect.getsource(rt)
+
+
+# ══════════════════════════════════════════════════════════════
+# Who is told by name (users.queue_alerts, migration 060)
+# ══════════════════════════════════════════════════════════════
+
+MANAGER = {"email": "support.manager@example.org", "tunnel_scope": "all"}
+SUPPORT = {"email": "support.lead@example.org", "tunnel_scope": "support"}
+SALES = {"email": "sales.lead@example.org", "tunnel_scope": "sales"}
+
+
+class TestWhoIsToldByName:
+    @pytest.mark.asyncio
+    async def test_nobody_on_the_list_and_the_alert_is_sent_as_it_always_was(self):
+        _reset()
+        email = AsyncMock(return_value=True)
+        with patch.object(cron.db, "get_queue_stats", _stats(2, 200, {"sales": 2})), \
+             patch("app.services.email.send_queue_alert_email", email):
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+        assert email.await_args.kwargs == {"waiting": 2, "oldest_seconds": 200}
+        assert _QUEUE_ALERT["told"] == ()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stalled, copied", [
+        ({"support": 1}, (MANAGER["email"], SUPPORT["email"])),          # a support chat waits: not the sales lead
+        ({"sales": 3}, (MANAGER["email"], SALES["email"])),              # sales chats wait: not the support lead
+        ({"sales": 1, "support": 2}, (MANAGER["email"], SUPPORT["email"], SALES["email"])),
+        ({"support": 0, "sales": 1}, (MANAGER["email"], SALES["email"])),  # a tunnel with nobody past the threshold
+    ])
+    async def test_a_person_is_copied_when_a_chat_of_a_tunnel_they_see_has_waited(
+            self, nobody_asked_for_the_alert_by_name, stalled, copied):
+        _reset()
+        nobody_asked_for_the_alert_by_name.return_value = [MANAGER, SUPPORT, SALES]
+        before = cron.QUEUE_ALERT_HEALTH["people_copied"]
+        email = AsyncMock(return_value=True)
+        with patch.object(cron.db, "get_queue_stats", _stats(3, 200, stalled)), \
+             patch("app.services.email.send_queue_alert_email", email):
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+        assert email.await_args.kwargs == {"waiting": 3, "oldest_seconds": 200, "also_to": copied}
+        assert cron.QUEUE_ALERT_HEALTH["people_copied"] - before == len(copied)
+
+    @pytest.mark.asyncio
+    async def test_the_recovery_goes_to_the_people_the_alert_went_to(self, nobody_asked_for_the_alert_by_name):
+        _reset()
+        nobody_asked_for_the_alert_by_name.return_value = [MANAGER, SUPPORT, SALES]
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email):
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"support": 1})):
+                await run_queue_stall_alert()
+            nobody_asked_for_the_alert_by_name.return_value = []           # switched off meanwhile: still told
+            with patch.object(cron.db, "get_queue_stats", _stats(0, 0)):
+                assert await run_queue_stall_alert() == {"state": "recovered", "emailed": True}
+        assert email.await_args.kwargs == {"waiting": 0, "oldest_seconds": 0, "recovered": True,
+                                           "also_to": (MANAGER["email"], SUPPORT["email"])}
+        assert _QUEUE_ALERT["told"] == (), "the next alert starts with nobody told"
+
+    @pytest.mark.asyncio
+    async def test_someone_told_at_the_first_e_mail_of_an_alert_hears_it_is_over_after_a_second_one(
+            self, nobody_asked_for_the_alert_by_name):
+        _reset()
+        nobody_asked_for_the_alert_by_name.return_value = [SUPPORT, SALES]
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email):
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"support": 1})):
+                await run_queue_stall_alert()
+            with patch.object(cron.db, "get_queue_stats", _stats(3, 260, {"sales": 2})):   # it grew: a second e-mail
+                await run_queue_stall_alert()
+            with patch.object(cron.db, "get_queue_stats", _stats(0, 0)):
+                await run_queue_stall_alert()
+        assert [k.kwargs.get("also_to") for k in email.await_args_list] == [
+            (SUPPORT["email"],), (SALES["email"],), (SUPPORT["email"], SALES["email"])]
+
+    @pytest.mark.asyncio
+    async def test_people_who_could_not_be_read_do_not_hold_the_alert_back_and_are_counted(
+            self, nobody_asked_for_the_alert_by_name):
+        _reset()
+        nobody_asked_for_the_alert_by_name.return_value = None            # the read failed, or 060 is not applied
+        before = dict(cron.QUEUE_ALERT_HEALTH)
+        email = AsyncMock(return_value=True)
+        with patch.object(cron.db, "get_queue_stats", _stats(2, 200, {"support": 2})), \
+             patch("app.services.email.send_queue_alert_email", email):
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+        assert email.await_args.kwargs == {"waiting": 2, "oldest_seconds": 200}
+        delta = {k: cron.QUEUE_ALERT_HEALTH[k] - before[k] for k in before}
+        assert delta["recipients_unread"] == 1 and delta["alerts_sent"] == 1 and delta["people_copied"] == 0
+
+    @pytest.mark.asyncio
+    async def test_an_alert_that_did_not_go_copied_nobody(self, nobody_asked_for_the_alert_by_name):
+        _reset()
+        nobody_asked_for_the_alert_by_name.return_value = [MANAGER]
+        before = cron.QUEUE_ALERT_HEALTH["people_copied"]
+        with patch.object(cron.db, "get_queue_stats", _stats(2, 200, {"sales": 2})), \
+             patch("app.services.email.send_queue_alert_email", AsyncMock(return_value=False)):
+            assert (await run_queue_stall_alert())["state"] == "email_failed"
+        assert cron.QUEUE_ALERT_HEALTH["people_copied"] == before and _QUEUE_ALERT["told"] == ()
+
+    def test_the_alert_s_threshold_and_the_tunnel_count_s_are_one_number(self):
+        from app.db import supabase as sb
+
+        assert cron.QUEUE_ALERT_AFTER_SECONDS == sb.QUEUE_STALLED_AFTER_SECONDS == 120
+
+
+class TestTheCopiedAddresses:
+    @pytest.mark.asyncio
+    async def test_the_people_are_the_cc_of_the_e_mail_to_super(self):
+        from app.services import email as mail
+
+        send = AsyncMock(return_value=True)
+        with patch.object(mail, "_send_super_inbox_email", send), \
+             patch.object(mail.settings, "super_alert_email", "super@example.org"):
+            await mail.send_queue_alert_email(waiting=1, oldest_seconds=130,
+                                              also_to=("a@example.org", " b@example.org ", "A@example.org",
+                                                       "SUPER@example.org", "", "not an address"))
+            assert send.await_args.kwargs["cc"] == "a@example.org, b@example.org"
+            await mail.send_queue_alert_email(waiting=1, oldest_seconds=130)
+            assert send.await_args.kwargs["cc"] is None
+            await mail.send_queue_alert_email(recovered=True, also_to=("a@example.org",))
+            assert send.await_args.kwargs["cc"] == "a@example.org"
+
+    def test_no_more_than_twenty_people_are_copied(self):
+        from app.services import email as mail
+
+        cc = mail._copied(tuple(f"p{i}@example.org" for i in range(30)))
+        assert cc.count("@") == 20 and cc.startswith("p0@example.org, p1@") and cc.endswith("p19@example.org")
+
+
+class TestStalledByTunnel:
+    def test_only_the_chats_past_the_threshold_are_counted_each_in_its_tunnel(self):
+        from datetime import datetime, timedelta, timezone
+
+        from app.db import supabase as sb
+
+        now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+
+        def at(seconds):
+            return (now - timedelta(seconds=seconds)).isoformat()
+
+        rows = [{"queued_at": at(500), "tunnel": "support"}, {"queued_at": at(120), "tunnel": "support"},
+                {"queued_at": at(119), "tunnel": "support"}, {"queued_at": at(300), "tunnel": "sales"},
+                {"queued_at": at(300), "tunnel": None}, {"queued_at": at(300)},
+                {"queued_at": at(300).replace("+00:00", "Z"), "tunnel": "sales"},
+                {"queued_at": "yesterday", "tunnel": "support"}, {"queued_at": None, "tunnel": "support"},
+                {"queued_at": at(30), "tunnel": "sales"}]
+        assert sb._stalled_by_tunnel(rows, now) == {"support": 2, "sales": 4}
+        assert sb._stalled_by_tunnel([], now) == {}
+
+    def test_the_queue_read_asks_for_the_tunnel(self):
+        import inspect
+
+        from app.db import supabase as sb
+
+        src = inspect.getsource(sb.get_queue_stats)
+        assert '.select("queued_at, tunnel")' in src and "_stalled_by_tunnel(rows" in src
+
+
+class TestTheSwitchInUsersAndAccess:
+    def _user(self, role):
+        return {"id": "actor", "email": "owner@example.org", "role": role}
+
+    async def _patch(self, monkeypatch, body, existing, role="owner"):
+        from app.api import users
+        from app.models.admin import UserUpdate
+
+        update = AsyncMock(return_value={**existing, **body})
+        audit = AsyncMock()
+        monkeypatch.setattr(users.db, "get_user_by_id", AsyncMock(return_value=existing))
+        monkeypatch.setattr(users.db, "update_user", update)
+        monkeypatch.setattr(users.db, "log_audit", audit)
+        monkeypatch.setattr(users.db, "log_user_access_audit", AsyncMock(), raising=False)
+        result = await users.update_user("target", UserUpdate(**body), request=None, user=self._user(role))
+        return result, update, audit
+
+    @pytest.mark.asyncio
+    async def test_an_owner_switches_it_on_and_it_is_written_and_audited(self, monkeypatch):
+        existing = {"id": "target", "role": "supervisor", "tunnel_scope": "all", "queue_alerts": False}
+        _result, update, audit = await self._patch(monkeypatch, {"queue_alerts": True}, existing)
+        update.assert_awaited_once_with("target", {"queue_alerts": True})
+        assert audit.await_args.kwargs["action"] == "queue_alerts_toggle"
+        assert audit.await_args.kwargs["details"] == {"from": False, "to": True}
+
+    @pytest.mark.asyncio
+    async def test_setting_it_to_what_it_is_leaves_no_audit_row(self, monkeypatch):
+        existing = {"id": "target", "role": "supervisor", "tunnel_scope": "all", "queue_alerts": True}
+        _result, update, audit = await self._patch(monkeypatch, {"queue_alerts": True}, existing)
+        update.assert_awaited_once()
+        assert not any(c.kwargs.get("action") == "queue_alerts_toggle" for c in audit.await_args_list)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["supervisor", "sales", "support", "qa", "project_manager"])
+    async def test_nobody_but_owner_admin_and_dev_switches_it(self, monkeypatch, role):
+        from fastapi import HTTPException
+
+        existing = {"id": "target", "role": "support", "tunnel_scope": "support", "queue_alerts": False}
+        with pytest.raises(HTTPException) as refused:
+            await self._patch(monkeypatch, {"queue_alerts": True}, existing, role=role)
+        assert refused.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_before_migration_060_the_switch_says_so_instead_of_user_not_found(self, monkeypatch):
+        from fastapi import HTTPException
+
+        existing = {"id": "target", "role": "supervisor", "tunnel_scope": "all"}      # no such column yet
+        with pytest.raises(HTTPException) as refused:
+            await self._patch(monkeypatch, {"queue_alerts": True}, existing)
+        assert refused.value.status_code == 409 and "060" in refused.value.detail
+
+    @pytest.mark.asyncio
+    async def test_before_migration_060_every_other_change_still_goes(self, monkeypatch):
+        existing = {"id": "target", "role": "support", "tunnel_scope": "support", "name": "A"}
+        _result, update, _audit = await self._patch(monkeypatch, {"name": "B"}, existing)
+        update.assert_awaited_once_with("target", {"name": "B"})
+
+
+class TestTheListTellsThePanelWhoHasItOn:
+    async def _list(self, monkeypatch, flags, role="owner"):
+        from app.api import users
+
+        rows = [{"id": "u1", "role": "supervisor"}, {"id": "u2", "role": "support"}]
+        monkeypatch.setattr(users.db, "get_users", AsyncMock(return_value=([dict(r) for r in rows], 2)))
+        monkeypatch.setattr(users.db, "get_sign_in_facts", AsyncMock(return_value={}))
+        monkeypatch.setattr(users.db, "get_team_ids_for_pm", AsyncMock(return_value=[]), raising=False)
+        monkeypatch.setattr(users.db, "get_team_ids_for_supervisor", AsyncMock(return_value=[]), raising=False)
+        read = AsyncMock(return_value=flags)
+        monkeypatch.setattr(users.db, "get_queue_alert_flags", read)
+        out = await users.list_users(role=None, search=None, limit=100, offset=0, user={"id": "actor", "role": role})
+        return out["data"], read
+
+    @pytest.mark.asyncio
+    async def test_each_person_s_switch_is_in_the_list_an_owner_reads(self, monkeypatch):
+        data, read = await self._list(monkeypatch, {"u1": True})
+        assert [r["queue_alerts"] for r in data] == [True, False]
+        read.assert_awaited_once_with(["u1", "u2"])
+
+    @pytest.mark.asyncio
+    async def test_when_it_cannot_be_told_the_rows_carry_no_switch_at_all(self, monkeypatch):
+        data, _read = await self._list(monkeypatch, None)
+        assert all("queue_alerts" not in r for r in data), "no switch beats one that reads off for everybody"
+
+
+@pytest.mark.asyncio
+async def test_the_flags_read_tells_a_missing_column_from_a_failed_read(monkeypatch, caplog):
+    from app.db import supabase as sb
+
+    assert await sb.get_queue_alert_flags([]) == {} and await sb.get_queue_alert_flags([None, ""]) == {}
+
+    class NoSuchColumn(Exception):
+        code = "42703"
+
+    async def missing(*a, **kw):
+        raise NoSuchColumn("column users.queue_alerts does not exist")
+
+    async def down(*a, **kw):
+        raise ConnectionError("no route")
+
+    monkeypatch.setattr(sb, "get_client", lambda: None)
+    for boom, level in ((missing, "INFO"), (down, "WARNING")):
+        monkeypatch.setattr(sb, "_run_sync", boom)
+        caplog.clear()
+        with caplog.at_level("INFO", logger="app.db.supabase"):
+            assert await sb.get_queue_alert_flags(["u1"]) is None
+        assert [r.levelname for r in caplog.records] == [level]
+    monkeypatch.setattr(sb, "_run_sync", missing)
+    assert await READ_THE_PEOPLE() is None, "the alert then tells super@ alone"
+
+    class Rows:
+        data = [{"email": "a@example.org", "tunnel_scope": "all"}, {"email": " ", "tunnel_scope": "sales"},
+                {"email": None, "tunnel_scope": "sales"}]
+
+    async def rows(*a, **kw):
+        return Rows()
+
+    monkeypatch.setattr(sb, "_run_sync", rows)
+    assert await READ_THE_PEOPLE() == [{"email": "a@example.org", "tunnel_scope": "all"}]
+
+
+def test_migration_060_adds_the_column_off_for_everybody():
+    from pathlib import Path
+
+    sql = (Path(__file__).resolve().parent.parent / "migrations" / "060_users_queue_alerts.sql").read_text()
+    assert "ADD COLUMN IF NOT EXISTS queue_alerts boolean NOT NULL DEFAULT false" in sql
+    assert "APPLIED: nu" in sql and "lock_timeout" in sql and sql.count("BEGIN;") == sql.count("COMMIT;") == 1
+
