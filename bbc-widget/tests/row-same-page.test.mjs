@@ -137,9 +137,13 @@ test('wired: the watch starts again after the card, and the off arm keeps its ch
   const off = ask.indexOf('res.arm === ROW_SAME_PAGE_OFF_ARM')
   const dropped = ask.indexOf('if (disposed || !res || !res.show || !res.message || passed) {')
   assert.ok(off > 0 && dropped > off)
-  assert.match(ask, /if \(!disposed && !passed && res && !res\.show && res\.arm === ROW_SAME_PAGE_OFF_ARM\) \{\n(?:\s*\/\/[^\n]*\n)*\s+samePageOffRef\.current = !givesRowBack\(momentPassed\(trigger, before, askedTrip\), rowOnly\)\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
-  // A form pressed again while the answer was on its way is a new send: the "on" arm asks again for it, so the
-  // "off" arm does too (the flag stays down); any other way the moment passed, or none, ends this page's asks.
+  assert.match(ask, /if \(!disposed && !passed && res && !res\.show && res\.arm === ROW_SAME_PAGE_OFF_ARM\) \{\n(?:\s*\/\/[^\n]*\n)*\s+samePageOffRef\.current = true\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
+  // Whether the moment passed while the answer was on its way is read for the "off" arm as for the "on" arm, before
+  // the decision is logged (so both say `decision: passed`), and a passed moment never reaches the off branch: it
+  // ends as the "on" arm's does. A form pressed again is a new send, asked again (the flag stays down).
+  assert.match(ask, /let passed = dropped \?\? [^\n]+\n(?:\s*\/\/[^\n]*\n)*\s+if \(!passed && !disposed && !dropped && !!res && !res\.show && res\.arm === ROW_SAME_PAGE_OFF_ARM\) \{\n\s+passed = momentPassed\(trigger, before, askedTrip\)\n\s+\}/)
+  assert.ok(ask.indexOf('passed = momentPassed(trigger, before, askedTrip)\n      }') < ask.indexOf("posthog?.capture('proactive_eligible'"))
+  assert.ok(off < ask.indexOf('if (givesRowBack(passed, rowOnly)) {'))
   assert.equal(givesRowBack('quote_form', true), true)
   for (const other of [null, 'typing', 'hidden', 'popup', 'chat_opened']) assert.equal(givesRowBack(other, true), false)
   // The chance given back and the refusal still standing, the next tick would ask and count again: this page asks no

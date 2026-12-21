@@ -1183,6 +1183,12 @@ export function useProactive({
       const recoveryOff = adsRecovery && !!res && !res.show && res.arm === ADS_RECOVERY_OFF_ARM
       const comes = !dropped && (recoveryOff || (!!res?.show && !!res.message))
       let passed = dropped ?? (!disposed && comes ? momentPassed(trigger, before, askedTrip) : null)
+      // The "off" arm of the row on the card's own page shows nothing, so it is no answer that `comes` (no popup is
+      // waited for); but whether its moment passed while it was on its way is read as the "on" arm's is, before the
+      // decision is logged: the two arms say `passed` of the same visits (CodeRabbit #340).
+      if (!passed && !disposed && !dropped && !!res && !res.show && res.arm === ROW_SAME_PAGE_OFF_ARM) {
+        passed = momentPassed(trigger, before, askedTrip)
+      }
       // E1: a popup of the site opened while the answer was on its way — the card waits for it to close. The
       // quote card too, looking past the quote form's own modal as its moment did (CodeRabbit #270).
       const pressed = press?.form ?? null
@@ -1354,10 +1360,9 @@ export function useProactive({
         // The "off" arm of the row on the card's own page: asked and counted by the server, never shown. Its second
         // chance goes back, so the next page may still bring the row, as before the test. This page asks no more
         // (`samePageOffRef`, read by evaluate): the refusal still stands, and each tick would ask and count it anew
-        // (CodeRabbit #340). Unless the form was pressed again while the answer was on its way: the "on" arm's row
-        // is dropped then and asked again for the new send (givesRowBack), so this arm asks again for it too, and
-        // the two arms answer the same visits.
-        samePageOffRef.current = !givesRowBack(momentPassed(trigger, before, askedTrip), rowOnly)
+        // (CodeRabbit #340). A moment that passed meanwhile (read above) ends below as the "on" arm's does: given
+        // back for a new press of the form, or used.
+        samePageOffRef.current = true
         giveBack()
         release()
         return
