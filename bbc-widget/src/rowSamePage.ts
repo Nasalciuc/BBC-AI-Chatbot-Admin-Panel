@@ -81,6 +81,14 @@ export function opensRowOnPage(s: {
     && !s.afterCard && !s.rowOnly && !s.formOnly && !s.adsRecovery
 }
 
+/** Whether an event of the site, said again when a watch starts, is left out because the new run took over the form
+ *  the visitor pressed (`takenAt`: when that press was; null: nothing taken over): a refusal the site said before
+ *  that press is an earlier send's, and would add its fields to the send taken over. Every other event is said
+ *  again as before: the site's word for that press itself (it comes after it), a newer one, and the stops. */
+export function skipsOlderRefusal(name: string, at: number, takenAt: number | null): boolean {
+  return takenAt !== null && name === 'quote_form_invalid' && at < takenAt
+}
+
 export function resetRowSamePageForTests(): void {
   running = false
   listeners.clear()

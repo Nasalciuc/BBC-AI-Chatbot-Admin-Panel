@@ -24,6 +24,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 import {
   onRowSamePage, opensRowOnPage, rowSamePageRunning, samePageAsks, samePageNo, samePageWidthHolds,
+  skipsOlderRefusal,
 } from './rowSamePage'
 import { alexWaitLeftMs, holdAlex, noteAlexAnswer, noteAlexShown, noteSide } from './agentTest'
 import {
@@ -865,8 +866,11 @@ export function useProactive({
     // events are said again below; they cannot give the form itself back.
     const keptPress = keptPressRef.current
     keptPressRef.current = null
+    // When that press was, for the site's events said again below (rowSamePage.ts skipsOlderRefusal).
+    let takenPressAt: number | null = null
     if (rowOnly && samePageRef.current && keptPress?.press?.form?.isConnected) {
       press = keptPress.press
+      takenPressAt = keptPress.press.at
       refused = keptPress.refused
       refusedUnread = keptPress.refusedUnread
     }
@@ -1373,14 +1377,16 @@ export function useProactive({
       }
       // The row on the card's own page ends here, with nothing shown, when the server said this test's "no" (the
       // "off" arm: asked and counted, never shown; or the test stopped meanwhile), or when the window is no longer a
-      // phone's at the answer (the test is a phone's: no row at a computer's width, whatever the arm). The page
+      // phone's at the answer (the test is a phone's: no row at a computer's width, whatever the arm; only the quote
+      // moment's answer: test 1's card, asked by the same watch, is not this test's to stop). The page
       // remembers it also when its run has ended (the server counted the ask), and asks no more (`samePageOffRef`,
       // read by evaluate): the refusal still stands, and each tick would ask and count it anew. The row's second
       // chance goes back, so the next page may still bring the row, as before the test. A moment that passed
       // meanwhile (read above) ends below as the "on" arm's does: given back for a new press, or used
       // (CodeRabbit #340).
       const samePageEnds = !passed && (samePageNo(res)
-        || (!!res?.show && !samePageWidthHolds({ rowOnly, samePage: samePageRef.current, phone: matches(PHONE) })))
+        || (!!res?.show && trigger === 'quote'
+          && !samePageWidthHolds({ rowOnly, samePage: samePageRef.current, phone: matches(PHONE) })))
       if (samePageEnds) samePageOffRef.current = true
       if (samePageEnds && !disposed) {
         giveBack()
@@ -1748,6 +1754,8 @@ export function useProactive({
     if (exitWatch) document.documentElement.addEventListener('mouseleave', onLeave)
     // What the site said before this watch started (the queue), then what it says from now on.
     for (const e of siteEvents()) {
+      // A refusal older than the press this run took over is an earlier send's (CodeRabbit #340).
+      if (skipsOlderRefusal(e.name, e.at, takenPressAt)) continue
       if (!adsRecovery || e.name === 'contact_clicked' || e.name === 'quote_form_submitted') onSite(e)
     }
     const offSite = onSiteEvent(onSite)
