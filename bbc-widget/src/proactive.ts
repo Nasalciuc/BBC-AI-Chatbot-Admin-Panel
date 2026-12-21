@@ -57,7 +57,7 @@ import {
   AGENT_FIRST_ARM, DECIDER_NEVER_ARM, cardForVisit, decidedWait, gen3AsksAgain, gen3CardDropped, gen3Logged, gen3Word,
   offAfterNever, quoteHeldByWord, quoteWordAfter, type QuoteWord,
   adKeyword, adVisit, bingAdVisit, blockedPath, formLeftBlocks, givesMomentBack, pickFormLeft, givesRowBack, inViewBeforeStartMs, keywordNamesPlace,
-  givesPromptBack, promptQuiet, decisionOf, decisionProps,
+  givesPromptBack, promptQuiet, decisionOf, decisionProps, situationProps, type Situation,
   offAfter, pauseRunning, pickTrigger, quietReasons, readOff, rowAgainOpen, rowMoment,
   quoteClick, readingMoment, replyKind, socialVisit, thankYouPage, worksOnPressedForm, type OpeningTrigger, type PageState,
   type QuoteState, type Trigger,
@@ -563,6 +563,9 @@ export function useProactive({
   }
   useEffect(() => stopShownWatch, [])
   const engagedRef = useRef(false)
+  // The situation the opening on screen came in (triggers.ts situationOf), for its proactive_engaged. Empty for an
+  // opening kept from an earlier page: this page did not see its moment.
+  const situationRef = useRef<{ situation?: Situation }>({})
   const stepRef = useRef(step)
   stepRef.current = step
   const allowedRef = useRef(allowed)
@@ -1196,6 +1199,8 @@ export function useProactive({
       // server, or with no answer, the log stays today's.
       if (!isGen3 || gen3Logged(res?.arm)) posthog?.capture('proactive_eligible', {
         trigger, arm: res ? res.arm : 'no_answer', device, has_context: hasContext(trip), site: brand.id,
+        // What the visit was doing when the moment came (triggers.ts situationOf).
+        ...situationProps(trigger, refusedAsked),
         // The decision log (triggers.ts decisionProps, decisionOf): the page when it was decided, and what it decided.
         ...decided, decision: decisionOf(!!res, passed, !!res?.show && !!res.message),
         ...(reading ? { moment: 'reading' } : {}),
@@ -1432,6 +1437,10 @@ export function useProactive({
       cardFormRef.current = trigger === 'quote' ? pressed : null
       setQuiet(true)
       setOffer(opening)
+      // The situation this opening came in, for its own events (shown now, engaged later): the moment's, not the
+      // card's name (a gen3 moment shows the reader's or Kayak's card and is still a score's).
+      const situation = situationProps(trigger, refusedAsked)
+      situationRef.current = situation
       // By the card's own name (a gen3 moment's card is the reader's or Kayak's): what "On the site now" reads.
       noteAlexShown(shownAs)
       // `heldMs`: how long the site kept the computer's panel hidden before it came on screen (onScreen.ts, below).
@@ -1453,6 +1462,7 @@ export function useProactive({
         ...(adsRecovery ? { recovery: 'bing_ads_panel' } : {}),
         ...(leftAsked ? { left_how: leftAsked.how } : {}),
         ...(afterCard ? { after_card: true } : {}),
+        ...situation,
         ...(heldMs > 0 ? { after_held_ms: heldMs } : {}),
       })
       // A new opening replaces the last one: its watch, if still waiting, says nothing more.
@@ -1755,6 +1765,8 @@ export function useProactive({
         site: brand.id,
         ...(o.variant ? { variant: o.variant } : {}),
         ...contactTestProps(o),
+        // The situation its opening came in (none for an opening kept from an earlier page: not known here).
+        ...situationRef.current,
       })
     },
     noteOpening: async (stillWanted, door = 'note') => {
@@ -1798,6 +1810,8 @@ export function useProactive({
       stopShownWatch()
       shownRef.current = opening
       engagedRef.current = false
+      // The visitor asked for the chat: this opening's situation, for its shown and its engaged (triggers.ts).
+      situationRef.current = situationProps('note')
       // Alex's opening in the chat they opened: unanswered, it is listed for an agent like his card (agentTest.ts).
       noteAlexShown('note')
       // `variant`: the note's bandit compares its two first questions from the tap on, not only from the
@@ -1806,6 +1820,7 @@ export function useProactive({
         trigger: 'note', surface: 'panel', door, device: matches(PHONE) ? 'phone' : 'computer', site: brand.id,
         opening_at: opening.shownAt,
         ...(res.variant ? { variant: res.variant } : {}), ...offerMeasures(took[0]), ...contactTestProps(opening),
+        ...situationRef.current,
       })
       return opening
     },

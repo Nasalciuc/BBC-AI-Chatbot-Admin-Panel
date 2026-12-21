@@ -185,7 +185,12 @@
         "return_date": "date",
         "adults": "int",
         "children": "int",
-        "infants": "int"
+        "infants": "int",
+        "route_market": [
+          "domestic_us",
+          "north_america",
+          "intercontinental"
+        ]
       }
     },
     "trip_prefilled": {
@@ -267,7 +272,12 @@
       "trip": false,
       "about": "A quote form was opened.",
       "props": {
-        "form": "string"
+        "form": "string",
+        "route_market": [
+          "domestic_us",
+          "north_america",
+          "intercontinental"
+        ]
       }
     },
     "quote_form_step_reached": {
@@ -344,7 +354,12 @@
         "lead_class": "string",
         "good_lead": "bool",
         "dest_region": "string",
-        "na_end": "bool"
+        "na_end": "bool",
+        "route_market": [
+          "domestic_us",
+          "north_america",
+          "intercontinental"
+        ]
       }
     },
     "quote_form_failed": {
@@ -607,7 +622,17 @@
         "value_wait": "number",
         "stream_n": "int",
         "gen3_p": "number",
-        "gen3_t": "int"
+        "gen3_t": "int",
+        "situation": [
+          "contact_wall",
+          "form_refused",
+          "form_stalled",
+          "kayak_arrival",
+          "ad_arrival",
+          "reading",
+          "score",
+          "asked"
+        ]
       }
     },
     "proactive_shown": {
@@ -632,7 +657,17 @@
         "offer_ms": "int",
         "after_card": "bool",
         "after_held_ms": "int",
-        "again": "bool"
+        "again": "bool",
+        "situation": [
+          "contact_wall",
+          "form_refused",
+          "form_stalled",
+          "kayak_arrival",
+          "ad_arrival",
+          "reading",
+          "score",
+          "asked"
+        ]
       }
     },
     "proactive_dismissed": {
@@ -666,7 +701,17 @@
         "reply": "string",
         "seconds_to_reply": "int",
         "opening_at": "int",
-        "variant": "string"
+        "variant": "string",
+        "situation": [
+          "contact_wall",
+          "form_refused",
+          "form_stalled",
+          "kayak_arrival",
+          "ad_arrival",
+          "reading",
+          "score",
+          "asked"
+        ]
       }
     },
     "proactive_held": {
@@ -1168,6 +1213,51 @@
           "body"
         ],
         "gen3_status": "int?"
+      }
+    },
+    "visit_hidden": {
+      "was": "visit_hidden",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The page went out of view: another tab or app, a locked phone. On a phone it is the last sign a page reliably gets that the visitor is leaving. At most five a page.",
+      "props": {
+        "visible_s": "int",
+        "form_open": "bool"
+      }
+    },
+    "visit_returned": {
+      "was": "visit_returned",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The page came back into view after at least five seconds out of it. At most five a page.",
+      "props": {
+        "away_s": "int"
+      }
+    },
+    "search_failed": {
+      "was": "search_failed",
+      "category": "product",
+      "from": [
+        "site"
+      ],
+      "trip": false,
+      "about": "The site could not serve a route the visitor asked for: a place typed that has no airport (`field` says which end), a route with no estimate, or a request that failed. Never what was typed.",
+      "props": {
+        "reason": [
+          "no_airport",
+          "no_estimate",
+          "error"
+        ],
+        "field": [
+          "origin",
+          "destination"
+        ]
       }
     }
   }

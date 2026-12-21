@@ -27,6 +27,8 @@ export interface LiveConfig {
   form_left?: 'off' | 'a' | 'b'
   /** The recovery test (adsRecoveryTest.ts): this visitor's arm, on every answer while that test runs. */
   ads_recovery?: 'on' | 'off'
+  /** The proactive chat's side (proactiveArm.ts): on every answer while some visitors get no card. */
+  proactive_chat?: 'proactive' | 'control'
 }
 
 export interface LiveHello {
@@ -108,8 +110,11 @@ export function readConfig(raw: unknown): LiveConfig {
   const arm: LiveConfig['form_left'] = r.form_left === 'off' || r.form_left === 'a' || r.form_left === 'b' ? r.form_left : undefined
   // So does the recovery test's (adsRecoveryTest.ts).
   const recovery: LiveConfig['ads_recovery'] = r.ads_recovery === 'on' || r.ads_recovery === 'off' ? r.ads_recovery : undefined
+  // And the proactive chat's own side (proactiveArm.ts), while some visitors get no card.
+  const chat: LiveConfig['proactive_chat'] = r.proactive_chat === 'proactive' || r.proactive_chat === 'control' ? r.proactive_chat : undefined
   const test = {
     ...(side ? { test: side } : {}), ...(arm ? { form_left: arm } : {}), ...(recovery ? { ads_recovery: recovery } : {}),
+    ...(chat ? { proactive_chat: chat } : {}),
   }
   if (r.later === true) return { enabled: false, later: true, ...test }
   const url = typeof r.url === 'string' && /^https?:\/\/[^\s/]+/.test(r.url) ? r.url.replace(/\/+$/, '') : null

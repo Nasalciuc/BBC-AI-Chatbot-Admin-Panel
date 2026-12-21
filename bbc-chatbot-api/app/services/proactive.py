@@ -181,6 +181,25 @@ def arm_for(visitor_id: Optional[str]) -> str:
     return "proactive" if in_arm(EXPERIMENT, visitor_id, percent) else "control"
 
 
+def visit_arm(visitor_id: Optional[str]) -> Optional[str]:
+    """This visitor's side of the proactive chat ("proactive" or "control") while some visitors get no card
+    (PROACTIVE_PERCENT below 100), for POST /chat/live: the widget puts it on the whole visit's events, so the visits
+    with a lead are counted per side, also the visits that never reach a card's moment (owner, 21 Dec 2026: 5% see no
+    card). None while everyone gets cards (nothing to compare), while the proactive chat is off, or with no visitor
+    id. The side itself is arm_for's: the cards and this word never disagree."""
+    from app.flags import flag
+    if not visitor_id or not enabled():
+        return None
+    try:
+        percent = int(flag("PROACTIVE_PERCENT", 100) or 0)
+    except (TypeError, ValueError) as e:
+        logger.warning(f"[proactive] PROACTIVE_PERCENT is no number ({type(e).__name__}: {e}): no side named")
+        return None
+    if percent >= 100:
+        return None
+    return arm_for(visitor_id)
+
+
 # --- test 1: the quote window left -----------------------------------------
 #
 # The owner's test 1 ("Testul 1: plan de implementare", 27 Nov 2026): the visitor closes the site's quote window

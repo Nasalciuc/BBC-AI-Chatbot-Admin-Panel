@@ -404,6 +404,46 @@ export function decisionProps(c: DecisionContext): Record<string, string | numbe
   return out
 }
 
+/** The visitor's situation when a moment came (owner, 21 Dec 2026, "Plan: chat proactiv și formular, regândite de la A
+ *  la Z"): what the visit was doing, where `trigger` says which rule fired. On proactive_eligible, proactive_shown and
+ *  proactive_engaged, so the moments are read by situation before any rule changes. It decides nothing.
+ *  - contact_wall: the quote form refused a send for a contact field (email, phone, name);
+ *  - form_refused: it refused a send for other fields only (a date, a place);
+ *  - form_stalled: the form was pressed and left standing, or its window was closed unsent (test 1);
+ *  - kayak_arrival, ad_arrival: a paid visit's own card (Kayak; a search ad or a Meta ad);
+ *  - reading: the reader's card, the pointer leaving the page;
+ *  - score: a gen 3 score at which Claude was asked;
+ *  - asked: the visitor tapped the note. */
+export type Situation =
+  | 'contact_wall' | 'form_refused' | 'form_stalled' | 'kayak_arrival' | 'ad_arrival' | 'reading' | 'score' | 'asked'
+
+const CONTACT_KINDS: readonly string[] = ['email', 'phone', 'name']
+
+/** The situation of a moment: its trigger, and for the quote form's the kinds of the fields the send it follows was
+ *  refused for (none: it was not refused). Null for a trigger this does not know: the event then carries none. */
+export function situationOf(trigger: string, refused: readonly string[] = []): Situation | null {
+  switch (trigger) {
+    case 'quote':
+      if (!refused.length) return 'form_stalled'
+      return refused.some(kind => CONTACT_KINDS.includes(kind)) ? 'contact_wall' : 'form_refused'
+    case 'form_left': return 'form_stalled'
+    case 'kayak': return 'kayak_arrival'
+    case 'ads':
+    case 'social': return 'ad_arrival'
+    case 'reader':
+    case 'exit': return 'reading'
+    case 'gen3': return 'score'
+    case 'note': return 'asked'
+    default: return null
+  }
+}
+
+/** The situation as an event carries it: nothing when there is none. */
+export function situationProps(trigger: string, refused: readonly string[] = []): { situation?: Situation } {
+  const s = situationOf(trigger, refused)
+  return s ? { situation: s } : {}
+}
+
 export type Decision = 'show' | 'passed' | 'no' | 'timeout'
 
 /** What a moment's answer decided, on proactive_eligible: no answer in time ('timeout', `offer_fail` says why); the

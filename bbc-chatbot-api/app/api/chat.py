@@ -355,7 +355,10 @@ async def chat_live(payload: LivePassRequest, request: Request):
     # The recovery test (proactive.ads_recovery_arm): this visitor's arm while it runs, as test 1's above. Nothing while
     # it is off, and the widget then never asks for the row in place of the Ads panel.
     _ar = proactive.ads_recovery_arm(payload.visitor_id)
-    arms = {**form_left, **({"ads_recovery": _ar} if _ar else {})}
+    # The proactive chat's own side ("proactive" or "control"), while some visitors get no card (proactive.visit_arm):
+    # on every answer, as the two above, so the whole visit's events carry it. Nothing while everyone gets cards.
+    _pc = proactive.visit_arm(payload.visitor_id)
+    arms = {**form_left, **({"ads_recovery": _ar} if _ar else {}), **({"proactive_chat": _pc} if _pc else {})}
     if side == agent_first_test.ALEX and not visit_registry.registry_enabled():
         return JSONResponse({"enabled": False, "test": side, **arms}, headers={"Cache-Control": "no-store"})
     # The address as the rate limiter reads it (X-Forwarded-For, then the peer): a cf-connecting-ip header is the

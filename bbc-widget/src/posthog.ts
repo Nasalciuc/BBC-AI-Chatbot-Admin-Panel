@@ -1,6 +1,7 @@
 import posthogSdk from 'posthog-js'
 import { agentTestProps } from './agentTest'
 import { formLeftProps } from './formLeftTest'
+import { proactiveArm, tagSession, type SessionTag } from './proactiveArm'
 import { choosePostHog, sitePostHogOf, watchSitePostHog, type PostHogLike } from './posthogChoice'
 import type { WidgetPostHogName } from './contract/events.gen'
 import { tapCapture } from './visitTap'
@@ -79,6 +80,16 @@ function active(): PostHogLike | undefined {
   return ownStarted ? (posthogSdk as unknown as PostHogLike) : undefined
 }
 
+/** What tagVisit holds: the PostHog whose session carries the proactive chat's side, and which side. */
+let visitTag: SessionTag | null = null
+
+/** The proactive chat's side on the session of the PostHog in use (proactiveArm.ts tagSession): the site's own events
+ *  carry it then, as the widget's do. Asked before every event, since the PostHog in use changes when the visitor
+ *  accepts the cookies; it does something only when the side or the PostHog changed. */
+function tagVisit(): void {
+  try { visitTag = tagSession(active(), proactiveArm(), visitTag) } catch { /* tracking never breaks the chat */ }
+}
+
 /**
  * The widget's PostHog: the same calls as before (posthog?.capture(…)), sent to the site's PostHog, the
  * widget's own copy, or nowhere (choosePostHog). Tracking never breaks the chat: every call is guarded.
@@ -87,6 +98,9 @@ export const posthog = {
   // Only the names of the event contract (contracts/events/registry.json, 0.6): a name it does not know is a type
   // error here, and the contract's check in CI fails on it too.
   capture(event: WidgetPostHogName, properties?: Record<string, unknown>): void {
+    // The proactive chat's side, while some visitors get no card (proactiveArm.ts), is on the session of the PostHog in
+    // use: this event carries it from there, as the events the site itself sends do.
+    tagVisit()
     // The side of the owner's agent-first test rides on every event while the visit has one (agentTest.ts):
     // the comparison reads per side, the card's moments, the hellos and the leads alike.
     // So does test 1's arm, with the test's name (formLeftTest.ts): every event reads on the arm from the page's start.
@@ -94,6 +108,8 @@ export const posthog = {
     // The visit registry keeps the same events, as short words (visits.ts), with or without a PostHog running.
     tapCapture(event, properties)
   },
+  /** The proactive chat's side on the session, now (live.ts: a /chat/live answer just named it). */
+  tagVisit,
   identify(distinctId: string): void {
     try { active()?.identify?.(distinctId) } catch { /* tracking never breaks the chat */ }
   },

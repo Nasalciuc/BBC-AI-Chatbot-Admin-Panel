@@ -60,10 +60,13 @@ export type EventName =
   | "quote_unfinished_sent"
   | "quote_window_closed"
   | "quote_window_opened"
+  | "search_failed"
   | "search_submitted"
   | "section_viewed"
   | "session_started"
   | "trip_prefilled"
+  | "visit_hidden"
+  | "visit_returned"
   | "widget_view_resized"
 
 export type Category = 'product' | 'money' | 'tech'
@@ -239,6 +242,7 @@ export interface EventProps {
     opening_at?: number
     reply?: string
     seconds_to_reply?: number
+    situation?: "contact_wall" | "form_refused" | "form_stalled" | "kayak_arrival" | "ad_arrival" | "reading" | "score" | "asked"
     surface?: string
     trigger?: string
     variant?: string
@@ -313,6 +317,7 @@ export interface EventProps {
     scrolled?: number
     since_prompt_s?: number
     site_signals?: boolean
+    situation?: "contact_wall" | "form_refused" | "form_stalled" | "kayak_arrival" | "ad_arrival" | "reading" | "score" | "asked"
     stream_n?: number
     trigger?: string
     value_cell?: string
@@ -354,6 +359,7 @@ export interface EventProps {
     offer_ms?: number
     opening_at?: number
     row_field?: string
+    situation?: "contact_wall" | "form_refused" | "form_stalled" | "kayak_arrival" | "ad_arrival" | "reading" | "score" | "asked"
     surface?: string
     titled?: boolean
     trigger?: string
@@ -382,6 +388,7 @@ export interface EventProps {
   }
   quote_form_opened: {
     form?: string
+    route_market?: "domestic_us" | "north_america" | "intercontinental"
   }
   quote_form_sent: {
     form?: string
@@ -400,6 +407,7 @@ export interface EventProps {
     lead_score?: number
     na_end?: boolean
     placement?: string
+    route_market?: "domestic_us" | "north_america" | "intercontinental"
     trip_type?: string
   }
   quote_price_seen: {
@@ -447,12 +455,17 @@ export interface EventProps {
     placement?: string
     with_airline?: boolean
   }
+  search_failed: {
+    field?: "origin" | "destination"
+    reason?: "no_airport" | "no_estimate" | "error"
+  }
   search_submitted: {
     adults?: number
     children?: number
     depart_date?: string
     infants?: number
     return_date?: string
+    route_market?: "domestic_us" | "north_america" | "intercontinental"
     trip_type?: string
   }
   section_viewed: {
@@ -475,6 +488,13 @@ export interface EventProps {
     filled_from?: string
     form?: string
     placement?: string
+  }
+  visit_hidden: {
+    form_open?: boolean
+    visible_s?: number
+  }
+  visit_returned: {
+    away_s?: number
   }
   widget_view_resized: {
     on?: boolean
@@ -556,10 +576,13 @@ export const CATEGORY: Record<EventName, Category> = {
   quote_unfinished_sent: "money",
   quote_window_closed: "product",
   quote_window_opened: "product",
+  search_failed: "product",
   search_submitted: "product",
   section_viewed: "product",
   session_started: "tech",
   trip_prefilled: "product",
+  visit_hidden: "product",
+  visit_returned: "product",
   widget_view_resized: "product",
 }
 
@@ -631,10 +654,13 @@ export const POSTHOG_NAME: Record<EventName, string | null> = {
   quote_unfinished_sent: "quote_unfinished_sent",
   quote_window_closed: "quote_window_closed",
   quote_window_opened: "quote_window_opened",
+  search_failed: "search_failed",
   search_submitted: "search_submitted",
   section_viewed: "home_section_viewed",
   session_started: null,
   trip_prefilled: "trip_prefilled",
+  visit_hidden: "visit_hidden",
+  visit_returned: "visit_returned",
   widget_view_resized: "widget_large_view",
 }
 
