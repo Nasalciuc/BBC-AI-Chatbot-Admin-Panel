@@ -1306,6 +1306,24 @@ class TestNobodyOnline:
         assert email.await_count == 3
 
     @pytest.mark.asyncio
+    async def test_the_alert_for_a_tunnel_that_took_the_held_one_s_place_is_tried_again_when_it_does_not_go(
+            self, monkeypatch):
+        """Sales (held) recovers and support stalls in the same minute, the count unchanged, inside the cooldown.
+        Its alert does not go: the next minute tries again, it does not wait out the 15 minutes."""
+        _reset()
+        self._online(monkeypatch, 0)
+        email = AsyncMock(side_effect=[True, False, True])
+        with patch("app.services.email.send_queue_alert_email", email):
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 0, "support": 1})):
+                assert (await run_queue_stall_alert())["state"] == "email_failed"
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+                assert _QUEUE_ALERT["told_offline"] == ("support",)
+                assert (await run_queue_stall_alert()).get("nobody_online") is True
+        assert email.await_count == 3
+
+    @pytest.mark.asyncio
     async def test_people_who_could_not_be_read_are_not_everybody_having_heard(self, monkeypatch):
         """super@ alone was told because the people could not be read: held on that, the people were not looked
         for again for as long as nobody was online."""
