@@ -110,9 +110,15 @@ What the API does with an event:
   shows it only when their profile has one, and they can always type it.
 - **No text.** A photo, a voice message or a file alone is kept as `[photo]`, `[voice message]`, … first, then Skye
   asks for words.
-- **Kept, not answered.** An echo from the Page's inbox is kept as the agent's message (never sent back), and Skye
-  leaves the thread to the inbox for 30 minutes: the person's messages meanwhile are kept, not answered. So is a
-  message heard in standby. The 30 minutes not saved: the echo's event fails (and is delivered again).
+- **Kept, not answered.** An echo that is not the app's own (an automatic reply of the Page's, or someone writing
+  from its inbox) is kept as a system line that says so (model `page_inbox`; never an agent's message, never sent
+  back). Skye goes on answering. With `MESSENGER_INBOX_QUIET` on (off by default since 21 Dec 2026: the Page's
+  automatic replies are echoes too, and silenced her in every new chat), Skye leaves the thread to the inbox for
+  30 minutes: the person's messages meanwhile are kept, not answered, and the 30 minutes not saved fail the echo's
+  event (delivered again). A message heard in standby is kept, not answered, whatever the switch.
+- **One follow-up.** A sales chat whose person went quiet for 20 minutes with no contact gets one more message
+  from Skye, inside 23 hours of their last one (`MESSENGER_FOLLOW_UP`: `shadow` by default, which only counts;
+  `on`; `off`). Decided once a chat (`metadata.messenger_follow_up`), written before the send starts.
 - **Saved once.** What an event stores itself (the person's words kept without a reply, a photo's placeholder and
   Skye's ask for words, an echo) is saved before anything answers it, and never twice: the row's id is made from
   the event's key and the row's part (UUID v5), so an insert made again (a delivery made again, the recovery, after

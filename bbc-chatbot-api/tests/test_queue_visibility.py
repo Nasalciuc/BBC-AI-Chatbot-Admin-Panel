@@ -21,11 +21,12 @@ from app.services.routing import STICKY_HEALTH
 
 # The read itself, kept before the fixture below replaces it for every test.
 READ_THE_PEOPLE = cron.db.get_queue_alert_recipients
+COUNT_ONLINE = cron.db.count_online_operators
 
 
 def _reset():
     _QUEUE_ALERT.update({"last_sent_at": None, "last_count": 0, "active": False, "told": (),
-                         "recovery_tries": 0})
+                         "recovery_tries": 0, "told_offline": False})
 
 
 def _stats(waiting, oldest, stalled=None):
@@ -39,6 +40,8 @@ def nobody_asked_for_the_alert_by_name(monkeypatch):
     """users.queue_alerts (060) is on for nobody unless a test says who: the alert goes to super@ alone."""
     people = AsyncMock(return_value=[])
     monkeypatch.setattr(cron.db, "get_queue_alert_recipients", people)
+    # An operator is online unless a test says otherwise (QUEUE_ALERT_OFFLINE_ONCE).
+    monkeypatch.setattr(cron.db, "count_online_operators", AsyncMock(return_value=1))
     return people
 
 
@@ -158,7 +161,7 @@ class TestStallAlert:
         assert [k.kwargs for k in email.await_args_list[1:]] == [{"waiting": 0, "oldest_seconds": 0, "recovered": True}] * 2
         delta = {k: cron.QUEUE_ALERT_HEALTH[k] - before[k] for k in before}
         assert delta == {"alerts_sent": 1, "alerts_failed": 0, "recoveries_sent": 1, "recoveries_failed": 1,
-                         "recipients_unread": 0, "people_copied": 0, "people_missed": 0}
+                         "recipients_unread": 0, "people_copied": 0, "people_missed": 0, "offline_held": 0}
 
     @pytest.mark.asyncio
     async def test_an_alert_that_did_not_go_is_counted(self):
@@ -651,6 +654,7 @@ class FakeQuery:
 
     @property
     def not_(self):
+        self.asked["negated"] = self.asked.get("negated", 0) + 1
         return self
 
     def __getattr__(self, name):
@@ -1047,3 +1051,264 @@ def test_migration_060_adds_the_column_off_for_everybody():
     assert "ADD COLUMN IF NOT EXISTS queue_alerts boolean NOT NULL DEFAULT false" in sql
     assert "APPLIED: da" in sql and "lock_timeout" in sql and sql.count("BEGIN;") == sql.count("COMMIT;") == 1
 
+
+
+# ══════════════════════════════════════════════════════════════
+# Nobody online: said once, and again when an agent is
+# ══════════════════════════════════════════════════════════════
+
+class TestNobodyOnline:
+    """21 Dec 2026: a Messenger chat asked for a person at 07:42 UTC, hours before anyone's shift. The alert went
+    every 15 minutes until the afternoon: twenty e-mails about a chat nobody could take."""
+
+    @staticmethod
+    def _online(monkeypatch, n):
+        count = AsyncMock(return_value=n)
+        monkeypatch.setattr(cron.db, "count_online_operators", count)
+        return count
+
+    @staticmethod
+    def _later(minutes):
+        from datetime import timedelta
+        _QUEUE_ALERT["last_sent_at"] -= timedelta(minutes=minutes)
+
+    @pytest.mark.asyncio
+    async def test_with_nobody_online_the_alert_is_said_once_and_says_so(self, monkeypatch):
+        _reset()
+        count = self._online(monkeypatch, 0)
+        before = dict(cron.QUEUE_ALERT_HEALTH)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"support": 1})):
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+            assert email.await_args.kwargs == {"waiting": 1, "oldest_seconds": 200, "nobody_online": True}
+            assert count.await_args.args[0] == ["support"], "the operators of the tunnel that stalled"
+            # The cooldown is over three times, and the queue grows: still held, counted each minute.
+            for waiting in (1, 1, 3):
+                self._later(16)
+                with patch.object(cron.db, "get_queue_stats", _stats(waiting, 200 + 960, {"support": waiting})):
+                    assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": waiting,
+                                                             "nobody_online": True}
+        assert email.await_count == 1
+        delta = {k: cron.QUEUE_ALERT_HEALTH[k] - before[k] for k in before}
+        assert delta["offline_held"] == 3 and delta["alerts_sent"] == 1
+
+    @pytest.mark.asyncio
+    async def test_the_minute_an_agent_is_online_it_is_said_again_inside_the_cooldown(self, monkeypatch):
+        _reset()
+        self._online(monkeypatch, 0)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+            await run_queue_stall_alert()
+            assert (await run_queue_stall_alert())["nobody_online"] is True
+            self._online(monkeypatch, 2)
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+            assert email.await_args.kwargs == {"waiting": 1, "oldest_seconds": 200}, "someone is online: not said"
+            # From here the usual rule: nothing more inside the cooldown.
+            assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 1}
+        assert email.await_count == 2 and _QUEUE_ALERT["told_offline"] is False
+
+    @pytest.mark.asyncio
+    async def test_with_someone_online_it_repeats_every_cooldown_as_before(self, monkeypatch):
+        """Rule 5, the branch not taken."""
+        _reset()
+        count = self._online(monkeypatch, 1)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+            await run_queue_stall_alert()
+            asked = count.await_count
+            assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 1}
+            assert count.await_count == asked, "inside the cooldown with nothing held, nobody is asked for"
+            self._later(16)
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+        assert email.await_count == 2
+        assert all("nobody_online" not in k.kwargs for k in email.await_args_list)
+
+    @pytest.mark.asyncio
+    async def test_an_alert_said_with_someone_online_is_said_once_more_when_they_all_leave(self, monkeypatch):
+        _reset()
+        self._online(monkeypatch, 1)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+            await run_queue_stall_alert()
+            self._online(monkeypatch, 0)
+            self._later(16)
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+            assert email.await_args.kwargs.get("nobody_online") is True
+            self._later(16)
+            assert (await run_queue_stall_alert())["nobody_online"] is True
+        assert email.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer", [None, 1])
+    async def test_who_is_online_not_read_is_not_nobody(self, monkeypatch, answer):
+        """Rule 7: a read that failed never makes the alert quieter."""
+        _reset()
+        self._online(monkeypatch, answer)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+            await run_queue_stall_alert()
+            self._later(16)
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+        assert email.await_count == 2 and "nobody_online" not in email.await_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_the_switch_off_brings_the_old_cadence_back(self, monkeypatch):
+        _reset()
+        monkeypatch.setenv("QUEUE_ALERT_OFFLINE_ONCE", "false")
+        count = self._online(monkeypatch, 0)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+            await run_queue_stall_alert()
+            self._later(16)
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+        assert email.await_count == 2 and count.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_the_recovery_ends_the_hold_and_never_says_nobody_is_online(self, monkeypatch):
+        _reset()
+        self._online(monkeypatch, 0)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email):
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+                await run_queue_stall_alert()
+            with patch.object(cron.db, "get_queue_stats", _stats(0, 0)):
+                assert await run_queue_stall_alert() == {"state": "recovered", "emailed": True}
+            assert email.await_args.kwargs == {"waiting": 0, "oldest_seconds": 0, "recovered": True}
+            assert _QUEUE_ALERT["told_offline"] is False
+            # The next stall, still with nobody online, is a new alert: said once again.
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+        assert email.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_an_alert_that_did_not_go_is_not_held(self, monkeypatch):
+        _reset()
+        self._online(monkeypatch, 0)
+        email = AsyncMock(side_effect=[False, True])
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+            assert (await run_queue_stall_alert())["state"] == "email_failed"
+            assert _QUEUE_ALERT["told_offline"] is False
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+
+    @pytest.mark.asyncio
+    async def test_with_no_stalled_tunnel_told_the_sales_operators_are_asked_for(self, monkeypatch):
+        _reset()
+        count = self._online(monkeypatch, 0)
+        with patch("app.services.email.send_queue_alert_email", AsyncMock(return_value=True)), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200)):
+            await run_queue_stall_alert()
+        assert count.await_args.args[0] == ["sales"] and "timeout_seconds" in count.await_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_the_e_mail_says_nobody_is_online_and_that_it_is_not_repeated(self):
+        from app.services import email as mail
+
+        send = AsyncMock(return_value=True)
+        with patch.object(mail, "_send_super_inbox_email", send):
+            await mail.send_queue_alert_email(waiting=1, oldest_seconds=300, nobody_online=True)
+            said = send.await_args.kwargs["text_body"]
+            assert "No agent is online to take it." in said and "not repeated until an agent comes online" in said
+            assert "No agent is online" in send.await_args.kwargs["html_body"]
+            await mail.send_queue_alert_email(waiting=1, oldest_seconds=300)
+            assert "No agent is online" not in send.await_args.kwargs["text_body"]
+            await mail.send_queue_alert_email(waiting=0, oldest_seconds=0, recovered=True, nobody_online=True)
+            assert "No agent is online" not in send.await_args.kwargs["text_body"]
+
+
+class TestWhoIsOnline:
+    @pytest.mark.asyncio
+    async def test_the_operators_of_the_tunnels_and_those_who_see_all_within_the_heartbeat(self, monkeypatch):
+        from datetime import datetime, timezone
+
+        from app.db import supabase as sb
+
+        fake = FakeDb(lambda asked: [{"id": "u1"}, {"id": "u2"}])
+        monkeypatch.setattr(sb, "get_client", lambda: fake)
+        monkeypatch.setattr(sb, "_run_sync", _inline)
+        assert await COUNT_ONLINE(["support"], timeout_seconds=90) == 2
+        asked, = fake.log
+        assert asked["table"] == "users" and asked["eq"] == [("is_active", True)]
+        assert ("tunnel_scope", ["all", "support"]) in asked["in_"]
+        assert ("role", list(sb._OPERATOR_ROLES)) in asked["in_"]
+        (column, cutoff), = asked["gt"]
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(cutoff)).total_seconds()
+        assert column == "last_seen_at" and 89 <= age <= 95
+
+    @pytest.mark.asyncio
+    async def test_nobody_is_zero_and_a_read_that_failed_is_none(self, monkeypatch):
+        from app.db import supabase as sb
+
+        monkeypatch.setattr(sb, "get_client", lambda: FakeDb(lambda asked: []))
+        monkeypatch.setattr(sb, "_run_sync", _inline)
+        assert await COUNT_ONLINE(["sales"]) == 0
+
+        async def down(*a, **kw):
+            raise ConnectionError("no route")
+
+        monkeypatch.setattr(sb, "_run_sync", down)
+        assert await COUNT_ONLINE(["sales"]) is None
+
+
+class TestAReopenedChatsAgeInTheLine:
+    """21 Dec 2026: a chat queued on 16 Dec and closed was written in again; the alert said the oldest client had
+    waited 118 hours."""
+
+    @pytest.mark.asyncio
+    async def test_the_age_starts_again_only_while_in_the_line_and_held_by_nobody(self, monkeypatch):
+        from datetime import datetime, timezone
+
+        from app.db import supabase as sb
+
+        fake = FakeDb(lambda asked: [{"id": "c1"}])
+        monkeypatch.setattr(sb, "get_client", lambda: fake)
+        monkeypatch.setattr(sb, "_run_sync", _inline)
+        monkeypatch.setattr(sb, "_queued_at_column_available", lambda: True)
+        assert await sb.restart_queue_age("c1") is True
+        asked, = fake.log
+        (written,), = asked["update"]
+        assert list(written) == ["queued_at"]
+        assert (datetime.now(timezone.utc) - datetime.fromisoformat(written["queued_at"])).total_seconds() < 5
+        assert asked["eq"] == [("id", "c1")]
+        assert asked["is_"] == [("assigned_agent_id", "null"), ("queued_at", "null")]
+        assert asked["negated"] == 1, "queued_at is NOT null: only a chat that was in the line"
+        # Not in the line, or held: nothing written, and it says so.
+        monkeypatch.setattr(sb, "get_client", lambda: FakeDb(lambda asked: []))
+        assert await sb.restart_queue_age("c1") is False
+
+    @pytest.mark.asyncio
+    async def test_a_write_that_fails_and_a_missing_column_write_nothing(self, monkeypatch, caplog):
+        from app.db import supabase as sb
+
+        asked = []
+        monkeypatch.setattr(sb, "_queued_at_column_available", lambda: False)
+        monkeypatch.setattr(sb, "get_client", lambda: asked.append(1))
+        assert await sb.restart_queue_age("c1") is False and asked == [], "034 not applied: the database is not asked"
+
+        async def down(*a, **kw):
+            raise ConnectionError("no route")
+
+        monkeypatch.setattr(sb, "_queued_at_column_available", lambda: True)
+        monkeypatch.setattr(sb, "get_client", lambda: None)
+        monkeypatch.setattr(sb, "_run_sync", down)
+        monkeypatch.setattr(sb, "_downgrade_queued_at", lambda e: None)
+        with caplog.at_level("WARNING", logger="app.db.supabase"):
+            assert await sb.restart_queue_age("c1") is False
+        assert any("restart_queue_age failed" in r.getMessage() for r in caplog.records)
+
+    def test_the_reopen_restarts_it_for_a_chat_the_bot_has_and_not_for_an_agent_s(self):
+        import inspect
+
+        from app.api import chat as chat_api
+
+        src = inspect.getsource(chat_api)
+        at = src.index("client wrote again, reopening")
+        block = src[at:at + 700]
+        assert 'if reopen_mode == "ai":' in block and "await db.restart_queue_age(req.conversation_id)" in block
+        assert block.index("update_conversation") < block.index("restart_queue_age")

@@ -6731,6 +6731,77 @@ async def get_idle_open_conversations(started_before: str, limit: int = 500) -> 
     return res.data or []
 
 
+async def get_messenger_follow_up_candidates(wrote_after: str, wrote_before: str, limit: int = 20) -> list[dict]:
+    """Open sales chats on Messenger in AI mode that no agent holds, whose person last wrote between `wrote_after`
+    and `wrote_before` (the longest quiet first): what app.services.messenger_follow_up decides on, row by row (it
+    checks each again). A read that fails raises: "nobody to write to" is never told from "could not read"."""
+    db_client = get_client()
+    res = await _run_sync(
+        lambda: db_client.table("conversations")
+        .select("id, status, mode, tunnel, assigned_agent_id, metadata, last_user_message_at, last_reply_at, "
+                "visitor_email, visitor_phone")
+        .in_("status", list(OPEN_STATUSES))
+        .eq("mode", "ai")
+        .is_("assigned_agent_id", "null")
+        .eq("metadata->>chat_channel", "messenger")
+        .gt("last_user_message_at", wrote_after)
+        .lte("last_user_message_at", wrote_before)
+        .order("last_user_message_at")
+        .limit(limit)
+        .execute(),
+        label="cron",
+    )
+    return res.data or []
+
+
+async def get_lead_trip(conversation_id: str) -> Optional[dict]:
+    """The route a chat's lead has so far: {"origin_code", "destination_code"} (either may be empty), {} when the
+    chat has no lead yet. None when it could not be read (rule 7): the caller waits a minute, it never guesses."""
+    try:
+        db_client = get_client()
+        res = await _run_sync(
+            lambda: db_client.table("leads")
+            .select("origin_code, destination_code")
+            .eq("conversation_id", conversation_id)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute(),
+            label="cron",
+        )
+        rows = res.data or []
+        return dict(rows[0]) if rows else {}
+    except Exception as e:
+        logger.warning(f"get_lead_trip failed conv={conversation_id}: {type(e).__name__}: {e}")
+        return None
+
+
+async def count_online_operators(tunnels, timeout_seconds: int = 120) -> Optional[int]:
+    """How many operators who could take a chat of one of `tunnels` are online now (a heartbeat within
+    `timeout_seconds`; "all" sees every tunnel). None when it could not be read (rule 7): the queue alert then goes
+    on as if someone were, never quieter for a read that failed."""
+    wanted = sorted({str(t) for t in (tunnels or ()) if t} | {"all"})
+    try:
+        from datetime import datetime, timedelta, timezone
+
+        db_client = get_client()
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=timeout_seconds)).isoformat()
+        res = await _run_sync(
+            lambda: db_client.table("users")
+            .select("id")
+            .eq("is_active", True)
+            .gt("last_seen_at", cutoff)
+            .in_("tunnel_scope", wanted)
+            .in_("role", list(_OPERATOR_ROLES))
+            .limit(50)
+            .execute(),
+            label="cron",
+        )
+        return len(res.data or [])
+    except Exception as e:
+        logger.warning(f"count_online_operators failed: {type(e).__name__}: {e}")
+        return None
+
+
 async def get_stale_presence_left_conversations(timeout_minutes: int = 5) -> list[dict]:
     """Open conversations whose client left the website at least
     timeout_minutes ago, by the same rule the panel shows
@@ -7216,6 +7287,32 @@ async def enqueue_conversation(conversation_id: str) -> bool:
     except Exception as e:
         _downgrade_queued_at(e)
         logger.warning(f"[{conversation_id}] enqueue_conversation failed: {e}")
+        return False
+
+
+async def restart_queue_age(conversation_id: str) -> bool:
+    """A closed chat its client wrote in again starts a new life in the line: its age starts now, only while it
+    was in the line (queued_at set) and nobody holds it. Without this the chat came back with the queued_at of its
+    first life: on 21 Dec 2026 a chat queued on 16 Dec was reopened and the queue alert said the oldest client had
+    waited 118 hours. False when nothing was written (not in the line, held, or the write failed: logged)."""
+    if not _queued_at_column_available():
+        return False
+    try:
+        from datetime import datetime, timezone
+        db_client = get_client()
+        res = await _run_sync(
+            lambda: db_client.table("conversations")
+            .update({"queued_at": datetime.now(timezone.utc).isoformat()})
+            .eq("id", conversation_id)
+            .is_("assigned_agent_id", "null")
+            .not_.is_("queued_at", "null")
+            .execute(),
+            idempotent=False,
+        )
+        return bool(res.data)
+    except Exception as e:
+        _downgrade_queued_at(e)
+        logger.warning(f"[{conversation_id}] restart_queue_age failed: {type(e).__name__}: {e}")
         return False
 
 

@@ -1,0 +1,467 @@
+"""Skye's one follow-up on Messenger (app.services.messenger_follow_up): who is owed it, what is said, that it is
+decided once, and that shadow sends nothing."""
+
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
+os.environ.setdefault("SUPABASE_KEY", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoieCJ9.sig")
+os.environ.setdefault("ANTHROPIC_API_KEY", "test-key")
+
+from app.db import supabase as db
+from app.services import conversation_service, messenger_channel as mc, messenger_follow_up as fu
+from config.settings import settings
+
+NOW = datetime(2026, 12, 21, 13, 0, tzinfo=timezone.utc)
+
+
+def ago(**delta) -> str:
+    return (datetime.now(timezone.utc) - timedelta(**delta)).isoformat()
+
+
+def chat(**over) -> dict:
+    conv = {"id": "c1", "status": "active", "mode": "ai", "tunnel": "sales", "assigned_agent_id": None,
+            "visitor_email": None, "visitor_phone": None, "last_user_message_at": ago(minutes=30),
+            "metadata": {"chat_channel": "messenger", "messenger": {"page_id": "PAGE1", "psid": "PSID1"}}}
+    conv.update(over)
+    return conv
+
+
+class World:
+    """The database and the gateway as a test sets them."""
+
+    def __init__(self, monkeypatch, rows, lead=None, sent=None):
+        self.patches: list[tuple] = []
+        self.sends: list[tuple] = []
+        self.rows: list[tuple] = []
+        self.order: list[str] = []
+        self.patch_ok = [True] * 10
+        self.lead = {"origin_code": "LAX", "destination_code": "LHR"} if lead is None else lead
+        self.result = {"sent": 1, "parts": 1, "parts_sent": 1} if sent is None else sent
+        self.read = AsyncMock(return_value=rows)
+        monkeypatch.setattr(db, "get_messenger_follow_up_candidates", self.read)
+        monkeypatch.setattr(db, "get_lead_trip", AsyncMock(side_effect=lambda cid: self.lead))
+        monkeypatch.setattr(db, "patch_conversation_presence", self._patch)
+        monkeypatch.setattr(mc, "send", self._send)
+        monkeypatch.setattr(conversation_service, "add_message", self._add)
+
+    async def _patch(self, cid, fields):
+        self.order.append("patch")
+        self.patches.append((cid, fields))
+        return self.patch_ok.pop(0)
+
+    async def _send(self, page_id, psid, messages, tag=None):
+        self.order.append("send")
+        self.sends.append((page_id, psid, messages))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+    async def _add(self, cid, role, content, model_used=None, **kw):
+        self.order.append("row")
+        self.rows.append((cid, role, content, model_used, kw.get("outbound")))
+        return {"id": "r1"}
+
+    def states(self):
+        return [p[1][fu.KEY]["state"] for p in self.patches]
+
+
+@pytest.fixture(autouse=True)
+def fresh(monkeypatch):
+    for k in fu.FOLLOW_UP_HEALTH:
+        fu.FOLLOW_UP_HEALTH[k] = 0
+    monkeypatch.setenv("MESSENGER_CHANNEL", "true")
+    monkeypatch.setattr(settings, "messenger_gateway_url", "https://gateway.example.test")
+    monkeypatch.setattr(settings, "messenger_gateway_secret", "s" * 32)
+    monkeypatch.delenv("MESSENGER_FOLLOW_UP", raising=False)
+    monkeypatch.delenv("MESSENGER_INBOX_QUIET", raising=False)
+    yield
+
+
+# ── the switch ────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("raw, mode", [(None, "shadow"), ("shadow", "shadow"), ("on", "on"), ("ON ", "on"),
+                                       ("off", "off"), ("true", "shadow"), ("yes please", "shadow"), ("", "shadow")])
+def test_the_switch_is_shadow_unless_it_says_on_or_off(monkeypatch, raw, mode):
+    if raw is not None:
+        monkeypatch.setenv("MESSENGER_FOLLOW_UP", raw)
+    assert fu.mode() == mode and fu.health()["mode"] == mode
+
+
+@pytest.mark.asyncio
+async def test_off_reads_nothing_and_sends_nothing(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "off")
+    w = World(monkeypatch, [chat()])
+    assert (await fu.run_messenger_follow_up())["state"] == "off"
+    assert w.read.await_count == 0 and not w.sends and not w.patches
+
+
+@pytest.mark.asyncio
+async def test_the_channel_off_sends_nothing_whatever_the_switch(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    monkeypatch.setenv("MESSENGER_CHANNEL", "false")
+    w = World(monkeypatch, [chat()])
+    assert (await fu.run_messenger_follow_up())["state"] == "off"
+    assert w.read.await_count == 0 and not w.sends
+
+
+@pytest.mark.asyncio
+async def test_shadow_counts_and_marks_the_chat_and_sends_nothing(monkeypatch):
+    w = World(monkeypatch, [chat()])
+    out = await fu.run_messenger_follow_up()
+    assert out == {"state": "shadow", "would_send": 1, "sent": 0, "failed": 0}
+    assert not w.sends and not w.rows and w.states() == ["shadow"]
+    assert fu.FOLLOW_UP_HEALTH["would_send"] == 1
+    # Marked: the next minute's read brings it back, and it is not counted twice.
+    marked = chat(metadata={**chat()["metadata"], fu.KEY: w.patches[0][1][fu.KEY]})
+    w2 = World(monkeypatch, [marked])
+    assert (await fu.run_messenger_follow_up())["would_send"] == 0 and not w2.patches
+    assert fu.FOLLOW_UP_HEALTH["would_send"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_shadow_mark_that_is_not_written_is_not_counted(monkeypatch):
+    w = World(monkeypatch, [chat()])
+    w.patch_ok = [False]
+    assert (await fu.run_messenger_follow_up())["would_send"] == 0
+    assert fu.FOLLOW_UP_HEALTH["would_send"] == 0 and fu.FOLLOW_UP_HEALTH["mark_failed"] == 1
+
+
+# ── on: one message, decided before it is sent ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_on_the_chat_is_marked_then_written_to_then_the_line_is_kept(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+    out = await fu.run_messenger_follow_up()
+    assert out == {"state": "on", "would_send": 0, "sent": 1, "failed": 0}
+    assert w.order == ["patch", "send", "patch", "row"], "the decision is written before the send starts"
+    assert w.states() == ["sending", "sent"]
+    assert w.sends == [("PAGE1", "PSID1", [{"text": fu.ASK_CONTACT}])]
+    assert w.rows == [("c1", "ai", fu.ASK_CONTACT, fu.MODEL, False)], "kept in the chat, never sent a second time"
+    assert fu.FOLLOW_UP_HEALTH["sent"] == 1 and fu.FOLLOW_UP_HEALTH["failed"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lead, text", [
+    ({"origin_code": "LAX", "destination_code": "LHR"}, fu.ASK_CONTACT),
+    ({"origin_code": "LAX", "destination_code": None}, fu.ASK_TRIP),
+    ({"origin_code": "", "destination_code": "LHR"}, fu.ASK_TRIP),
+    ({}, fu.ASK_TRIP),
+])
+async def test_the_contact_is_asked_when_the_route_is_known_the_trip_when_it_is_not(monkeypatch, lead, text):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()], lead=lead)
+    await fu.run_messenger_follow_up()
+    assert w.sends[0][2] == [{"text": text}]
+
+
+def test_what_skye_says_names_no_price_and_has_no_long_dash():
+    for text in (fu.ASK_CONTACT, fu.ASK_TRIP):
+        assert "—" not in text and "–" not in text and "$" not in text
+        assert not any(w in text.lower() for w in ("price", "fare", "cost", "cheap", "discount", "%"))
+        assert text.startswith("Hi again, it's Skye from BuyBusinessClass.") and len(text) < 320
+
+
+@pytest.mark.asyncio
+async def test_a_decision_that_is_not_written_sends_nothing_and_is_tried_again(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+    w.patch_ok = [False]
+    out = await fu.run_messenger_follow_up()
+    assert out["sent"] == 0 and out["failed"] == 0 and not w.sends and not w.rows
+    assert fu.FOLLOW_UP_HEALTH["mark_failed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_lead_that_could_not_be_read_decides_nothing(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+    monkeypatch.setattr(db, "get_lead_trip", AsyncMock(return_value=None))
+    out = await fu.run_messenger_follow_up()
+    assert out["sent"] == 0 and not w.sends and not w.patches, "not marked: the next minute tries again"
+    assert fu.FOLLOW_UP_HEALTH["read_failed"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result, state, why", [
+    ({"sent": 0, "failed": {"kind": "window_closed"}}, "failed", "window_closed"),
+    ({"sent": 0, "failed": {"kind": "unavailable"}}, "failed", "unavailable"),
+    ({"sent": 0, "failed": {"kind": "gateway"}}, "failed", "gateway"),
+    ({"sent": 0}, "failed", None),
+])
+async def test_a_follow_up_known_not_to_have_gone_is_counted_and_not_kept_in_the_chat(monkeypatch, result, state, why):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()], sent=result)
+    out = await fu.run_messenger_follow_up()
+    assert out == {"state": "on", "would_send": 0, "sent": 0, "failed": 1}
+    assert w.states() == ["sending", state] and w.patches[-1][1][fu.KEY].get("why") == why
+    assert not w.rows, "what did not go is not shown as said"
+    assert fu.FOLLOW_UP_HEALTH["failed"] == 1 and fu.FOLLOW_UP_HEALTH["sent"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [
+    {"sent": 0, "failed": {"kind": "unknown"}},
+    {"sent": 0, "parts": 2, "parts_sent": 1, "failed": {"kind": "window_closed"}},
+    {"sent": 1, "failed": {"kind": "unknown"}},
+])
+async def test_a_follow_up_messenger_did_not_confirm_is_told_to_the_agents_and_never_sent_again(monkeypatch, result):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()], sent=result)
+    out = await fu.run_messenger_follow_up()
+    assert out["failed"] == 1 and out["sent"] == 0 and w.states() == ["sending", "unconfirmed"]
+    assert w.rows == [("c1", "system", fu.UNCONFIRMED_NOTE, "template", False)]
+    assert fu.FOLLOW_UP_HEALTH["unconfirmed"] == 1 and fu.FOLLOW_UP_HEALTH["failed"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_send_that_raises_is_counted_and_the_chat_stays_decided(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat(), chat(id="c2")], sent=RuntimeError("boom"))
+    out = await fu.run_messenger_follow_up()
+    assert out["failed"] == 2 and out["sent"] == 0, "one chat's failure does not stop the next one's turn"
+    assert w.states() == ["sending", "sending"] and len(w.sends) == 2
+    assert fu.FOLLOW_UP_HEALTH["failed"] == 2
+
+
+@pytest.mark.asyncio
+async def test_sent_with_its_line_not_stored_is_still_sent_and_counted(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+    monkeypatch.setattr(conversation_service, "add_message", AsyncMock(return_value=None))
+    out = await fu.run_messenger_follow_up()
+    assert out["sent"] == 1 and len(w.sends) == 1
+    assert fu.FOLLOW_UP_HEALTH["row_unsaved"] == 1 and fu.FOLLOW_UP_HEALTH["sent"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_chat_with_nobody_to_write_to_is_counted_and_left(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    for target in ({}, {"page_id": "PAGE1"}, {"psid": "PSID1"}, None):
+        w = World(monkeypatch, [chat(metadata={"chat_channel": "messenger", "messenger": target})])
+        out = await fu.run_messenger_follow_up()
+        assert out["sent"] == 0 and not w.sends and not w.patches
+    assert fu.FOLLOW_UP_HEALTH["no_target"] == 4
+
+
+@pytest.mark.asyncio
+async def test_a_read_that_fails_is_counted_and_nothing_is_sent(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [])
+    w.read.side_effect = ConnectionError("no route")
+    assert (await fu.run_messenger_follow_up())["state"] == "read_failed"
+    assert fu.FOLLOW_UP_HEALTH["read_failed"] == 1 and not w.sends
+
+
+@pytest.mark.asyncio
+async def test_the_read_asks_for_the_window_and_a_batch(monkeypatch):
+    w = World(monkeypatch, [])
+    await fu.run_messenger_follow_up()
+    after, before = w.read.await_args.args
+    now = datetime.now(timezone.utc)
+    assert abs((now - datetime.fromisoformat(after)).total_seconds() - fu.WINDOW_HOURS * 3600) < 5
+    assert abs((now - datetime.fromisoformat(before)).total_seconds() - fu.AFTER_MINUTES * 60) < 5
+    assert w.read.await_args.kwargs == {"limit": fu.BATCH}
+    assert fu.AFTER_MINUTES == 20 and fu.WINDOW_HOURS == 23, "an hour inside Messenger's 24"
+
+
+# ── who is owed it (rule 5: each branch, and the chat that is not on it) ─────
+
+
+def at(**delta):
+    return (NOW - timedelta(**delta)).isoformat()
+
+
+def owed(**over):
+    return fu.due(chat(**{"last_user_message_at": at(minutes=30), **over}), NOW)
+
+
+def test_a_quiet_sales_chat_on_messenger_with_no_contact_is_owed_it():
+    assert owed() is True
+    assert owed(status="needs_agent") is True, "asked for a person, nobody took it: the bot may still ask the trip"
+    assert owed(mode=None) is True and owed(tunnel=None) is True
+
+
+@pytest.mark.parametrize("over", [
+    {"metadata": {"chat_channel": "widget", "messenger": {"page_id": "P", "psid": "S"}}},
+    {"metadata": {"messenger": {"page_id": "P", "psid": "S"}}},
+    {"metadata": "not a dict"},
+    {"mode": "human"},
+    {"assigned_agent_id": "agent-1"},
+    {"tunnel": "support"},
+    {"status": "closed"},
+    {"status": "completed"},
+    {"visitor_email": "client@example.org"},
+    {"visitor_phone": "202-555-0142"},
+    {"last_user_message_at": None},
+    {"last_user_message_at": "yesterday"},
+])
+def test_who_is_not_owed_it(over):
+    assert owed(**over) is False
+
+
+def test_an_e_mail_or_a_phone_of_spaces_is_no_contact():
+    assert owed(visitor_email="  ", visitor_phone="") is True
+
+
+@pytest.mark.parametrize("quiet, yes", [
+    ({"minutes": 19, "seconds": 59}, False), ({"minutes": 20}, True), ({"hours": 5}, True),
+    ({"hours": 22, "minutes": 59}, True), ({"hours": 23}, False), ({"hours": 30}, False),
+])
+def test_only_between_twenty_minutes_and_twenty_three_hours_of_quiet(quiet, yes):
+    assert owed(last_user_message_at=at(**quiet)) is yes
+
+
+def test_a_time_without_a_zone_is_read_as_utc():
+    assert owed(last_user_message_at=(NOW - timedelta(minutes=30)).replace(tzinfo=None).isoformat()) is True
+
+
+@pytest.mark.parametrize("state", ["shadow", "sending", "sent", "failed", "unconfirmed"])
+def test_a_chat_decided_before_is_never_decided_again(state):
+    meta = {**chat()["metadata"], fu.KEY: {"state": state, "at": at(hours=1)}}
+    assert owed(metadata=meta) is False
+
+
+def test_the_page_s_inbox_keeps_skye_out_only_while_the_quiet_is_on(monkeypatch):
+    spoke = {**chat()["metadata"], "messenger_inbox_at": ago(minutes=5)}
+    assert fu.due(chat(metadata=spoke), datetime.now(timezone.utc)) is True
+    monkeypatch.setenv("MESSENGER_INBOX_QUIET", "true")
+    assert fu.due(chat(metadata=spoke), datetime.now(timezone.utc)) is False
+    long_ago = {**chat()["metadata"], "messenger_inbox_at": ago(minutes=45)}
+    assert fu.due(chat(metadata=long_ago), datetime.now(timezone.utc)) is True
+
+
+@pytest.mark.asyncio
+async def test_a_row_the_read_brought_that_is_not_owed_is_left_alone(monkeypatch):
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat(visitor_email="client@example.org"), chat(id="c2", mode="human")])
+    out = await fu.run_messenger_follow_up()
+    assert out["sent"] == 0 and not w.sends and not w.patches
+
+
+# ── the reads ─────────────────────────────────────────────────────
+
+
+class Query:
+    def __init__(self, table, log, data):
+        self.asked = {"table": table}
+        self._log, self._data = log, data
+
+    @property
+    def not_(self):
+        self.asked["negated"] = self.asked.get("negated", 0) + 1
+        return self
+
+    def __getattr__(self, name):
+        def call(*a, **kw):
+            self.asked.setdefault(name, []).append((a, kw) if kw else a)
+            return self
+        return call
+
+    def execute(self):
+        self._log.append(self.asked)
+
+        class Res:
+            data = self._data
+        return Res()
+
+
+class Client:
+    def __init__(self, data):
+        self.log, self._data = [], data
+
+    def table(self, name):
+        return Query(name, self.log, self._data)
+
+
+async def inline(fn, *a, **kw):
+    return fn()
+
+
+REAL_CANDIDATES = db.get_messenger_follow_up_candidates
+REAL_LEAD_TRIP = db.get_lead_trip
+
+
+@pytest.mark.asyncio
+async def test_the_candidates_are_open_ai_unheld_messenger_chats_in_the_window_longest_quiet_first(monkeypatch):
+    client = Client([{"id": "c1"}])
+    monkeypatch.setattr(db, "get_client", lambda: client)
+    monkeypatch.setattr(db, "_run_sync", inline)
+    assert await REAL_CANDIDATES("2026-12-20T14:00:00+00:00", "2026-12-21T12:40:00+00:00", limit=7) == [{"id": "c1"}]
+    asked, = client.log
+    assert asked["table"] == "conversations"
+    assert asked["in_"] == [("status", list(db.OPEN_STATUSES))]
+    assert asked["eq"] == [("mode", "ai"), ("metadata->>chat_channel", "messenger")]
+    assert asked["is_"] == [("assigned_agent_id", "null")] and "negated" not in asked
+    assert asked["gt"] == [("last_user_message_at", "2026-12-20T14:00:00+00:00")]
+    assert asked["lte"] == [("last_user_message_at", "2026-12-21T12:40:00+00:00")]
+    assert asked["order"] == [("last_user_message_at",)] and asked["limit"] == [(7,)]
+    for column in ("id", "status", "mode", "tunnel", "assigned_agent_id", "metadata", "last_user_message_at",
+                   "visitor_email", "visitor_phone"):
+        assert column in asked["select"][0][0]
+
+
+@pytest.mark.asyncio
+async def test_a_candidates_read_that_fails_raises(monkeypatch):
+    async def down(*a, **kw):
+        raise ConnectionError("no route")
+
+    monkeypatch.setattr(db, "get_client", lambda: None)
+    monkeypatch.setattr(db, "_run_sync", down)
+    with pytest.raises(ConnectionError):
+        await REAL_CANDIDATES("a", "b")
+
+
+@pytest.mark.asyncio
+async def test_the_lead_s_route_is_its_latest_row_empty_with_no_lead_and_none_when_not_read(monkeypatch, caplog):
+    client = Client([{"origin_code": "LAX", "destination_code": "LHR"}])
+    monkeypatch.setattr(db, "get_client", lambda: client)
+    monkeypatch.setattr(db, "_run_sync", inline)
+    assert await REAL_LEAD_TRIP("c1") == {"origin_code": "LAX", "destination_code": "LHR"}
+    asked, = client.log
+    assert asked["table"] == "leads" and asked["eq"] == [("conversation_id", "c1")] and asked["limit"] == [(1,)]
+    assert asked["order"] == [(("created_at",), {"desc": True})]
+    monkeypatch.setattr(db, "get_client", lambda: Client([]))
+    assert await REAL_LEAD_TRIP("c1") == {}
+
+    async def down(*a, **kw):
+        raise ConnectionError("no route")
+
+    monkeypatch.setattr(db, "_run_sync", down)
+    with caplog.at_level("WARNING", logger="app.db.supabase"):
+        assert await REAL_LEAD_TRIP("c1") is None
+    assert any("get_lead_trip failed" in r.getMessage() for r in caplog.records)
+
+
+# ── where it is wired ─────────────────────────────────────────────
+
+
+def test_the_scheduler_runs_it_every_minute_and_health_shows_it():
+    import inspect
+
+    from app.services import scheduler
+
+    src = inspect.getsource(scheduler)
+    assert '("messenger_follow_up", run_messenger_follow_up, 60),' in src
+    h = mc.health()["follow_up"]
+    assert set(fu.FOLLOW_UP_HEALTH) < set(h) and h["mode"] == "shadow"
+
+
+def test_migration_061_only_rewrites_the_page_s_two_automatic_texts():
+    from pathlib import Path
+
+    sql = (Path(__file__).parent.parent / "migrations" / "061_messenger_page_replies.sql").read_text()
+    assert "APPLIED: nu" in sql and sql.count("BEGIN;") == sql.count("COMMIT;") == 1 and "lock_timeout" in sql
+    body = sql[sql.index("BEGIN;"):]
+    assert "m.role = 'agent'" in body and "c.metadata->>'chat_channel' = 'messenger'" in body
+    assert "SET role = 'system'" in body and f"model_used = '{mc.PAGE_MODEL}'" in body
+    assert mc.PAGE_LINE.split("{text}")[0] in body, "the same words the code writes"
+    assert body.count(" LIKE '") == 2 and "DELETE" not in body.upper() and "conversations c\nSET" not in body

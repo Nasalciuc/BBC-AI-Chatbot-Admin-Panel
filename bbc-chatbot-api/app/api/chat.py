@@ -1226,6 +1226,9 @@ async def chat(
                 'status': 'active',
                 'mode': reopen_mode,
             })
+            if reopen_mode == "ai":
+                # Back in the line with today's age, not the age of its first life (db.restart_queue_age).
+                await db.restart_queue_age(req.conversation_id)
             # Fall through: if assigned agent exists, message is queued for human mode.
 
     # A client message IS presence (fire-and-forget; guarded write inside).

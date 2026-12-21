@@ -150,6 +150,7 @@ def start(app_state, settings) -> list[asyncio.Task]:
     from app.services.learning import run_learning_tick
     from app.services.visit_registry import run_visit_registry
     from app.services.messenger_channel import run_messenger_recover
+    from app.services.messenger_follow_up import run_messenger_follow_up
     from app.services.support_desk import run_support_sweep
     from app.services.idle_close import run_close_idle_chats
     from app.services.crm_leads_api import check_key as run_crm_chat_api_check
@@ -195,6 +196,9 @@ def start(app_state, settings) -> list[asyncio.Task]:
         # Every 60s: a Messenger message whose turn failed is answered once the gateway's tries are over
         # (app/services/messenger_channel.py; nothing while MESSENGER_CHANNEL is off).
         ("messenger_recover", run_messenger_recover, 60),
+        # Every 60s: a sales chat on Messenger whose person went quiet with no contact is written to once more by
+        # Skye (app/services/messenger_follow_up.py; MESSENGER_FOLLOW_UP: shadow by default, nothing is sent).
+        ("messenger_follow_up", run_messenger_follow_up, 60),
         # Every 60s: Ticketing / CS chats owed their e-mail to customer service (ended, nobody took them, a send that
         # failed, the client writing again after it went: app/services/support_desk.py; nothing while SUPPORT_DESK
         # is off).
