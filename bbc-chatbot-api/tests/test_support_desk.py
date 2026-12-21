@@ -42,6 +42,9 @@ def fresh(monkeypatch):
     sd._RETRY.clear()
     monkeypatch.setenv("SUPPORT_DESK", "1")
     monkeypatch.setattr(settings, "cs_email", "cs@example.org")
+    # The lookup is signed with the shared key unless a test sets the lookup its own: a CRM_BOOKING_LOOKUP_KEY in
+    # the environment of whoever runs the tests must not decide what they sign with.
+    monkeypatch.setattr(settings, "crm_booking_lookup_key", "")
     flags._reset_for_tests()
     yield
     flags._reset_for_tests()

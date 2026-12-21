@@ -233,7 +233,7 @@ class Settings(BaseSettings):
     # A key of its own for that lookup (CRM_BOOKING_LOOKUP_KEY; security analysis of 20 Dec 2026, S13): the key that
     # signs the WhatsApp webhook then no longer reads bookings if it leaks. Empty = the lookup is signed with
     # crm_chat_api_key as before. Set it only once the CRM accepts it: a key the CRM does not know is a 401, counted
-    # (/health → support.lookup_unauthorized), and the intake goes on without the lookup.
+    # (/health/detail → support_desk.lookup_unauthorized), and the intake goes on without the lookup.
     crm_booking_lookup_key: str = ""
 
     # The marketing team's campaign monitoring (contracts/marketing.md, app/services/marketing_feed.py).
