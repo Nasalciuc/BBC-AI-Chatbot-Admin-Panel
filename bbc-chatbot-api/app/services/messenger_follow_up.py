@@ -277,17 +277,16 @@ async def _one(conv: dict, how: str) -> Optional[str]:
     return "failed"
 
 
-async def _keep(cid: str, mark: dict, late: bool = False) -> bool:
+async def _keep(cid: str, mark: dict) -> bool:
     """Skye's line of a follow-up that went, stored in the chat under its one id (a save made again brings the row
     stored before) and shown live. True once it is stored: the mark then stops saying it is owed. Not stored, a
-    later run stores it (_owed_notes, `late`): only the line, never the send, and under the time it went, so a
-    person's answer that came meanwhile stays after it in the thread."""
+    later run stores it (_owed_notes): only the line, never the send. A line stored late carries the time it was
+    stored, like every row: the panel's polls and live stream find rows by that time, and one put back in time
+    would be missed by an open chat. The mark keeps when the follow-up went."""
     from app.services.conversation_service import add_message
 
     text = ASK_CONTACT if mark.get("words") == "contact" else ASK_TRIP
-    went = _when(mark.get("at")) if late else None
-    row = await add_message(cid, "ai", text, model_used=MODEL, outbound=False, message_id=line_id(cid),
-                            **({"created_at": went.isoformat()} if went else {}))
+    row = await add_message(cid, "ai", text, model_used=MODEL, outbound=False, message_id=line_id(cid))
     if not row:
         return False
     await _show(cid, row)
@@ -342,7 +341,7 @@ async def _owed_notes() -> None:
             continue
         try:
             if mark.get("state") == "sent":
-                if not await _keep(conv["id"], mark, late=True):
+                if not await _keep(conv["id"], mark):
                     FOLLOW_UP_HEALTH["row_unsaved"] += 1
                 continue
             if mark.get("state") != "sending":
