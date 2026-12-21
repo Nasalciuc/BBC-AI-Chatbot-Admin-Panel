@@ -13,6 +13,7 @@ const rowSamePage = await import('../src/rowSamePage.ts')
 const { ROW_SAME_PAGE_OFF_ARM, noteRowSamePage, rowSamePageRunning, opensRowOnPage, resetRowSamePageForTests } = rowSamePage
 const { withCardPage, noteCardPage, resetCardPageForTests } = await import('../src/api.ts')
 const { readConfig } = await import('../src/liveRead.ts')
+const { givesRowBack } = await import('../src/triggers.ts')
 
 const src = (f) => readFileSync(new URL(`../src/${f}`, import.meta.url), 'utf8')
 const hook = src('proactive.ts')
@@ -136,7 +137,11 @@ test('wired: the watch starts again after the card, and the off arm keeps its ch
   const off = ask.indexOf('res.arm === ROW_SAME_PAGE_OFF_ARM')
   const dropped = ask.indexOf('if (disposed || !res || !res.show || !res.message || passed) {')
   assert.ok(off > 0 && dropped > off)
-  assert.match(ask, /if \(!disposed && !passed && res && !res\.show && res\.arm === ROW_SAME_PAGE_OFF_ARM\) \{\n(?:\s*\/\/[^\n]*\n)*\s+samePageOffRef\.current = true\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
+  assert.match(ask, /if \(!disposed && !passed && res && !res\.show && res\.arm === ROW_SAME_PAGE_OFF_ARM\) \{\n(?:\s*\/\/[^\n]*\n)*\s+samePageOffRef\.current = !givesRowBack\(momentPassed\(trigger, before, askedTrip\), rowOnly\)\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
+  // A form pressed again while the answer was on its way is a new send: the "on" arm asks again for it, so the
+  // "off" arm does too (the flag stays down); any other way the moment passed, or none, ends this page's asks.
+  assert.equal(givesRowBack('quote_form', true), true)
+  for (const other of [null, 'typing', 'hidden', 'popup', 'chat_opened']) assert.equal(givesRowBack(other, true), false)
   // The chance given back and the refusal still standing, the next tick would ask and count again: this page asks no
   // more after that answer (CodeRabbit #340); the next page starts with the chance free.
   const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'), hook.indexOf('const pointerEvents = ['))

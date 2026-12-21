@@ -198,6 +198,9 @@ test('the side follows the visit between the widget\'s events: the site\'s PostH
   assert.match(ph, /function watchVisit\(\): void \{\n\s+tagVisit\(\)\n\s+if \(visitWatched \|\| typeof window === 'undefined'\) return\n\s+visitWatched = true/)
   // The site's PostHog is watched for whether or not the widget's own copy was started.
   assert.match(ph, /if \(!sitePostHog\(\)\) watchSitePostHog\(window, tagVisit\)/)
+  // The site's own word about the choice: looked at right after it is carried out, and watched for anew (the first
+  // watch gives up after 30 minutes).
+  assert.match(ph, /document\.addEventListener\('bbc:consent', \(\) => \{\n\s+setTimeout\(\(\) => \{\n\s+tagVisit\(\)\n\s+if \(!sitePostHog\(\)\) watchSitePostHog\(window, tagVisit\)\n\s+\}, 0\)\n\s+\}\)/)
   // Another tab changed this browser's visitor id (the same key as api.ts), or cleared the storage.
   assert.match(ph, /const VISITOR_ID_KEY = 'bbc_visitor_id'/)
   assert.match(src('api.ts'), /const VISITOR_KEY = 'bbc_visitor_id'/)

@@ -105,6 +105,15 @@ function watchVisit(): void {
   visitWatched = true
   try {
     if (!sitePostHog()) watchSitePostHog(window, tagVisit)
+    // The site says when the visitor chose (ConsentBanner.astro: `bbc:consent`, sent just before it starts or stops
+    // its PostHog): looked at once that choice is carried out, and watched for anew, so a choice made after the
+    // watch above gave up (30 minutes) is still followed.
+    document.addEventListener('bbc:consent', () => {
+      setTimeout(() => {
+        tagVisit()
+        if (!sitePostHog()) watchSitePostHog(window, tagVisit)
+      }, 0)
+    })
     window.addEventListener('storage', (e) => {
       // key null: the whole storage was cleared.
       if (e.key === VISITOR_ID_KEY || e.key === null) tagVisit()

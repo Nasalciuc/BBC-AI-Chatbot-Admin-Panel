@@ -1354,8 +1354,10 @@ export function useProactive({
         // The "off" arm of the row on the card's own page: asked and counted by the server, never shown. Its second
         // chance goes back, so the next page may still bring the row, as before the test. This page asks no more
         // (`samePageOffRef`, read by evaluate): the refusal still stands, and each tick would ask and count it anew
-        // (CodeRabbit #340).
-        samePageOffRef.current = true
+        // (CodeRabbit #340). Unless the form was pressed again while the answer was on its way: the "on" arm's row
+        // is dropped then and asked again for the new send (givesRowBack), so this arm asks again for it too, and
+        // the two arms answer the same visits.
+        samePageOffRef.current = !givesRowBack(momentPassed(trigger, before, askedTrip), rowOnly)
         giveBack()
         release()
         return
