@@ -28,6 +28,7 @@ import {
   SOURCES_RESTRICTED,
   suggestedEmail,
   summaryStamp,
+  askedForPersonLine,
   supportRows,
   tripNote,
   tripRows,
@@ -189,7 +190,7 @@ export function DetailsPanel(p: DetailsPanelProps) {
   // someone changed it to something else.
   const small = lead?.route_display && lead.route_display !== route ? lead.route_display : ''
   const tripTitle = conv.tunnel === 'support' ? 'Booking' : 'Trip'
-  const handoff = p.messages.find((m) => m.role === 'system' && /asked for a person|person/i.test(m.content))
+  const handoff = p.messages.find(askedForPersonLine)
   const firstAgent = p.messages.find((m) => m.role === 'agent')
   const firstReplyMin =
     handoff && firstAgent && new Date(firstAgent.created_at) > new Date(handoff.created_at)
