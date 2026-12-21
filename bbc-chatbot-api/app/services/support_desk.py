@@ -133,6 +133,7 @@ SUPPORT_HEALTH: dict[str, int] = {
     "lookup_not_found": 0,  # CRM booking lookups that found nothing (the intake goes on as before)
     "lookup_failed": 0,     # CRM booking lookups that failed (error, timeout, bad answer): the intake goes on
     "lookup_rate_limited": 0,  # CRM booking lookups refused with 429: the chat is handed over
+    "lookup_unauthorized": 0,  # of lookup_failed: the CRM refused the key (401, 403): the wrong key is set
     "answered_from_crm": 0, # status or refund questions answered from the CRM's booking
     "resolved_by_crm": 0,   # clients who needed nothing else after that answer
     "handed_quiet": 0,      # WhatsApp intakes the client left mid-way, handed to the CRM at its one reminder
@@ -166,7 +167,21 @@ def enabled(whatsapp: bool = False) -> bool:
 
 
 def health() -> dict:
-    return {**SUPPORT_HEALTH, "enabled": enabled(), "enabled_whatsapp": enabled(whatsapp=True)}
+    return {**SUPPORT_HEALTH, "enabled": enabled(), "enabled_whatsapp": enabled(whatsapp=True),
+            "lookup_key": lookup_key()[1]}
+
+
+def lookup_key() -> tuple[bytes, str]:
+    """The key the CRM booking lookup is signed with, and which one it is: "own" (crm_booking_lookup_key, read by
+    nothing else), "shared" (crm_chat_api_key, which signs the WhatsApp webhook too) or "none". Never the key in a
+    log or in /health: only which."""
+    from config.settings import settings
+
+    own = (settings.crm_booking_lookup_key or "").strip()
+    if own:
+        return own.encode(), "own"
+    shared = (settings.crm_chat_api_key or "").strip()
+    return (shared.encode(), "shared") if shared else (b"", "none")
 
 
 def _now() -> datetime:
@@ -1193,8 +1208,13 @@ class _RateLimited(Exception):
     """The CRM answered 429: too many lookups (10 per number per 10 minutes, 120 a minute in all)."""
 
 
+class _Unauthorized(Exception):
+    """The CRM answered 401 or 403: it does not know the key the lookup was signed with."""
+
+
 async def booking_lookup(phone: str, reference: Optional[str], email: Optional[str]) -> tuple[str, list[dict]]:
-    """The CRM's booking lookup (contract v2), signed as the WhatsApp channel's calls are. ("found", bookings),
+    """The CRM's booking lookup (contract v2), signed the way the WhatsApp channel's calls are, with its own key
+    when one is set (lookup_key). ("found", bookings),
     ("not_found", []), ("rate_limited", []) (429: the caller hands over) or ("failed", []): a failure is told apart from nothing found, and counted. Never raises; nothing
     about the person is logged."""
     import httpx
@@ -1202,7 +1222,7 @@ async def booking_lookup(phone: str, reference: Optional[str], email: Optional[s
     from app.services.whatsapp_channel import sign
     from config.settings import settings
 
-    secret = (settings.crm_chat_api_key or "").strip().encode()
+    secret, which = lookup_key()
     url = (settings.crm_booking_lookup_url or "").strip()
     if not secret or not url:
         SUPPORT_HEALTH["lookup_failed"] += 1
@@ -1219,8 +1239,10 @@ async def booking_lookup(phone: str, reference: Optional[str], email: Optional[s
             resp = await client.post(url, content=body, headers=headers)
         if resp.status_code == 429:
             raise _RateLimited()
+        if resp.status_code in (401, 403):
+            raise _Unauthorized(f"HTTP {resp.status_code}")
         if resp.status_code != 200:
-            # 401 (key), 422, 503 with X-WhatsApp-Off: 1 (the CRM's desk is off): the intake goes on as before.
+            # 422, 503 with X-WhatsApp-Off: 1 (the CRM's desk is off): the intake goes on as before.
             off = " (CRM desk off)" if resp.headers.get("X-WhatsApp-Off") == "1" else ""
             raise ValueError(f"HTTP {resp.status_code}{off}")
         return resp.json()
@@ -1232,6 +1254,12 @@ async def booking_lookup(phone: str, reference: Optional[str], email: Optional[s
         logger.warning(f"[support] the CRM booking lookup is rate limited (429, {type(e).__name__}): the chat is "
                        f"handed over")
         return "rate_limited", []
+    except _Unauthorized as e:
+        SUPPORT_HEALTH["lookup_failed"] += 1
+        SUPPORT_HEALTH["lookup_unauthorized"] += 1
+        logger.error(f"[support] the CRM refused the booking lookup's key ({e}; the key in use: {which}): "
+                     "the intake goes on without the lookup")
+        return "failed", []
     except Exception as e:
         SUPPORT_HEALTH["lookup_failed"] += 1
         logger.warning(f"[support] the CRM booking lookup failed: {type(e).__name__}"
