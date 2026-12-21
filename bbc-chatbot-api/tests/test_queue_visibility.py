@@ -735,17 +735,53 @@ class TestEverybodyWhoAskedIsRead:
         assert await READ_THE_PEOPLE() == [{"email": "a@example.org", "tunnel_scope": "all"}] and len(fake.log) == 1
 
     @pytest.mark.asyncio
-    async def test_the_read_stops_at_its_ceiling_and_says_so(self, monkeypatch, caplog):
+    async def test_there_is_no_ceiling_the_one_support_person_after_2000_sales_people_is_read(self, monkeypatch):
+        from app.db import supabase as sb
+
+        people = [{"id": f"u{i:05d}", "email": f"s{i}@example.org", "tunnel_scope": "sales"} for i in range(2000)] + [
+            {"id": "u99999", "email": "support.lead@example.org", "tunnel_scope": "support"}]
+
+        def answer(asked):
+            (_, after), = asked.get("gt", [("id", "")])
+            return [p for p in people if p["id"] > after][:asked["limit"][0][0]]
+
+        fake = FakeDb(answer)
+        monkeypatch.setattr(sb, "get_client", lambda: fake)
+        monkeypatch.setattr(sb, "_run_sync", _inline)
+        got = await READ_THE_PEOPLE()
+        assert len(got) == 2001 and got[-1]["tunnel_scope"] == "support"
+        assert not hasattr(sb, "QUEUE_ALERT_PEOPLE_MAX")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("last_id", ["u1", None])
+    async def test_a_full_page_that_does_not_move_the_reading_on_ends_it_and_says_so(
+            self, monkeypatch, caplog, last_id):
+        """A database that answered the same full page for ever (or rows with no id) would otherwise never end."""
         from app.db import supabase as sb
 
         page = sb.QUEUE_ALERT_PEOPLE_PAGE
-        fake = FakeDb(lambda asked: [{"id": "u1", "email": "a@example.org", "tunnel_scope": "all"}] * page)
+        fake = FakeDb(lambda asked: [{"id": last_id, "email": "a@example.org", "tunnel_scope": "all"}] * page)
         monkeypatch.setattr(sb, "get_client", lambda: fake)
         monkeypatch.setattr(sb, "_run_sync", _inline)
         with caplog.at_level("WARNING", logger="app.db.supabase"):
             got = await READ_THE_PEOPLE()
-        assert len(got) == sb.QUEUE_ALERT_PEOPLE_MAX == len(fake.log) * page
-        assert any("the rest are not read" in r.getMessage() for r in caplog.records)
+        assert len(fake.log) == (2 if last_id else 1) and len(got) == len(fake.log) * page
+        assert any("did not move past the last id read" in r.getMessage() for r in caplog.records)
+
+
+    @pytest.mark.asyncio
+    async def test_a_later_page_of_rows_with_no_id_ends_the_reading_too(self, monkeypatch):
+        from app.db import supabase as sb
+
+        page = sb.QUEUE_ALERT_PEOPLE_PAGE
+
+        def answer(asked):
+            return [{"id": None if "gt" in asked else "u1", "email": "a@example.org", "tunnel_scope": "all"}] * page
+
+        fake = FakeDb(answer)
+        monkeypatch.setattr(sb, "get_client", lambda: fake)
+        monkeypatch.setattr(sb, "_run_sync", _inline)
+        assert len(await READ_THE_PEOPLE()) == 2 * page and len(fake.log) == 2
 
 
 class TestStalledTunnelsPastTheSample:

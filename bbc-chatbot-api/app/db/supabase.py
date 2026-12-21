@@ -7341,9 +7341,9 @@ def _stalled_by_tunnel(rows: list, now) -> dict:
     return out
 
 
-# The people with users.queue_alerts on are read a page at a time, up to this many.
+# The people with users.queue_alerts on are read a page at a time, all of them: there is no ceiling, because
+# whoever falls past one could be the only person of the tunnel that stalled.
 QUEUE_ALERT_PEOPLE_PAGE = 200
-QUEUE_ALERT_PEOPLE_MAX = 2000
 # get_queue_stats reads this many waiting chats, the oldest first.
 QUEUE_SAMPLE_ROWS = 200
 # conversations.tunnel: a chat with none is a sales chat (the column's default).
@@ -7392,7 +7392,7 @@ async def get_queue_alert_recipients() -> Optional[list]:
         # read cut short could keep only people of the other tunnel. Each page starts after the last id read, not
         # at an offset: a person switched off between two pages would move everybody after them up by one, and the
         # first of the next page would be skipped.
-        for _ in range(QUEUE_ALERT_PEOPLE_MAX // QUEUE_ALERT_PEOPLE_PAGE):
+        while True:
             def ask(after=after):
                 q = (db_client.table("users").select("id, email, tunnel_scope")
                      .eq("queue_alerts", True).eq("is_active", True))
@@ -7404,10 +7404,13 @@ async def get_queue_alert_recipients() -> Optional[list]:
             people.extend(page)
             if len(page) < QUEUE_ALERT_PEOPLE_PAGE:
                 break
-            after = page[-1].get("id")
-        else:
-            logger.warning(f"get_queue_alert_recipients: more than {QUEUE_ALERT_PEOPLE_MAX} people asked for the "
-                           "queue alert, the rest are not read")
+            last = page[-1].get("id")
+            if last is None or last == after:
+                # A full page that does not move the reading on would be read for ever: it ends here, and says so.
+                logger.warning(f"get_queue_alert_recipients: a page of {len(page)} people did not move past the last "
+                               "id read, the people after it are not read")
+                break
+            after = last
         return [{"email": r.get("email"), "tunnel_scope": r.get("tunnel_scope")}
                 for r in people if (r.get("email") or "").strip()]
     except Exception as e:
