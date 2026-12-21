@@ -1133,17 +1133,18 @@ async def _queue_alert_people(stats: dict) -> tuple:
                  if (p.get("tunnel_scope") or "sales") == "all" or (p.get("tunnel_scope") or "sales") in stalled)
 
 
-async def _nobody_online(stats: dict) -> bool:
+async def _nobody_online(stats: dict) -> Optional[bool]:
     """True only when it is KNOWN that no operator who could take a stalled chat is online (the stalled tunnels'
-    operators and those who see every tunnel). False when someone is, when it could not be read (the alert then
-    goes on as before: never quieter for a read that failed) and while QUEUE_ALERT_OFFLINE_ONCE is off."""
+    operators and those who see every tunnel), False when it is known that someone is. None when it is not known:
+    it could not be read, or QUEUE_ALERT_OFFLINE_ONCE is off. The alert then goes by the cooldown and the queue's
+    growth alone, as before: never quieter for a read that failed, and never said early as if someone had come."""
     from app.flags import flag
     from config.settings import settings
 
     if not bool(flag("QUEUE_ALERT_OFFLINE_ONCE", True)):
-        return False
-    return await db.count_online_operators(_stalled_tunnels(stats),
-                                           timeout_seconds=settings.agent_timeout_seconds) == 0
+        return None
+    online = await db.count_online_operators(_stalled_tunnels(stats), timeout_seconds=settings.agent_timeout_seconds)
+    return None if online is None else online == 0
 
 
 def _stalled_tunnels(stats: dict) -> list:
@@ -1262,11 +1263,14 @@ async def run_queue_stall_alert() -> dict:
         _told_offline = tuple(_QUEUE_ALERT.get("told_offline") or ())
         _held = bool(_told_offline)
         _tunnels = _stalled_tunnels(stats)
-        nobody = await _nobody_online(stats) if (_cooled or _grew or _held) else False
+        who = await _nobody_online(stats) if (_cooled or _grew or _held) else None
+        nobody = who is True
         if _held and nobody and set(_tunnels) <= set(_told_offline):
             QUEUE_ALERT_HEALTH["offline_held"] += 1
             return {"state": "suppressed", "waiting": waiting, "nobody_online": True}
-        if not (_cooled or _grew or _held):
+        # The hold alone says it again only when someone is KNOWN to be online (or a tunnel was not said). Who is
+        # online not known: the cooldown and the growth decide, and the hold stays for the minute it is known.
+        if not (_cooled or _grew or (_held and who is not None)):
             return {"state": "suppressed", "waiting": waiting}
         sent = False
         people: tuple = ()

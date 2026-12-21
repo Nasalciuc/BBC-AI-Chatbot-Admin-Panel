@@ -41,6 +41,7 @@ class World:
         self.rows: list[tuple] = []
         self.order: list[str] = []
         self.ids: list = []
+        self.times: list = []
         self.patch_ok = [True] * 10
         self.lead = {"origin_code": "LAX", "destination_code": "LHR"} if lead is None else lead
         self.result = {"sent": 1, "parts": 1, "parts_sent": 1} if sent is None else sent
@@ -82,6 +83,7 @@ class World:
         self.order.append("row")
         self.rows.append((cid, role, content, model_used, kw.get("outbound")))
         self.ids.append(kw.get("message_id"))
+        self.times.append(kw.get("created_at"))
         return {"id": "r1", "role": role, "content": content}
 
     def states(self):
@@ -170,6 +172,7 @@ async def test_on_the_chat_is_marked_then_written_to_then_the_line_is_kept(monke
     assert w.shown == [("c1", {"id": "r1", "role": "ai", "content": fu.ASK_CONTACT})], \
         "an agent with the chat open on the live stream sees the line without a refetch"
     assert w.ids == [fu.line_id("c1")] and fu.line_id("c1") != fu.note_id("c1") != fu.line_id("c2")
+    assert w.times == [None], "stored as it goes: the insert's own time"
     assert [p[1][fu.KEY].get("note") for p in w.patches] == ["owed", "owed", "said"], \
         "its line is owed to the chat until it is stored"
     assert w.patches[1][1][fu.KEY]["words"] == "contact"
@@ -574,6 +577,7 @@ async def test_the_line_of_a_follow_up_that_went_is_stored_by_a_later_run_and_ne
     out = await fu.run_messenger_follow_up()
     assert out == {"state": "on", "would_send": 0, "sent": 0, "failed": 0} and not w.sends
     assert w.rows == [("c1", "ai", text, fu.MODEL, False)] and w.ids == [fu.line_id("c1")]
+    assert w.times == ["2026-12-21T12:00:00+00:00"], "under the time it went: an answer since stays after it"
     assert w.shown == [("c1", {"id": "r1", "role": "ai", "content": text})], "and shown live"
     assert w.patches == [("c1", {fu.KEY: {**mark, "note": "said"}})]
     assert fu.FOLLOW_UP_HEALTH["row_unsaved"] == 0 and fu.FOLLOW_UP_HEALTH["sent"] == 0
@@ -911,3 +915,15 @@ def test_migration_061_only_rewrites_the_page_s_two_automatic_texts():
     assert "SET role = 'system'" in body and f"model_used = '{mc.PAGE_MODEL}'" in body
     assert mc.PAGE_LINE.split("{text}")[0] in body, "the same words the code writes"
     assert body.count(" LIKE '") == 2 and "DELETE" not in body.upper() and "conversations c\nSET" not in body
+
+
+@pytest.mark.asyncio
+async def test_the_time_a_late_line_was_said_reaches_the_insert_and_no_other_message_carries_one(monkeypatch):
+    stored = AsyncMock(return_value={"id": "m1", "role": "ai", "content": "x"})
+    monkeypatch.setattr(db, "add_message", stored)
+    said = "2026-12-21T12:00:00+00:00"
+    await conversation_service.add_message("c1", "ai", "x", model_used=fu.MODEL, outbound=False,
+                                           message_id="m1", created_at=said)
+    assert stored.await_args.kwargs == {"message_id": "m1", "created_at": said}
+    await conversation_service.add_message("c1", "ai", "x", model_used=fu.MODEL, outbound=False, message_id="m1")
+    assert stored.await_args.kwargs == {"message_id": "m1"}

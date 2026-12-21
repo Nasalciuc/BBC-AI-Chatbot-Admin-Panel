@@ -277,14 +277,17 @@ async def _one(conv: dict, how: str) -> Optional[str]:
     return "failed"
 
 
-async def _keep(cid: str, mark: dict) -> bool:
+async def _keep(cid: str, mark: dict, late: bool = False) -> bool:
     """Skye's line of a follow-up that went, stored in the chat under its one id (a save made again brings the row
     stored before) and shown live. True once it is stored: the mark then stops saying it is owed. Not stored, a
-    later run stores it (_owed_notes): only the line, never the send."""
+    later run stores it (_owed_notes, `late`): only the line, never the send, and under the time it went, so a
+    person's answer that came meanwhile stays after it in the thread."""
     from app.services.conversation_service import add_message
 
     text = ASK_CONTACT if mark.get("words") == "contact" else ASK_TRIP
-    row = await add_message(cid, "ai", text, model_used=MODEL, outbound=False, message_id=line_id(cid))
+    went = _when(mark.get("at")) if late else None
+    row = await add_message(cid, "ai", text, model_used=MODEL, outbound=False, message_id=line_id(cid),
+                            **({"created_at": went.isoformat()} if went else {}))
     if not row:
         return False
     await _show(cid, row)
@@ -339,7 +342,7 @@ async def _owed_notes() -> None:
             continue
         try:
             if mark.get("state") == "sent":
-                if not await _keep(conv["id"], mark):
+                if not await _keep(conv["id"], mark, late=True):
                     FOLLOW_UP_HEALTH["row_unsaved"] += 1
                 continue
             if mark.get("state") != "sending":

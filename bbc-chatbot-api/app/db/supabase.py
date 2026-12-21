@@ -541,8 +541,13 @@ async def add_message(
     *,
     message_id: Optional[str] = None,
     on_stored: Optional[Callable[[dict], None]] = None,
+    created_at: Optional[str] = None,
 ) -> Optional[dict]:
     """Insert a message. Never loses a message.
+
+    `created_at`: the time the row carries instead of the insert's own, for a line stored after the fact (Skye's
+    follow-up whose row could not be stored when it went): the thread keeps it where it was said. The chat's
+    clocks then only catch up to it, never back from a newer message's.
 
     `message_id`: the row's id, fixed by the caller from what the message is (a Messenger event and its part), so
     an insert made again finds the row an earlier one stored, its answer lost included: that row comes back as a
@@ -569,6 +574,8 @@ async def add_message(
             payload["model_used"] = model_used
         if message_id:
             payload["id"] = message_id
+        if created_at:
+            payload["created_at"] = created_at
         try:
             insert = _run_sync(lambda: db.table("messages").insert(payload).execute(), idempotent=False,
                                label="messages")
@@ -605,7 +612,7 @@ async def add_message(
         if row:
             _stored(on_stored, row, conversation_id)
             await _touch_conversation_activity(
-                conversation_id, role, row.get("created_at")
+                conversation_id, role, row.get("created_at"), **({"catch_up": True} if created_at else {})
             )
         return row
     except Exception as e:

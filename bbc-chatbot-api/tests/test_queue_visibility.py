@@ -1256,6 +1256,30 @@ class TestNobodyOnline:
         assert email.await_count == 4
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("unknown", ["unread", "switched_off"])
+    async def test_who_is_online_not_known_is_not_someone_coming_online(self, monkeypatch, unknown):
+        """During a hold, a count that could not be read (or the switch turned off) sent the alert again at once,
+        inside the cooldown, as if an agent had come."""
+        _reset()
+        self._online(monkeypatch, 0)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+            if unknown == "unread":
+                self._online(monkeypatch, None)
+            else:
+                monkeypatch.setenv("QUEUE_ALERT_OFFLINE_ONCE", "false")
+            assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 1}, "inside the cooldown"
+            assert _QUEUE_ALERT["told_offline"] == ("sales",), "the hold waits for the minute it is known"
+            assert email.await_count == 1
+            # The cooldown over: said as before, with no word about who is online, and no hold from it.
+            self._later(16)
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+            assert "nobody_online" not in email.await_args.kwargs and _QUEUE_ALERT["told_offline"] == ()
+        assert email.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_an_alert_that_did_not_go_is_not_held(self, monkeypatch):
         _reset()
         self._online(monkeypatch, 0)
@@ -1378,7 +1402,7 @@ class TestAReopenedChatsAgeInTheLine:
 
         src = inspect.getsource(chat_api)
         at = src.index("client wrote again, reopening")
-        block = src[at:at + 700]
+        block = src[at:at + 900]
         assert 'if reopen_mode == "ai":' in block and "await db.restart_queue_age(req.conversation_id)" in block
-        assert block.index("restart_queue_age") < block.index("update_conversation"), \
+        assert block.index("await db.restart_queue_age(") < block.index("await db.update_conversation("), \
             "the age first: a queue read between the two writes must not cache the open chat with its old age"

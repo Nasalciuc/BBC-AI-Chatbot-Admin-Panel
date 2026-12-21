@@ -60,6 +60,18 @@ async def test_an_insert_made_again_finds_the_row_stored_before_and_stores_nothi
     touch.assert_awaited_once_with(CONV, "user", ROW["created_at"], catch_up=True)
 
 
+@pytest.mark.asyncio
+async def test_a_line_stored_after_the_fact_carries_the_time_it_was_said_and_only_catches_the_clocks_up():
+    said = "2026-12-21T12:00:00+00:00"
+    row, touch, call = await _add(_client(insert={**ROW, "created_at": said}), message_id=MID, created_at=said)
+    assert call.args[0]["created_at"] == said and call.args[0]["id"] == MID
+    touch.assert_awaited_once_with(CONV, "user", said, catch_up=True)
+    # Without one (every other message): the insert's own time, and the clocks set as before.
+    row, touch, call = await _add(_client(insert=ROW), message_id=MID)
+    assert "created_at" not in call.args[0]
+    touch.assert_awaited_once_with(CONV, "user", ROW["created_at"])
+
+
 class _Conversations:
     """The conversations table as a catch-up writes it: one UPDATE a clock, which lands only where its filter holds
     (the clock unset, or earlier than the row's time)."""

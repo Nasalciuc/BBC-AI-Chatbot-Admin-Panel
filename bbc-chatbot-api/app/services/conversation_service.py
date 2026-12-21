@@ -20,7 +20,7 @@ async def get_or_create_conversation(
 async def add_message(conversation_id: str, role: str, content: str,
                       model_used: Optional[str] = None, cost: float = 0.0,
                       live_extra: Optional[dict] = None, *, outbound: bool = True,
-                      message_id: Optional[str] = None):
+                      message_id: Optional[str] = None, created_at: Optional[str] = None):
     """Store a message and publish it. `live_extra` rides the published copy
     only — the operator's name and photo, which the messages table has no
     column for. This push is the first copy a client gets, and both consumers
@@ -56,6 +56,8 @@ async def add_message(conversation_id: str, role: str, content: str,
             follows.append(messenger_channel.place(conversation_id, role, stored, entry))
 
     kw: dict = {"message_id": message_id} if message_id else {}
+    if created_at:
+        kw["created_at"] = created_at       # a line stored after the fact keeps the time it was said (db.add_message)
     placed = outbound and role in ("ai", "agent", "system") and channel_on
     if placed:
         kw["on_stored"] = hand_on
