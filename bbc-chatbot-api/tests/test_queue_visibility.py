@@ -553,6 +553,17 @@ class TestMorePeopleThanOneEmailTakes:
         assert delta["people_copied"] == 20 and delta["people_missed"] == 5 and delta["alerts_failed"] == 0
         assert _QUEUE_ALERT["told"] == everyone[:20]
 
+        # super@'s own e-mail did not go: nobody was written to, all 25 are missed, and the next minute tries again.
+        _reset()
+        before = dict(cron.QUEUE_ALERT_HEALTH)
+        email = AsyncMock(return_value=False)
+        with patch.object(cron.db, "get_queue_stats", _stats(2, 200, {"sales": 2})), \
+             patch("app.services.email.send_queue_alert_email", email):
+            assert (await run_queue_stall_alert())["state"] == "email_failed"
+        delta = {k: cron.QUEUE_ALERT_HEALTH[k] - before[k] for k in before}
+        assert delta["people_missed"] == 25 and delta["people_copied"] == 0 and delta["alerts_failed"] == 1
+        assert email.await_count == 1 and _QUEUE_ALERT["told"] == ()
+
         _reset()
         email = AsyncMock(side_effect=[True, RuntimeError("smtp")])       # a raise is a miss too, not a lost alert
         with patch.object(cron.db, "get_queue_stats", _stats(2, 200, {"sales": 2})), \
@@ -674,21 +685,45 @@ class TestEverybodyWhoAskedIsRead:
         from app.db import supabase as sb
 
         page = sb.QUEUE_ALERT_PEOPLE_PAGE
-        people = [{"email": f"s{i}@example.org", "tunnel_scope": "sales"} for i in range(page * 2)] + [
-            {"email": "support.lead@example.org", "tunnel_scope": "support"}]
+        people = [{"id": f"u{i:04d}", "email": f"s{i}@example.org", "tunnel_scope": "sales"}
+                  for i in range(page * 2)] + [
+            {"id": "u9999", "email": "support.lead@example.org", "tunnel_scope": "support"}]
 
         def answer(asked):
-            (start, end), = asked["range"]
-            return people[start:end + 1]
+            (_, after), = asked.get("gt", [("id", "")])
+            return [p for p in people if p["id"] > after][:asked["limit"][0][0]]
 
         fake = FakeDb(answer)
         monkeypatch.setattr(sb, "get_client", lambda: fake)
         monkeypatch.setattr(sb, "_run_sync", _inline)
         got = await READ_THE_PEOPLE()
-        assert len(got) == page * 2 + 1 and got[-1]["tunnel_scope"] == "support", "the one support person, read last"
-        assert [q["range"] for q in fake.log] == [[(0, page - 1)], [(page, 2 * page - 1)], [(2 * page, 3 * page - 1)]]
+        assert len(got) == page * 2 + 1, "the one support person, read last"
+        assert got[-1] == {"email": "support.lead@example.org", "tunnel_scope": "support"}, "and no id in the answer"
+        assert [q.get("gt") for q in fake.log] == [None, [("id", f"u{page - 1:04d}")], [("id", f"u{2 * page - 1:04d}")]]
         assert all(q["order"] == [("id",)] and q["eq"] == [("queue_alerts", True), ("is_active", True)]
-                   for q in fake.log)
+                   and q["limit"] == [(page,)] and q["select"] == [("id, email, tunnel_scope",)] for q in fake.log)
+
+    @pytest.mark.asyncio
+    async def test_a_person_switched_off_between_two_pages_does_not_push_the_next_one_out(self, monkeypatch):
+        """With pages cut at an offset, switching off one of the first 200 moved the 201st to offset 199 and the
+        second page, starting at 200, never read them."""
+        from app.db import supabase as sb
+
+        page = sb.QUEUE_ALERT_PEOPLE_PAGE
+        people = [{"id": f"u{i:04d}", "email": f"p{i}@example.org", "tunnel_scope": "all"} for i in range(page + 1)]
+
+        def answer(asked):
+            (_, after), = asked.get("gt", [("id", "")])
+            out = [p for p in people if p["id"] > after][:asked["limit"][0][0]]
+            if "gt" not in asked:
+                people.pop(0)                                              # switched off after the first page
+            return out
+
+        fake = FakeDb(answer)
+        monkeypatch.setattr(sb, "get_client", lambda: fake)
+        monkeypatch.setattr(sb, "_run_sync", _inline)
+        got = await READ_THE_PEOPLE()
+        assert got[-1]["email"] == f"p{page}@example.org" and len(got) == page + 1
 
     @pytest.mark.asyncio
     async def test_a_short_first_page_is_one_read(self, monkeypatch):
@@ -704,7 +739,7 @@ class TestEverybodyWhoAskedIsRead:
         from app.db import supabase as sb
 
         page = sb.QUEUE_ALERT_PEOPLE_PAGE
-        fake = FakeDb(lambda asked: [{"email": "a@example.org", "tunnel_scope": "all"}] * page)
+        fake = FakeDb(lambda asked: [{"id": "u1", "email": "a@example.org", "tunnel_scope": "all"}] * page)
         monkeypatch.setattr(sb, "get_client", lambda: fake)
         monkeypatch.setattr(sb, "_run_sync", _inline)
         with caplog.at_level("WARNING", logger="app.db.supabase"):
@@ -935,8 +970,28 @@ async def test_the_flags_read_tells_a_missing_column_from_a_failed_read(monkeypa
         with caplog.at_level("INFO", logger="app.db.supabase"):
             assert await sb.get_queue_alert_flags(["u1"]) is None
         assert [r.levelname for r in caplog.records] == [level]
-    monkeypatch.setattr(sb, "_run_sync", missing)
-    assert await READ_THE_PEOPLE() is None, "the alert then tells super@ alone"
+    # The people of the alert, before 060: nobody can have asked, which is not a failed read (INFO, and []).
+    for boom, level, answer in ((missing, "INFO", []), (down, "WARNING", None)):
+        monkeypatch.setattr(sb, "_run_sync", boom)
+        caplog.clear()
+        with caplog.at_level("INFO", logger="app.db.supabase"):
+            assert await READ_THE_PEOPLE() == answer
+        assert [r.levelname for r in caplog.records] == [level]
+
+    class AnotherColumn(Exception):
+        code = "42703"
+
+    async def other(*a, **kw):
+        raise AnotherColumn("column users.is_active does not exist")
+
+    monkeypatch.setattr(sb, "_run_sync", other)
+    assert await READ_THE_PEOPLE() is None, "a column that should be there and is not is a failed read"
+
+    async def timed_out(*a, **kw):
+        raise TimeoutError("select ... where queue_alerts = true: timed out")
+
+    monkeypatch.setattr(sb, "_run_sync", timed_out)
+    assert await READ_THE_PEOPLE() is None, "a failure that only names the column is a failed read too"
 
     class Rows:
         data = [{"email": "a@example.org", "tunnel_scope": "all"}, {"email": " ", "tunnel_scope": "sales"},

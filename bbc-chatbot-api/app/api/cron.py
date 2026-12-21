@@ -1143,6 +1143,8 @@ async def _queue_alert_send(*, waiting: int, oldest: int, recovered: bool = Fals
     if super_too:
         first, rest = people[:QUEUE_ALERT_COPIES_MAX], people[QUEUE_ALERT_COPIES_MAX:]
         if not await send_queue_alert_email(**what, **({"also_to": first} if first else {})):
+            # Nobody was written to, the people of the later e-mails included: the caller tries again.
+            QUEUE_ALERT_HEALTH["people_missed"] += len(people)
             return False, ()
         reached.extend(first)
     for i in range(0, len(rest), QUEUE_ALERT_COPIES_MAX):

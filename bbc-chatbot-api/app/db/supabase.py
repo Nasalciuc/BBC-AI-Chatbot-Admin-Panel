@@ -7382,32 +7382,39 @@ async def _stalled_beyond_the_sample(db_client, stalled: dict, now) -> dict:
 
 async def get_queue_alert_recipients() -> Optional[list]:
     """The active people who asked to be told when the line stalls (users.queue_alerts, 060), as
-    [{"email", "tunnel_scope"}]. [] when nobody did. None when they could not be read (the column missing included):
-    the caller then tells super@ alone, and counts it."""
+    [{"email", "tunnel_scope"}]. [] when nobody did, and while the column is not there (060 not applied: nobody can
+    have asked; said at INFO). None when they could not be read: the caller then tells super@ alone, and counts it."""
     try:
         db_client = get_client()
         people: list = []
+        after = None
         # Every one of them, a page at a time: who is copied is decided after, by the tunnel that stalled, so a
-        # read cut short could keep only people of the other tunnel.
-        for start in range(0, QUEUE_ALERT_PEOPLE_MAX, QUEUE_ALERT_PEOPLE_PAGE):
-            res = await _run_sync(
-                lambda start=start: db_client.table("users")
-                .select("email, tunnel_scope")
-                .eq("queue_alerts", True)
-                .eq("is_active", True)
-                .order("id")
-                .range(start, start + QUEUE_ALERT_PEOPLE_PAGE - 1)
-                .execute()
-            )
-            page = res.data or []
+        # read cut short could keep only people of the other tunnel. Each page starts after the last id read, not
+        # at an offset: a person switched off between two pages would move everybody after them up by one, and the
+        # first of the next page would be skipped.
+        for _ in range(QUEUE_ALERT_PEOPLE_MAX // QUEUE_ALERT_PEOPLE_PAGE):
+            def ask(after=after):
+                q = (db_client.table("users").select("id, email, tunnel_scope")
+                     .eq("queue_alerts", True).eq("is_active", True))
+                if after is not None:
+                    q = q.gt("id", after)
+                return q.order("id").limit(QUEUE_ALERT_PEOPLE_PAGE).execute()
+
+            page = (await _run_sync(ask)).data or []
             people.extend(page)
             if len(page) < QUEUE_ALERT_PEOPLE_PAGE:
                 break
+            after = page[-1].get("id")
         else:
             logger.warning(f"get_queue_alert_recipients: more than {QUEUE_ALERT_PEOPLE_MAX} people asked for the "
                            "queue alert, the rest are not read")
-        return [r for r in people if (r.get("email") or "").strip()]
+        return [{"email": r.get("email"), "tunnel_scope": r.get("tunnel_scope")}
+                for r in people if (r.get("email") or "").strip()]
     except Exception as e:
+        if _is_missing_column_error(e) and "queue_alerts" in str(e):
+            # The state between the deploy and migration 060: nobody can have asked yet. Not a failed read.
+            logger.info("get_queue_alert_recipients: users.queue_alerts is not there yet (migration 060 not applied)")
+            return []
         logger.warning(f"get_queue_alert_recipients error: {type(e).__name__}: {e}")
         return None
 
