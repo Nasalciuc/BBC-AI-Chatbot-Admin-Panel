@@ -6735,27 +6735,41 @@ _FOLLOW_UP_COLUMNS = ("id, status, mode, tunnel, assigned_agent_id, metadata, la
                       "visitor_email, visitor_phone")
 
 
-async def get_messenger_follow_up_candidates(wrote_after: str, wrote_before: str, limit: int = 20) -> list[dict]:
+async def get_messenger_follow_up_candidates(wrote_after: str, wrote_before: str, limit: int = 20,
+                                             after_id: Optional[str] = None) -> list[dict]:
     """Open chats on Messenger in AI mode that no agent holds and no follow-up was decided for, whose person last
     wrote between `wrote_after` and `wrote_before` (the longest quiet first; a chat decided leaves this read, so it
     never stands before one that is not): what app.services.messenger_follow_up decides on, row by row (it
-    checks each again). A read that fails raises: "nobody to write to" is never told from "could not read"."""
+    checks each again). A read that fails raises: "nobody to write to" is never told from "could not read".
+
+    `after_id`: the next page. The rows after the one whose last message is `wrote_after` and whose id is
+    `after_id`, in the read's order (the time, then the id): chats of that same instant with a later id are still
+    brought, which a time alone would pass over."""
+    from datetime import datetime
+    from uuid import UUID
+
+    def _q():
+        q = (db_client.table("conversations")
+             .select(_FOLLOW_UP_COLUMNS)
+             .in_("status", list(OPEN_STATUSES))
+             .eq("mode", "ai")
+             .is_("assigned_agent_id", "null")
+             .eq("metadata->>chat_channel", "messenger")
+             .is_("metadata->>messenger_follow_up", "null"))
+        if after_id:
+            # Both go into a filter written by hand: only what parses as a time and as an id does (they raise).
+            at = datetime.fromisoformat(str(wrote_after).replace("Z", "+00:00")).isoformat()
+            q = q.or_(f'last_user_message_at.gt."{at}",'
+                      f'and(last_user_message_at.eq."{at}",id.gt.{UUID(str(after_id))})')
+        else:
+            q = q.gt("last_user_message_at", wrote_after)
+        return (q.lte("last_user_message_at", wrote_before)
+                .order("last_user_message_at").order("id")
+                .limit(limit)
+                .execute())
+
     db_client = get_client()
-    res = await _run_sync(
-        lambda: db_client.table("conversations")
-        .select(_FOLLOW_UP_COLUMNS)
-        .in_("status", list(OPEN_STATUSES))
-        .eq("mode", "ai")
-        .is_("assigned_agent_id", "null")
-        .eq("metadata->>chat_channel", "messenger")
-        .is_("metadata->>messenger_follow_up", "null")
-        .gt("last_user_message_at", wrote_after)
-        .lte("last_user_message_at", wrote_before)
-        .order("last_user_message_at")
-        .limit(limit)
-        .execute(),
-        label="cron",
-    )
+    res = await _run_sync(_q, label="cron")
     return res.data or []
 
 
@@ -6780,8 +6794,8 @@ async def get_messenger_follow_up_chat(conversation_id: str) -> Optional[dict]:
 
 
 async def get_messenger_follow_up_notes_owed(limit: int = 20) -> list[dict]:
-    """Chats whose follow-up Messenger did not confirm and whose line saying so to the agents is not stored yet
-    (metadata.messenger_follow_up.note = "owed"). A read that fails raises."""
+    """Chats whose follow-up may owe the agents a line (metadata.messenger_follow_up.note = "owed"): not confirmed
+    by Messenger with its line not stored yet, or still "sending". A read that fails raises."""
     db_client = get_client()
     res = await _run_sync(
         lambda: db_client.table("conversations")

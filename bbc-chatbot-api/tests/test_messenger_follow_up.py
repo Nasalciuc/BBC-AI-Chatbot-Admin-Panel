@@ -167,6 +167,7 @@ async def test_on_the_chat_is_marked_then_written_to_then_the_line_is_kept(monke
     assert w.shown == [("c1", {"id": "r1", "role": "ai", "content": fu.ASK_CONTACT})], \
         "an agent with the chat open on the live stream sees the line without a refetch"
     assert w.ids == [None]
+    assert [p[1][fu.KEY].get("note") for p in w.patches] == ["owed", None], "sent and written: no line is owed"
 
 
 @pytest.mark.asyncio
@@ -269,7 +270,10 @@ async def test_rows_not_owed_it_do_not_stand_before_a_chat_that_is(monkeypatch):
     assert out["sent"] == 1 and [s[1] for s in w.sends] == ["PSID1"] and w.patches[0][0] == "behind"
     first, second = w.read.await_args_list
     assert second.args[0] == with_contact[-1]["last_user_message_at"], "the next page starts after the last row"
-    assert second.args[1] == first.args[1] and second.kwargs == {"limit": fu.BATCH}
+    assert second.args[1] == first.args[1]
+    assert first.kwargs == {"limit": fu.BATCH, "after_id": None}
+    assert second.kwargs == {"limit": fu.BATCH, "after_id": with_contact[-1]["id"]}, \
+        "and after its id: chats of the same instant behind the page's end are not passed over"
 
 
 @pytest.mark.asyncio
@@ -291,6 +295,16 @@ async def test_the_pages_end_at_their_number_and_when_the_read_stops_moving(monk
     w = World(monkeypatch, same)
     await fu.run_messenger_follow_up()
     assert w.read.await_count == 2
+    # Pages of one instant with other ids are other pages: read on, to the short one.
+    def instant(start, n):
+        return [chat(id=f"t{start + i}", mode="human", last_user_message_at="2026-12-21T10:00:00+00:00")
+                for i in range(n)]
+
+    w = World(monkeypatch, [])
+    w.read.side_effect = [instant(0, fu.BATCH), instant(20, fu.BATCH), instant(40, 3)]
+    await fu.run_messenger_follow_up()
+    assert w.read.await_count == 3
+    assert [c.kwargs["after_id"] for c in w.read.await_args_list] == [None, "t19", "t39"]
 
 
 @pytest.mark.asyncio
@@ -398,8 +412,8 @@ async def test_a_follow_up_messenger_did_not_confirm_is_told_to_the_agents_and_n
     assert out["failed"] == 1 and out["sent"] == 0 and w.states() == ["sending", "unconfirmed", "unconfirmed"]
     assert w.rows == [("c1", "system", fu.UNCONFIRMED_NOTE, "template", False)]
     assert fu.FOLLOW_UP_HEALTH["unconfirmed"] == 1 and fu.FOLLOW_UP_HEALTH["failed"] == 0
-    assert [p[1][fu.KEY].get("note") for p in w.patches] == [None, "owed", "said"], \
-        "owed from the moment it is known, said once the line is stored"
+    assert [p[1][fu.KEY].get("note") for p in w.patches] == ["owed", "owed", "said"], \
+        "owed from the decision on, said once the line is stored"
     assert w.ids == [fu.note_id("c1")] and not w.shown
     assert w.patches[-1][1][fu.KEY] == {**w.patches[-2][1][fu.KEY], "note": "said"}
 
@@ -431,6 +445,41 @@ async def test_the_agents_line_not_stored_stays_owed_and_is_stored_by_a_later_ru
     assert later.patches == [("c1", {fu.KEY: {**mark, "note": "said"}})]
     assert later.owed.await_args.kwargs == {"limit": fu.BATCH}
     assert fu.FOLLOW_UP_HEALTH["note_unsaved"] == 1, "a row with no id is passed over, not a failure"
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_left_at_sending_is_told_to_the_agents_after_five_minutes_and_never_sent(monkeypatch):
+    """The process stopped in the middle of a send, or what became of it could not be written."""
+    monkeypatch.setenv("MESSENGER_FOLLOW_UP", "on")
+    w = World(monkeypatch, [chat()])
+    w.patch_ok = [True, False]                       # the decision is written, what became of the send is not
+    assert (await fu.run_messenger_follow_up())["sent"] == 1
+    left = w.patches[0][1][fu.KEY]
+    assert left["state"] == "sending" and left["note"] == "owed"
+
+    def owing(minutes):
+        return [{"id": "c1", "metadata": {fu.KEY: {**left, "at": ago(minutes=minutes)}}}]
+
+    young = World(monkeypatch, [])
+    young.owed.return_value = owing(4)
+    await fu.run_messenger_follow_up()
+    assert not young.rows and not young.patches and fu.FOLLOW_UP_HEALTH["unrecorded"] == 0, "still in flight"
+    old = World(monkeypatch, [])
+    old.owed.return_value = owing(6)
+    await fu.run_messenger_follow_up()
+    assert old.rows == [("c1", "system", fu.UNRECORDED_NOTE, "template", False)] and not old.sends
+    assert old.ids == [fu.note_id("c1")]
+    mark = old.patches[0][1][fu.KEY]
+    assert mark["state"] == "unrecorded" and mark["note"] == "said" and len(old.patches) == 1
+    assert fu.FOLLOW_UP_HEALTH["unrecorded"] == 1 and fu.STALE_MINUTES == 5
+    assert "not recorded" in fu.UNRECORDED_NOTE and fu.UNRECORDED_NOTE != fu.UNCONFIRMED_NOTE
+    # Its line not stored: not counted as told, still owed. A mark with no time is not in flight.
+    unsaved = World(monkeypatch, [])
+    unsaved.owed.return_value = [{"id": "c1", "metadata": {fu.KEY: {"state": "sending", "note": "owed"}}}]
+    monkeypatch.setattr(conversation_service, "add_message", AsyncMock(return_value=None))
+    await fu.run_messenger_follow_up()
+    assert fu.FOLLOW_UP_HEALTH["unrecorded"] == 1 and fu.FOLLOW_UP_HEALTH["note_unsaved"] == 1
+    assert not unsaved.patches
 
 
 @pytest.mark.asyncio
@@ -518,7 +567,7 @@ async def test_the_read_asks_for_the_window_and_a_batch(monkeypatch):
     now = datetime.now(timezone.utc)
     assert abs((now - datetime.fromisoformat(after)).total_seconds() - fu.WINDOW_HOURS * 3600) < 5
     assert abs((now - datetime.fromisoformat(before)).total_seconds() - fu.AFTER_MINUTES * 60) < 5
-    assert w.read.await_args.kwargs == {"limit": fu.BATCH}
+    assert w.read.await_args.kwargs == {"limit": fu.BATCH, "after_id": None}
     assert fu.AFTER_MINUTES == 20 and fu.WINDOW_HOURS == 23, "an hour inside Messenger's 24"
 
 
@@ -654,12 +703,32 @@ async def test_the_candidates_are_open_ai_unheld_messenger_chats_in_the_window_l
     assert asked["is_"] == [("assigned_agent_id", "null"), ("metadata->>messenger_follow_up", "null")], \
         "a chat decided leaves the read: it never stands before one that is not"
     assert "negated" not in asked
-    assert asked["gt"] == [("last_user_message_at", "2026-12-20T14:00:00+00:00")]
+    assert asked["gt"] == [("last_user_message_at", "2026-12-20T14:00:00+00:00")] and "or_" not in asked
     assert asked["lte"] == [("last_user_message_at", "2026-12-21T12:40:00+00:00")]
-    assert asked["order"] == [("last_user_message_at",)] and asked["limit"] == [(7,)]
+    assert asked["order"] == [("last_user_message_at",), ("id",)] and asked["limit"] == [(7,)]
     for column in ("id", "status", "mode", "tunnel", "assigned_agent_id", "metadata", "last_user_message_at",
                    "visitor_email", "visitor_phone"):
         assert column in asked["select"][0][0]
+
+
+@pytest.mark.asyncio
+async def test_the_next_page_starts_after_a_time_and_an_id(monkeypatch):
+    client = Client([])
+    monkeypatch.setattr(db, "get_client", lambda: client)
+    monkeypatch.setattr(db, "_run_sync", inline)
+    row = "0b6f1f0e-5a0c-4f6e-9a55-3c1d2e4f5a6b"
+    await REAL_CANDIDATES("2026-12-21T07:42:00.123456Z", "2026-12-21T12:40:00+00:00", limit=20, after_id=row)
+    asked, = client.log
+    at = "2026-12-21T07:42:00.123456+00:00"
+    assert asked["or_"] == [(f'last_user_message_at.gt."{at}",and(last_user_message_at.eq."{at}",id.gt.{row})',)]
+    assert "gt" not in asked and asked["lte"] == [("last_user_message_at", "2026-12-21T12:40:00+00:00")]
+    assert asked["order"] == [("last_user_message_at",), ("id",)]
+    assert asked["is_"][-1] == ("metadata->>messenger_follow_up", "null") and asked["eq"][0] == ("mode", "ai")
+    # What goes into the filter written by hand is a time and an id, or nothing is asked.
+    for time, ident in (("2026-12-21T07:42:00+00:00", "x),id.gt.0"), ('"),or(id.gt.0', row)):
+        with pytest.raises(ValueError):
+            await REAL_CANDIDATES(time, "2026-12-21T12:40:00+00:00", after_id=ident)
+    assert len(client.log) == 1
 
 
 @pytest.mark.asyncio
