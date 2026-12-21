@@ -1324,6 +1324,34 @@ class TestNobodyOnline:
         assert email.await_count == 3
 
     @pytest.mark.asyncio
+    async def test_a_recovered_tunnel_leaves_the_hold_also_while_who_is_online_is_not_known(self, monkeypatch):
+        _reset()
+        self._online(monkeypatch, 0)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email):
+            with patch.object(cron.db, "get_queue_stats", _stats(2, 200, {"sales": 1, "support": 1})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+            self._online(monkeypatch, None)
+            with patch.object(cron.db, "get_queue_stats", _stats(1, 300, {"sales": 1, "support": 0})):
+                assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 1}
+                assert _QUEUE_ALERT["told_offline"] == ("sales",)
+            # Known again, and support stalls again: a new stall, said.
+            self._online(monkeypatch, 0)
+            with patch.object(cron.db, "get_queue_stats", _stats(2, 400, {"sales": 1, "support": 1})):
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+            # The only held tunnel recovers as another stalls, who is online not known: the hold is kept, so the
+            # new tunnel is said the minute it is known that nobody is online.
+            _QUEUE_ALERT["told_offline"] = ("sales",)
+            self._online(monkeypatch, None)
+            with patch.object(cron.db, "get_queue_stats", _stats(2, 500, {"sales": 0, "support": 2})):
+                assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 2}
+                assert _QUEUE_ALERT["told_offline"] == ("sales",)
+                self._online(monkeypatch, 0)
+                assert (await run_queue_stall_alert())["state"] == "alerted"
+                assert _QUEUE_ALERT["told_offline"] == ("support",)
+        assert email.await_count == 3
+
+    @pytest.mark.asyncio
     async def test_people_who_could_not_be_read_are_not_everybody_having_heard(self, monkeypatch):
         """super@ alone was told because the people could not be read: held on that, the people were not looked
         for again for as long as nobody was online."""

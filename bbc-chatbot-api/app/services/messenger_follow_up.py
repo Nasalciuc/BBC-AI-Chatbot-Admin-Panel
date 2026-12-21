@@ -282,7 +282,7 @@ async def _keep(cid: str, mark: dict) -> bool:
     stored before) and shown live. True once it is stored: the mark then stops saying it is owed. Not stored, a
     later run stores it (_owed_notes): only the line, never the send. A line stored late carries the time it was
     stored, like every row: the panel's polls and live stream find rows by that time, and one put back in time
-    would be missed by an open chat. The mark keeps when the follow-up went."""
+    would be missed by an open chat. The mark keeps when the follow-up was decided, right before it went."""
     from app.services.conversation_service import add_message
 
     text = ASK_CONTACT if mark.get("words") == "contact" else ASK_TRIP
