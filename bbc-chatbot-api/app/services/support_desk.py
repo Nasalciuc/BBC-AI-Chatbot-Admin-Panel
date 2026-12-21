@@ -1271,10 +1271,12 @@ def _pick(bookings: list[dict], reference: Optional[str]) -> Optional[dict]:
 
 
 def _phone(cid: str, conv: dict) -> Optional[str]:
-    turn = _wa_turn(cid)
-    for value in (getattr(turn, "phone", None), (conv or {}).get("visitor_phone")):
-        if isinstance(value, str) and _PHONE.fullmatch(value.strip()):
-            return value.strip()
+    """The number the CRM's lookup may be asked with: the one the running WhatsApp turn came from, and no other.
+    The number stored on the chat is not proof of who writes now (a message that reached the chat any other way
+    would be answered with the number's booking), so without a WhatsApp turn there is no lookup."""
+    value = getattr(_wa_turn(cid), "phone", None)
+    if isinstance(value, str) and _PHONE.fullmatch(value.strip()):
+        return value.strip()
     return None
 
 
@@ -1371,7 +1373,8 @@ async def _from_crm(cid: str, message: str, conv: dict, state: dict,
                     answer: str) -> tuple[Optional[ChatResponse], str]:
     """WhatsApp, after the client's words are read: the CRM's booking, when the WhatsApp number found it, answers a
     status or a refund (then "anything else?") and tells the client a ticketing agent handles any other request; any
-    booking found hands over at once when it travels within 3 days. (None, lead-in) when the intake goes on as
+    booking found by the number hands over at once when it travels within 3 days (one found only by what the client
+    typed changes nothing the client sees). (None, lead-in) when the intake goes on as
     before."""
     from app.services.whatsapp_channel import localized
 
@@ -1393,11 +1396,11 @@ async def _from_crm(cid: str, message: str, conv: dict, state: dict,
     if crm.get("by_phone") is not True:
         # Found only by a reference or an e-mail the client typed: whoever knows them could be writing. The agent gets
         # the booking in the handover; the client is told nothing about it, and the intake goes on as before.
+        # Not even by handing over sooner: an intake that ends at once only for a reference that exists and flies
+        # within 3 days would tell a stranger both. "urgent" stays in the fields, so the agent sees it at the handover.
         if not crm.get("not_told"):
             crm["not_told"] = True
             SUPPORT_HEALTH["not_told"] += 1
-        if urgent:
-            reply = await _finish(cid, message, conv, state, lang, "the booking travels within 3 days", lead_in=answer)
         return reply, answer
     kind = fields.get("type")
     if kind in ("status", "refund") and not state.get("crm_answered"):

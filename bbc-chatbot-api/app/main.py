@@ -2,7 +2,7 @@
 
 import logging
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from config.settings import settings
@@ -33,6 +33,7 @@ from app.api.experiments import router as experiments_router
 from app.api.live_bot import router as live_bot_router
 from app.api.channels import router as channels_router
 from app.security.auth import get_current_user
+from app.security.channel_ids import refuse_channel_ids
 from app.security.request_logger import RequestLoggerMiddleware
 from app.security.ban_guard import BanGuardMiddleware
 
@@ -85,7 +86,8 @@ app.include_router(health_router, tags=["health"])
 app.include_router(canary_router, tags=["canary"])
 
 # Chat: PUBLIC (customer widget — no auth)
-app.include_router(chat_router, prefix="/api", tags=["chat"])
+# The widget's routes never take a WhatsApp or Messenger visitor id (app/security/channel_ids.py).
+app.include_router(chat_router, prefix="/api", tags=["chat"], dependencies=[Depends(refuse_channel_ids)])
 
 # Cron: PUBLIC with CRON_SECRET header (not JWT)
 app.include_router(cron_router, prefix="/api", tags=["cron"])
@@ -109,7 +111,6 @@ app.include_router(integration_router, prefix="/api", tags=["integration"])
 app.include_router(marketing_router, prefix="/api", tags=["integration"])
 
 # Admin: ALL PROTECTED by get_current_user (Basic + Bearer)
-from fastapi import Depends
 admin_deps = [Depends(get_current_user)]
 app.include_router(conversations_router, prefix="/api", tags=["conversations"], dependencies=admin_deps)
 app.include_router(leads_router,         prefix="/api", tags=["leads"],         dependencies=admin_deps)
@@ -189,6 +190,12 @@ async def startup() -> None:
 
     app.state.log_flush_task = asyncio.create_task(run_flush_forever(), name="log_flush")
 
+    # Public lists of hostile networks (Spamhaus DROP): read from Redis or downloaded a minute after the start, then
+    # once a day; never on a request (app/security/net_lists.py).
+    from app.security import net_lists
+
+    app.state.net_lists_task = net_lists.start_refresher()
+
 
 # How long a shutdown waits for the Messenger recovery to stop before the answers its process holds are written.
 RECOVER_STOP_S = 5.0
@@ -263,6 +270,9 @@ async def shutdown() -> None:
     log_flush_task = getattr(app.state, "log_flush_task", None)
     if log_flush_task is not None:
         log_flush_task.cancel()
+    net_lists_task = getattr(app.state, "net_lists_task", None)
+    if net_lists_task is not None:
+        net_lists_task.cancel()
     # The counts held back so far are written before the process goes, or a
     # deploy would erase them.
     from app.log_setup import CAP, GROUPING

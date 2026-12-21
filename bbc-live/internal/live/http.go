@@ -25,7 +25,7 @@ import (
 //	GET  /v1/live     the panel: who is on the site now            Authorization: Bearer <l1 token>
 //	POST /v1/claim    the panel: hold a visitor to say hello       Authorization: Bearer <l1 token>
 //	POST /v1/release  the panel: let them go                       Authorization: Bearer <l1 token>
-//	GET  /health
+//	GET  /health      up or not, for anyone; the counters with an owner, admin or dev token
 type Server struct {
 	Store *Store
 	Hub   *Hub
@@ -70,6 +70,9 @@ var (
 	claimRoles = map[string]bool{"sales": true}
 	claimLines = map[string]bool{"sales": true, "all": true}
 )
+
+// healthRoles read /health's numbers; everyone else reads only whether the service is up.
+var healthRoles = map[string]bool{"owner": true, "admin": true, "dev": true}
 
 // mayHold says whether the agent may hold a visitor to say hello.
 func mayHold(a token.Agent) bool { return claimRoles[a.Role] && claimLines[a.Tunnel] }
@@ -577,16 +580,23 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
 	redisOK := s.Store.Ping(ctx) == nil
+	status := http.StatusOK
+	if !redisOK {
+		status = http.StatusServiceUnavailable
+	}
+	// Anyone (Railway's check) learns whether it is up. The numbers are management's: a valid agent token of one of
+	// healthRoles. No token, a bad one or another role reads the same short answer, never an error.
+	raw := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if a, err := token.ReadAgent(raw, s.Secret, s.now()); err != nil || !healthRoles[a.Role] {
+		writeJSON(w, status, map[string]any{"ok": redisOK, "redis": redisOK})
+		return
+	}
 	c := &s.Counters
 	registry := map[string]any{}
 	if redisOK {
 		if open, queued, err := s.Store.Registry(ctx); err == nil {
 			registry["open"], registry["queued"] = open, queued
 		}
-	}
-	status := http.StatusOK
-	if !redisOK {
-		status = http.StatusServiceUnavailable
 	}
 	writeJSON(w, status, map[string]any{
 		"ok": redisOK, "redis": redisOK,

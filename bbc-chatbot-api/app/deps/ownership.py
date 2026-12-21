@@ -33,7 +33,10 @@ async def require_visitor_ownership(
 
     conv_visitor = conv.get("visitor_id")
     if not conv_visitor:
-        return  # legacy conv without visitor — allow
+        # A chat with no visitor id: open as before, counted; refused with OWNERLESS_CHATS_REFUSE on.
+        from app.security.channel_ids import ownerless
+        ownerless(conversation_id)
+        return
 
     # Conv HAS visitor_id — caller MUST prove ownership
     if not effective_id or effective_id != conv_visitor:

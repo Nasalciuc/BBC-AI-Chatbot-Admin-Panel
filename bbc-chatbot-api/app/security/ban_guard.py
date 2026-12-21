@@ -49,6 +49,23 @@ hours with curl (hidden paths, login guesses, SQL injection, guessed chat ids):
   browser navigation: counted, never banned, so one tap cannot lock out a
   visitor's address or the office's.
 
+More since 20 Dec 2026 (FAIL2BAN_ADVANCED: "shadow" by default, counted only; "on" enforces; "off"). What the attack
+showed the jails above still missed: nine requests in ten wore a made-up browser name ("Mozilla/5.0 (BBC recon)"),
+so the tool list never saw them; ~18,500 answers were 401 and ~9,200 were 405, and only a 404 counted as a scan;
+everything hung on one address; and nobody knew for two hours.
+- probe: the different /api paths one address is answered 401, 404 or 405 on, without a session of ours (an expired
+  one of ours is the panel after a night, not a probe): the 15th within 10 minutes bans it (1 h; a day for a tool);
+  Requests another site made a visitor's browser send (cross-site) are never theirs to be banned for; an address
+  past the limit is latched for the rest of the 10 minutes, once, and counted again after it;
+- fake_browser: a browser's name with no Accept-Language (every browser and in-app browser sends it; named crawlers
+  are left alone) is an HTTP tool: counted, and with "on" refused on the tool routes like curl;
+- network: the third address of one /24 (IPv6 /56) banned within a day bans the network for a day, a day each
+  time (no doubling), and only refused while these jails enforce;
+- recidive: the third ban of an address within 30 days is at least a week, the fifth a month (ban_store);
+- under attack: 300 such answers a minute over all addresses (FAIL2BAN_ATTACK_PER_MIN) send ONE email at once, in
+  the shadow too, and for 10 minutes the probe and scan limits halve and their bans last a day ("on").
+Redis failing no longer opens the door: the bans and counts are answered from this process (ban_store).
+
 Never banned: a request with a valid JWT (staff — its tripwires alert), the
 exact IPs in BAN_IGNORE_IPS (office, CRM; even inside a blocked network), the
 excluded paths.
@@ -67,6 +84,7 @@ import time
 from typing import Optional
 
 from app.flags import configured, flag
+from app.security import net_lists
 from app.security.behavior import WIDGET_BAIT_PATH
 
 logger = logging.getLogger(__name__)
@@ -91,6 +109,12 @@ FAIL2BAN_HEALTH = {
     "jwt_unreadable": 0,   # session tokens that could not even be parsed (too long, or made to break the parser)
     "networks_rejected": 0,  # parts of BLOCKED_NETWORKS that are no network or too wide: left out, logged as errors
     "ban_alert_failures": 0,  # ban emails that did not go: their addresses are kept for the next one
+    "advanced": "shadow",     # FAIL2BAN_ADVANCED as last read: off | shadow | on
+    "fake_browsers": 0,       # requests with a browser's name and no Accept-Language
+    "network_would_ban": 0,   # a third banned address of one network, in the shadow
+    "network_banned": 0,      # networks banned for a day
+    "attacks": 0,             # times the answers 401/404/405 of all addresses passed the per-minute limit
+    "attack_last": None,      # when the last one started (UTC)
     "by_jail": {},
 }
 
@@ -295,6 +319,109 @@ def in_blocked_network(ip: str) -> bool:
     return any(addr in net for net in blocked_networks())
 
 
+_ADVANCED_MODES = ("off", "shadow", "on")
+
+
+def advanced() -> str:
+    """FAIL2BAN_ADVANCED: "shadow" (default: the new jails are counted, nothing more is refused), "on", "off".
+    A word it does not know is the shadow: a typo neither bans nor switches the counting off."""
+    raw = str(flag("FAIL2BAN_ADVANCED", "shadow")).strip().lower()
+    mode = raw if raw in _ADVANCED_MODES else "shadow"
+    FAIL2BAN_HEALTH["advanced"] = mode
+    return mode
+
+
+def advanced_enforced() -> bool:
+    return advanced() == "on" and fail2ban_enforced()
+
+
+# ── probe: many different paths answered 401/404/405 ──
+_PROBE_STATUSES = (401, 404, 405)
+_PROBE_WINDOW = 10 * 60
+_PROBE_THRESHOLD = 15
+# While an attack period runs (under_attack): the probe's and the scan's limits.
+_PROBE_THRESHOLD_ATTACK = 8
+_SCAN_THRESHOLD_ATTACK = 3
+_PROBE_PATH_MAX = 200
+# An address past the limit is not counted path by path again for the rest of the window (a dictionary of 80,000
+# paths would otherwise sit in Redis): address -> until (monotonic).
+_PROBE_TRIPPED: dict[str, float] = {}
+
+# ── fake_browser ──
+# Named crawlers and monitors say "Mozilla/5.0 (compatible; ...)" or name themselves, and send no Accept-Language.
+_NAMED_AGENTS = ("compatible;", "bot", "crawl", "spider", "slurp", "facebookexternalhit", "lighthouse", "preview",
+                 "monitor", "uptime", "pingdom", "whatsapp", "telegram", "slack")
+
+
+def _fake_browser(headers: dict) -> bool:
+    """A browser's name on something that is no browser: "Mozilla/..." with no Accept-Language."""
+    ua = (headers.get("user-agent") or "").lower()
+    if not ua.startswith("mozilla/") or any(word in ua for word in _NAMED_AGENTS):
+        return False
+    return not (headers.get("accept-language") or "").strip()
+
+
+# ── network ──
+_NET_WINDOW = 24 * 3600
+_NET_THRESHOLD = 3
+_NET_PREFIX = {4: 24, 6: 56}
+# Never banned as a network: the platform's own and private ranges (an edge or a proxy seen as the peer).
+_INTERNAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "::1/128", "fc00::/7", "fe80::/10"))
+
+
+def _network_of(ip: str) -> str:
+    """The /24 (IPv6 /56) of an address out on the internet, "" for anything else."""
+    try:
+        addr = ipaddress.ip_address(_plain_ip(ip or ""))
+    except ValueError:  # noqa: silent — no address: no network
+        return ""
+    if any(addr.version == n.version and addr in n for n in _INTERNAL_NETWORKS):
+        return ""
+    return str(ipaddress.ip_network(f"{addr}/{_NET_PREFIX[addr.version]}", strict=False))
+
+
+# ── under attack ──
+_ATTACK_WINDOW = 60.0
+_ATTACK_HOLD = 10 * 60.0
+_ATTACK_PER_MIN = 300
+_ATTACK: dict = {"hits": None, "until": 0.0}
+
+
+def _attack_limit() -> int:
+    try:
+        return max(30, int(flag("FAIL2BAN_ATTACK_PER_MIN", _ATTACK_PER_MIN)))
+    except (TypeError, ValueError):  # noqa: silent — a value that is no number keeps the default
+        return _ATTACK_PER_MIN
+
+
+def _attack_note(now: Optional[float] = None) -> bool:
+    """One more 401/404/405 answered to an address without a session. True when this one starts an attack period
+    (the caller sends the one email): the last `limit` of them all fell within a minute and none is running."""
+    from collections import deque
+
+    now = time.monotonic() if now is None else now
+    limit = _attack_limit()
+    hits = _ATTACK["hits"]
+    if hits is None or hits.maxlen != limit:
+        hits = _ATTACK["hits"] = deque(hits or (), maxlen=limit)
+    hits.append(now)
+    if len(hits) < limit or now - hits[0] > _ATTACK_WINDOW or now < _ATTACK["until"]:
+        return False
+    _ATTACK["until"] = now + _ATTACK_HOLD
+    hits.clear()
+    import datetime as _dt
+    FAIL2BAN_HEALTH["attacks"] += 1
+    FAIL2BAN_HEALTH["attack_last"] = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    return True
+
+
+def under_attack(now: Optional[float] = None) -> bool:
+    """An attack period is running and the advanced jails enforce: their limits halve, their bans last a day."""
+    return (time.monotonic() if now is None else now) < _ATTACK["until"] and advanced_enforced()
+
+
 def _plain_ip(ip: str) -> str:
     """::ffff:1.2.3.4 is 1.2.3.4, and so is 0:0:0:0:0:ffff:102:304: an address of BAN_IGNORE_IPS passes however the
     edge, or the list, writes it. Parsed, not read by its first letters. An IPv4 address (no colon) is itself."""
@@ -472,6 +599,8 @@ class BanGuardMiddleware:
         try:
             if status_box["status"] == 404 and ctx.get("watch_404"):
                 await self._scan_strike(ctx)
+            if status_box["status"] in _PROBE_STATUSES and ctx.get("watch_probe"):
+                await self._probe_strike(ctx)
             if status_box["status"] in (403, 404) and ctx.get("watch_owned"):
                 await self._owned_strike(ctx)
         except Exception as e:  # noqa: silent — the strike count is best-effort, the reply already went
@@ -507,11 +636,8 @@ class BanGuardMiddleware:
         # blocked network past the block; an address of BAN_IGNORE_IPS inside a blocked network still passes as itself.
         net_ip = self._ip_from(scope, headers)
         ignored = _is_ignored(net_ip)
-        blocked_as = next(
-            (a for a in dict.fromkeys([net_ip, *_forwarded_addresses(scope, forwarded)])
-             if a and in_blocked_network(a) and not _is_ignored(a)),
-            None,
-        )
+        named = [a for a in dict.fromkeys([net_ip, *_forwarded_addresses(scope, forwarded)]) if a]
+        blocked_as = next((a for a in named if in_blocked_network(a) and not _is_ignored(a)), None)
         if blocked_as:
             FAIL2BAN_HEALTH["network_blocked"] += 1
             if blocked_as not in _NETWORK_LOGGED and len(_NETWORK_LOGGED) < 1000:
@@ -532,9 +658,25 @@ class BanGuardMiddleware:
         if ignored:
             return False
         staff = _has_valid_jwt(headers)
+        # Public lists of hostile networks (net_lists: Spamhaus DROP), read like BLOCKED_NETWORKS from every address
+        # the request names. The list is somebody else's file: it never reaches the paths excluded above, an ignored
+        # address or a signed-in operator, and it refuses only with FAIL2BAN_DROP_LIST on and the jails enforcing.
+        lists = net_lists.mode()
+        if lists != "off" and not staff:
+            listed_as = next((a for a in named if net_lists.listed(a) and not _is_ignored(a)), None)
+            if listed_as:
+                refuse = lists == "on" and fail2ban_enforced()
+                net_lists.note(listed_as, refuse)
+                if refuse:
+                    return True
         # An HTTP tool on the widget's or the login's routes: no visitor, no operator (_TOOL_UAS). Its scans count a
         # day, not an hour (_scan_strike).
         ctx["tool"] = _is_tool_ua(headers.get("user-agent", ""))
+        mode = advanced()
+        if mode != "off" and not ctx["tool"] and not staff and _fake_browser(headers):
+            # A browser's name without what every browser sends: counted; with "on" it is the tool it is.
+            FAIL2BAN_HEALTH["fake_browsers"] += 1
+            ctx["tool"] = mode == "on"
         tool_here = ctx["tool"] and not staff and _tool_route(path)
 
         store = get_store()
@@ -557,6 +699,14 @@ class BanGuardMiddleware:
         # Already banned? (staff with a valid session is never locked out by IP)
         if ip and not staff and await store.is_banned(ip):
             return self._enforce("existing", ip)
+        # Its network, banned for a day by three of its addresses. Read and refused only while the advanced jails
+        # enforce (FAIL2BAN_ADVANCED on AND FAIL2BAN_ENFORCE): not through _enforce, which the behaviour traps' own
+        # switch also opens (the reviewer of #338: a network refused with fail2ban in its shadow).
+        if ip and not staff and advanced_enforced():
+            net = _network_of(ip)
+            if net and await store.is_banned(f"net:{net}"):
+                FAIL2BAN_HEALTH["blocked"] += 1
+                return True
 
         if _carries_decoy_key(headers, scope.get("query_string", b"")):
             await self._trip(store, ip, "decoy_key", _BAN_WEEK, alert=True, staff=staff,
@@ -649,7 +799,15 @@ class BanGuardMiddleware:
                 ctx["watch_owned"] = True
 
         if not staff and ip and (path in _SCAN_PATH_EXACT or _seg_match_prefix(path, _SCAN_PATH_PREFIXES)):
-            ctx.update(watch_404=True)
+            # poisoned: a request another site made the visitor's browser send (<img> to our paths). It keeps the
+            # scan's own limit and hour, never the attack period's three and a day, and is never a probe of theirs,
+            # or any page could get our visitors banned; it still counts toward the attack alarm (the reviewer of
+            # #338).
+            ctx.update(watch_404=True, poisoned=_is_poisoned(headers))
+            # The panel after a night (a session of ours that ran out) asks its usual routes and is answered 401 on
+            # each: that is no probe.
+            if mode != "off" and _jwt_payload(headers, expired_ok=True) is None:
+                ctx.update(watch_probe=True, path=path)
         return False
 
     async def _tool_answer(self, store, ip: str) -> bool:
@@ -670,9 +828,48 @@ class BanGuardMiddleware:
     async def _scan_strike(self, ctx: dict) -> None:
         store, ip = ctx["store"], ctx["ip"]
         n = await store.strike(f"scan:{ip}", _SCAN_WINDOW)
-        if n >= _SCAN_THRESHOLD:
-            # An HTTP tool's scan is a day; a browser's (a stale link, a bot that renders) an hour.
-            await self._trip(store, ip, "scan", _BAN_24H if ctx.get("tool") else _BAN_1H, alert=False, staff=False)
+        # The attack period's lower limit counts only the 404s the address asked for itself: two a foreign page
+        # planted and one of the visitor's own are not a scanner's three (the reviewer of #338). The scan's own
+        # five counts them all, as before.
+        hot = False
+        if advanced_enforced() and not ctx.get("poisoned"):
+            own = await store.strike(f"scan-own:{ip}", _SCAN_WINDOW)
+            hot = under_attack() and own >= _SCAN_THRESHOLD_ATTACK
+        if hot or n >= _SCAN_THRESHOLD:
+            # An HTTP tool's scan is a day; a browser's (a stale link, a bot that renders) an hour. Under attack,
+            # a day.
+            day = ctx.get("tool") or hot
+            await self._trip(store, ip, "scan", _BAN_24H if day else _BAN_1H, alert=False, staff=False)
+
+    async def _probe_strike(self, ctx: dict) -> None:
+        """One more path this address was answered 401, 404 or 405 on. The 15th different one within 10 minutes is a
+        probe (the 8th under attack). Also feeds the count that says an attack is on."""
+        store, ip = ctx["store"], ctx["ip"]
+        now = time.monotonic()
+        if _attack_note(now):
+            await self._alert(f"under attack: {_attack_limit()} answers 401/404/405 within a minute to callers "
+                              f"without a session (latest ip={ip}). FAIL2BAN_ADVANCED={advanced()}: "
+                              + ("limits halved and bans a day for 10 minutes" if advanced_enforced()
+                                 else "counted only; set it to on to enforce"))
+        if ctx.get("poisoned"):
+            FAIL2BAN_HEALTH["poisoned_skipped"] += 1
+            return
+        hot = under_attack(now)
+        latched = _PROBE_TRIPPED.get(ip, 0) > now
+        if latched:
+            n = _PROBE_THRESHOLD
+        else:
+            n = await store.distinct(f"probe:{ip}", str(ctx.get("path") or "")[:_PROBE_PATH_MAX], _PROBE_WINDOW)
+        if n < (_PROBE_THRESHOLD_ATTACK if hot else _PROBE_THRESHOLD):
+            return
+        if not latched:
+            # Set once, when the count first reaches the limit, and never renewed: when it runs out the paths are
+            # counted again, so an address that goes quiet stops being a probe (the reviewer of #338).
+            if len(_PROBE_TRIPPED) > 10_000:
+                _PROBE_TRIPPED.clear()
+            _PROBE_TRIPPED[ip] = now + _PROBE_WINDOW
+        day = ctx.get("tool") or hot
+        await self._trip(store, ip, "probe", _BAN_24H if day else _BAN_1H, alert=True, staff=False, mode="advanced")
 
     async def _owned_strike(self, ctx: dict) -> None:
         """Two 403/404s on routes a visitor owns, inside 10 minutes: someone
@@ -778,7 +975,7 @@ def _allowed_origins() -> set[str]:
 _TOKEN_MAX = 4096
 
 
-def _jwt_payload(headers: dict) -> Optional[dict]:
+def _jwt_payload(headers: dict, *, expired_ok: bool = False) -> Optional[dict]:
     """The payload of the request's session token when it is ours and valid, else None. Nothing a client writes here
     may raise out of the guard: an exception in it lets the request through (__call__), past the bans and the tool's
     refusal. PyJWT reads the token's first part as JSON before it checks anything, and a few thousand "[" there end
@@ -795,7 +992,9 @@ def _jwt_payload(headers: dict) -> Optional[dict]:
         return None
     import jwt as _jwt
     try:
-        payload = _jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+        # expired_ok: signed by us, whenever it ran out (the probe jail's "the panel after a night"); never a session.
+        payload = _jwt.decode(token, settings.jwt_secret, algorithms=["HS256"],
+                              options={"verify_exp": not expired_ok})
     except _jwt.InvalidTokenError:  # noqa: silent — an invalid token simply means "no session" here
         return None
     except Exception as e:
@@ -820,7 +1019,8 @@ async def trip(store, ip: str, jail: str, seconds: int, *, alert: bool, staff: b
 
     mode: "fail2ban" (FAIL2BAN_ENFORCE), "behavior" (PR-15,
     BEHAVIOR_TRAPS_ENFORCE), "always" (the decoy key, the widget bait —
-    no shadow), "alert_only" (unproven IP or cross-site: counted, never banned)."""
+    no shadow), "alert_only" (unproven IP or cross-site: counted, never banned),
+    "advanced" (FAIL2BAN_ADVANCED on, and FAIL2BAN_ENFORCE)."""
     FAIL2BAN_HEALTH["by_jail"][jail] = FAIL2BAN_HEALTH["by_jail"].get(jail, 0) + 1
     if staff:
         FAIL2BAN_HEALTH["staff_alerts"] += 1
@@ -839,6 +1039,8 @@ async def trip(store, ip: str, jail: str, seconds: int, *, alert: bool, staff: b
         c = ctx or {}
         bh.record(jail, ip=ip, conversation_id=c.get("conv", ""), visitor_id=c.get("vid", ""),
                   enforced_now=enforce)
+    elif mode == "advanced":
+        enforce = advanced_enforced()
     else:
         enforce = fail2ban_enforced()
     if not enforce:
@@ -858,7 +1060,7 @@ async def _ban_identity(store, ip: str, jail: str, seconds: int, *, alert: bool)
     if not ip:
         return
     try:
-        eff, created = await store.ban(ip, jail, seconds)
+        eff, created = await store.ban(ip, jail, seconds, escalate=advanced_enforced())
     except Exception as e:
         # The ban is unconfirmed: it may or may not have landed, and if it did
         # this request can't know it was the one. So no row and no alert claim
@@ -874,6 +1076,7 @@ async def _ban_identity(store, ip: str, jail: str, seconds: int, *, alert: bool)
         FAIL2BAN_HEALTH["ban_already_held"] += 1
         return
     await record_ban_row(ip, jail, eff)
+    await _note_network(store, ip)
     if alert:
         # Every jail by its cooldown, the two that never wait too: the decoy key is public, and many addresses that
         # carry it were as many emails.
@@ -884,6 +1087,35 @@ async def _ban_identity(store, ip: str, jail: str, seconds: int, *, alert: bool)
                 rest = f" and {held - len(named)} more" if held > len(named) else ""
                 more = f" (+{held} bans in this jail since the last email: {', '.join(named)}{rest}; see the panel)"
             _ban_alert_sent(jail, ip, held, named, await _ops_alert(f"jail={jail} ip={ip} banned {eff}s{more}"))
+
+
+async def _note_network(store, identity: str) -> None:
+    """An address was banned: the third different one of its network within a day bans the network for a day
+    (counted only in the shadow). Never raises: the address's own ban already stands."""
+    try:
+        if advanced() == "off":
+            return
+        # "always:<ip>" and "net:<network>" are no addresses: no network of theirs, nothing counted.
+        net = _network_of(identity)
+        if not net or await store.distinct(f"netbans:{net}", identity, _NET_WINDOW) < _NET_THRESHOLD:
+            return
+        if not advanced_enforced():
+            FAIL2BAN_HEALTH["network_would_ban"] += 1
+            return
+        # A day, every time: the repeat doubling is an address's, and a network's ban said "a day".
+        eff, created = await store.ban(f"net:{net}", "network", _BAN_24H, repeat=False)
+        if not created:
+            return
+        FAIL2BAN_HEALTH["network_banned"] += 1
+        FAIL2BAN_HEALTH["by_jail"]["network"] = FAIL2BAN_HEALTH["by_jail"].get("network", 0) + 1
+        await record_ban_row(f"net:{net}", "network", eff or _BAN_24H)
+        due, held, named = _ban_alert_due("network", net)
+        if due:
+            _ban_alert_sent("network", net, held, named, await _ops_alert(
+                f"jail=network net={net} banned {eff or _BAN_24H}s: {_NET_THRESHOLD} of its addresses were "
+                "banned within a day"))
+    except Exception as e:
+        logger.warning(f"[ban-guard] network ban not evaluated: {type(e).__name__}")
 
 
 async def _ops_alert(text: str) -> bool:
@@ -1021,4 +1253,8 @@ def _reset_for_tests() -> None:
                            poisoned_skipped=0, ban_already_held=0, ban_errors=0,
                            alerts_suppressed=0, network_blocked=0, tool_clients=0, ban_alerts_held=0, skipped=0,
                            jwt_unreadable=0, ban_alert_failures=0, networks_rejected=0,
+                           advanced="shadow", fake_browsers=0, network_would_ban=0, network_banned=0,
+                           attacks=0, attack_last=None,
                            by_jail={})
+    _PROBE_TRIPPED.clear()
+    _ATTACK.update(hits=None, until=0.0)
