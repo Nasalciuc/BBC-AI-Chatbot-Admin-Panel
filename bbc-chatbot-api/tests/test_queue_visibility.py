@@ -1045,5 +1045,5 @@ def test_migration_060_adds_the_column_off_for_everybody():
 
     sql = (Path(__file__).resolve().parent.parent / "migrations" / "060_users_queue_alerts.sql").read_text()
     assert "ADD COLUMN IF NOT EXISTS queue_alerts boolean NOT NULL DEFAULT false" in sql
-    assert "APPLIED: nu" in sql and "lock_timeout" in sql and sql.count("BEGIN;") == sql.count("COMMIT;") == 1
+    assert "APPLIED: da" in sql and "lock_timeout" in sql and sql.count("BEGIN;") == sql.count("COMMIT;") == 1
 

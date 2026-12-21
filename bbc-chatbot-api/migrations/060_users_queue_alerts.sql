@@ -1,6 +1,6 @@
 -- 060 (21 Dec 2026): users.queue_alerts, who is e-mailed when a chat waits and nobody takes it.
 --
--- APPLIED: nu. The code of this PR runs without it: the queue alert then goes to super@ alone, as before, and the
+-- APPLIED: da (production, 21 Dec 2026, before the merge). The code of this PR runs without it: the queue alert then goes to super@ alone, as before, and the
 -- switch in Users & access answers "run migration 060 first". Run it before anyone is to get the alert by name.
 --
 -- Why: the queue alert (app.api.cron.run_queue_stall_alert) had one fixed address, super@. The Ticketing / CS team
