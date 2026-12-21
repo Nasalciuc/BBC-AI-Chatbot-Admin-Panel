@@ -12,6 +12,8 @@ import {
   emailTypo,
   lastActive,
   logWhen,
+  queueAlertHint,
+  canSetQueueAlert,
   roleChange,
   statusOf,
   tunnelFor,
@@ -52,6 +54,8 @@ test('a used invite with no sign-in since is not an expired invite', () => {
 test('the person panel starts clean for each person and says when the log failed', async () => {
   const { readFileSync } = await import('node:fs')
   const panel = readFileSync(new URL('../src/features/users/components/person-panel.tsx', import.meta.url), 'utf8')
+  assert.match(panel, /queueAlertHint\(user\.tunnel_scope\)/)
+  assert.match(panel, /disabled=\{!canSetQueueAlert\(canManage, ownerLock\) \|\| save\.isPending\}/)
   // A role picked (not saved) for one person is never offered for the next one.
   assert.match(panel, /if \(\(user\?\.id \?\? null\) !== shownId\) \{\s*setShownId\(user\?\.id \?\? null\)\s*setPendingRole\(null\)\s*setGiveTo\(''\)\s*setConfirmOff\(false\)/)
   // The changes to someone's access are shown to the people who can read them, and a failed read says so.
@@ -114,4 +118,31 @@ test('the access log in sentences', () => {
   assert.equal(accessSentence({ ...base, kind: 'invited', role: 'sales' }).text, 'invited Elena Vasile as Sales agent.')
   assert.equal(accessSentence({ ...base, kind: 'chats_on' }).text, 'turned on “Receives chats” for Elena Vasile.')
   assert.equal(accessSentence({ ...base, kind: 'deactivated' }).text, 'deactivated Elena Vasile.')
+})
+
+test('the e-mail-when-a-chat-waits switch: shown only when the server tells, and it says which chats', async () => {
+  // The tunnel saved on the person, which is what the server reads: not the role, and not a role picked and unsaved.
+  assert.equal(
+    queueAlertHint('all'),
+    'When any chat has waited 2 minutes with nobody on it. One e-mail for the queue, not one per chat; ' +
+      'again if more chats wait, or after 15 minutes.'
+  )
+  assert.match(queueAlertHint('support'), /^When a Ticketing \/ CS chat has waited 2 minutes/)
+  assert.match(queueAlertHint('sales'), /^When a sales chat has waited 2 minutes/)
+  assert.match(queueAlertHint(null), /^When a sales chat /, 'no tunnel saved reads as sales, as on the server')
+  assert.match(queueAlertHint('supervisor'), /^When a sales chat /, 'a role is not a tunnel')
+  assert.doesNotMatch(queueAlertHint('all'), /per stall/, 'the e-mail can repeat while a stall lasts')
+  // A person's own switch is theirs to move (unlike their role); another owner's is an owner's.
+  assert.equal(canSetQueueAlert(true, false), true)
+  assert.equal(canSetQueueAlert(true, true), false)
+  assert.equal(canSetQueueAlert(false, false), false)
+  const { readFileSync } = await import('node:fs')
+  const panel = readFileSync(new URL('../src/features/users/components/person-panel.tsx', import.meta.url), 'utf8')
+  // No field from the server (migration 060 not applied, or a reader who is no owner/admin/dev): no switch, rather
+  // than one that reads "off" for everybody.
+  assert.match(panel, /\{user\.queue_alerts !== undefined && \(/)
+  assert.match(panel, /checked=\{user\.queue_alerts === true\}/)
+  assert.match(panel, /save\.mutate\(\s*\{ queue_alerts: v \}/)
+  const api = readFileSync(new URL('../src/lib/api.ts', import.meta.url), 'utf8')
+  assert.match(api, /queue_alerts\?: boolean/)
 })

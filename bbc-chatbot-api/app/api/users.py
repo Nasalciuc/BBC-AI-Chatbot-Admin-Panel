@@ -116,6 +116,12 @@ async def list_users(
                         r["invite"] = f["invite"]
             except Exception as e:
                 logger.warning(f"list_users: sign-in facts unavailable: {e}")
+            # 060: who is e-mailed when the line stalls. Not known (the column missing, a failed read): the rows
+            # go without the field and the page shows no switch, instead of a switch that reads "off" for everybody.
+            alerts = await db.get_queue_alert_flags([r.get("id") for r in rows])
+            if alerts is not None:
+                for r in rows:
+                    r["queue_alerts"] = bool(alerts.get(r.get("id")))
         return {"success": True, "data": rows, "count": total}
     except Exception as e:
         logger.error(f"list_users error: {e}")
@@ -186,6 +192,10 @@ async def update_user(user_id: str, body: UserUpdate, request: Request, user: di
     if user_id == user.get("id") and "role" in payload and payload["role"] != target_role:
         raise HTTPException(403, "Nobody can change their own role")
 
+    # 060 not applied: the row has no such column, and the write would fail whole (reported as "User not found").
+    if "queue_alerts" in payload and "queue_alerts" not in existing:
+        raise HTTPException(409, "E-mail alerts per person are not set up yet: run migration 060 first")
+
     result = await db.update_user(user_id, payload)
     if not result:
         raise HTTPException(404, "User not found")
@@ -195,6 +205,17 @@ async def update_user(user_id: str, body: UserUpdate, request: Request, user: di
     for f in ("role", "tunnel_scope", "is_active"):
         if f in payload and payload.get(f) != existing.get(f):
             changed_fields.append(f)
+
+    # 060: who is told when the line stalls is a management decision too.
+    if "queue_alerts" in payload and bool(payload.get("queue_alerts")) != bool(existing.get("queue_alerts")):
+        await db.log_audit(
+            user_id=user.get("id"),
+            user_email=user.get("email"),
+            action="queue_alerts_toggle",
+            target_table="users",
+            target_id=user_id,
+            details={"from": bool(existing.get("queue_alerts")), "to": bool(payload.get("queue_alerts"))},
+        )
 
     # 033: a chat_enabled toggle is a management decision about a person and
     # leaves a row in audit_log (exists in production; formalised by 032).

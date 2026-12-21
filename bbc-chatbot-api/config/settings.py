@@ -230,6 +230,11 @@ class Settings(BaseSettings):
     # Ticketing / CS on WhatsApp (app.services.support_desk): the CRM's booking lookup, signed with crm_chat_api_key
     # as the WhatsApp channel's calls are (CRM-chatbot WhatsApp contract v2).
     crm_booking_lookup_url: str = "https://crm.buybusinessclass.com/api/channels/whatsapp/booking-lookup"
+    # A key of its own for that lookup (CRM_BOOKING_LOOKUP_KEY; security analysis of 20 Dec 2026, S13): the key that
+    # signs the WhatsApp webhook then no longer reads bookings if it leaks. Empty = the lookup is signed with
+    # crm_chat_api_key as before. Set it only once the CRM accepts it: a key the CRM does not know is a 401, counted
+    # (/health/detail → support_desk.lookup_unauthorized), and the intake goes on without the lookup.
+    crm_booking_lookup_key: str = ""
 
     # The marketing team's campaign monitoring (contracts/marketing.md, app/services/marketing_feed.py).
     # MARKETING_API_KEY: the key their system sends as X-API-Key to read the campaign results; empty = the two

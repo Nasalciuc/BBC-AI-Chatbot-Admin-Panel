@@ -1092,13 +1092,74 @@ async def run_db_saturation_alert() -> dict:
 
 
 # Anti-spam state for the queue alert. Per-instance, like the other counters.
-_QUEUE_ALERT: dict = {"last_sent_at": None, "last_count": 0, "active": False}
+# "told": the people copied by name on the alert that is open (users.queue_alerts): its recovery goes to the same.
+# "recovery_tries": a recovery of which super@ heard and some of the people did not is tried again for them alone,
+# QUEUE_RECOVERY_TRIES times in all (0 = super@ has not heard yet).
+_QUEUE_ALERT: dict = {"last_sent_at": None, "last_count": 0, "active": False, "told": (), "recovery_tries": 0}
+QUEUE_RECOVERY_TRIES = 5
 # In /health (`queue_alert`), per instance: the e-mails that went and those that didn't. A stall nobody was told
 # about is one the waiting client discovers (rule 2).
 QUEUE_ALERT_HEALTH: dict[str, int] = {"alerts_sent": 0, "alerts_failed": 0, "recoveries_sent": 0,
-                                      "recoveries_failed": 0}
+                                      "recoveries_failed": 0,
+                                      # Alerts for which the people to copy could not be read: super@ alone was told.
+                                      "recipients_unread": 0,
+                                      # People written to by name on the alerts that went (one per person per
+                                      # alert: the addresses the e-mails really carried).
+                                      "people_copied": 0,
+                                      # People an alert or a recovery was meant for and whose e-mail did not go
+                                      # (the 21st and later are written in e-mails of their own).
+                                      "people_missed": 0}
 QUEUE_ALERT_COOLDOWN_MINUTES = 15
-QUEUE_ALERT_AFTER_SECONDS = 120
+QUEUE_ALERT_AFTER_SECONDS = db.QUEUE_STALLED_AFTER_SECONDS
+
+
+async def _queue_alert_people(stats: dict) -> tuple:
+    """The addresses to copy on this alert: the people with users.queue_alerts on who see a tunnel in which a chat
+    has waited past the threshold ("all" sees every tunnel). () when nobody, and when they could not be read:
+    counted, and super@ is told all the same."""
+    people = await db.get_queue_alert_recipients()
+    if people is None:
+        QUEUE_ALERT_HEALTH["recipients_unread"] += 1
+        logger.warning("[queue-alert] the people to copy could not be read: super@ alone is told")
+        return ()
+    stalled = {t for t, n in (stats.get("stalled_by_tunnel") or {}).items() if n}
+    return tuple(p["email"].strip() for p in people
+                 if (p.get("tunnel_scope") or "sales") == "all" or (p.get("tunnel_scope") or "sales") in stalled)
+
+
+async def _queue_alert_send(*, waiting: int, oldest: int, recovered: bool = False, people: tuple = (),
+                            super_too: bool = True) -> tuple:
+    """One alert or one recovery, to super@ and to the people: (super@ was written to, the people written to).
+    The first e-mail is super@'s with as many people copied as one e-mail takes; the people past that get
+    e-mails of their own, and a person whose e-mail did not go is counted and is not among those written to.
+    super_too=False: super@ already heard, only the people are written to. (False, ()) when super@'s did not go:
+    nobody was told."""
+    from app.services.email import QUEUE_ALERT_COPIES_MAX, copied_addresses, send_queue_alert_email
+
+    people = tuple(copied_addresses(people))
+    what = {"waiting": waiting, "oldest_seconds": oldest, **({"recovered": True} if recovered else {})}
+    reached: list = []
+    rest = people
+    if super_too:
+        first, rest = people[:QUEUE_ALERT_COPIES_MAX], people[QUEUE_ALERT_COPIES_MAX:]
+        if not await send_queue_alert_email(**what, **({"also_to": first} if first else {})):
+            # Nobody was written to, the people of the later e-mails included: the caller tries again.
+            QUEUE_ALERT_HEALTH["people_missed"] += len(people)
+            return False, ()
+        reached.extend(first)
+    for i in range(0, len(rest), QUEUE_ALERT_COPIES_MAX):
+        batch = rest[i:i + QUEUE_ALERT_COPIES_MAX]
+        sent = False
+        try:
+            sent = await send_queue_alert_email(**what, also_to=batch, super_too=False)
+        except Exception as e:
+            logger.warning(f"[queue-alert] an e-mail to {len(batch)} of the people failed: {type(e).__name__}: {e}")
+        if sent:
+            reached.extend(batch)
+        else:
+            QUEUE_ALERT_HEALTH["people_missed"] += len(batch)
+            logger.warning(f"[queue-alert] {len(batch)} of the people were not written to: their e-mail did not go")
+    return True, tuple(reached)
 
 
 async def run_queue_stall_alert() -> dict:
@@ -1122,10 +1183,14 @@ async def run_queue_stall_alert() -> dict:
         if waiting == 0 or oldest < QUEUE_ALERT_AFTER_SECONDS:
             if _QUEUE_ALERT["active"]:
                 sent = False
+                reached: tuple = ()
+                told = tuple(_QUEUE_ALERT.get("told") or ())
+                tries = int(_QUEUE_ALERT.get("recovery_tries") or 0)
                 try:
-                    # The queue's own e-mail: it names no chat and links to the chats list.
-                    from app.services.email import send_queue_alert_email
-                    sent = await send_queue_alert_email(waiting=waiting, oldest_seconds=oldest, recovered=True)
+                    # The queue's own e-mail: it names no chat and links to the chats list. Once super@ heard
+                    # (tries > 0), only the people whose e-mail did not go are written to again.
+                    sent, reached = await _queue_alert_send(waiting=waiting, oldest=oldest, recovered=True,
+                                                            people=told, super_too=tries == 0)
                 except Exception as e:
                     logger.warning(f"[queue-alert] recovery email failed: {e}")
                 if not sent:
@@ -1133,9 +1198,24 @@ async def run_queue_stall_alert() -> dict:
                     QUEUE_ALERT_HEALTH["recoveries_failed"] += 1
                     logger.warning("[queue-alert] the queue recovered, and its e-mail did not go: again next minute")
                     return {"state": "recovered", "emailed": False}
+                if tries == 0:
+                    QUEUE_ALERT_HEALTH["recoveries_sent"] += 1
+                got = {a.lower() for a in reached}
+                left = tuple(a for a in told if a.lower() not in got)
+                if left and tries + 1 < QUEUE_RECOVERY_TRIES:
+                    # super@ heard; these people did not: they are written to again the next minute, alone.
+                    # For super@ this alert is over: a stall that comes back is a new alert, not a suppressed one.
+                    _QUEUE_ALERT["told"] = left
+                    _QUEUE_ALERT["last_count"] = 0
+                    _QUEUE_ALERT["recovery_tries"] = tries + 1
+                    return {"state": "recovered", "emailed": True, "people_left": len(left)}
+                if left:
+                    logger.error(f"[queue-alert] {len(left)} of the people never heard the queue recovered: "
+                                 f"their e-mail did not go in {QUEUE_RECOVERY_TRIES} tries")
                 _QUEUE_ALERT["active"] = False
                 _QUEUE_ALERT["last_count"] = 0
-                QUEUE_ALERT_HEALTH["recoveries_sent"] += 1
+                _QUEUE_ALERT["told"] = ()
+                _QUEUE_ALERT["recovery_tries"] = 0
                 return {"state": "recovered", "emailed": True}
             return {"state": "ok", "waiting": waiting}
         _last = _QUEUE_ALERT["last_sent_at"]
@@ -1147,9 +1227,10 @@ async def run_queue_stall_alert() -> dict:
         if not (_cooled or _grew):
             return {"state": "suppressed", "waiting": waiting}
         sent = False
+        people: tuple = ()
         try:
-            from app.services.email import send_queue_alert_email
-            sent = await send_queue_alert_email(waiting=waiting, oldest_seconds=oldest)
+            sent, people = await _queue_alert_send(waiting=waiting, oldest=oldest,
+                                                   people=await _queue_alert_people(stats))
         except Exception as e:
             logger.warning(f"[queue-alert] email failed: {e}")
         if not sent:
@@ -1158,6 +1239,15 @@ async def run_queue_stall_alert() -> dict:
             logger.warning(f"[queue-alert] {waiting} waiting, and the e-mail did not go")
             return {"state": "email_failed", "waiting": waiting}
         QUEUE_ALERT_HEALTH["alerts_sent"] += 1
+        # `people` are the addresses the e-mails really carried: one per person, none whose e-mail did not go.
+        QUEUE_ALERT_HEALTH["people_copied"] += len(people)
+        # Everybody told while this alert is open hears that it is over, also one told only at its first e-mail.
+        _told: dict = {}
+        for a in (*(_QUEUE_ALERT.get("told") or ()), *people):
+            _told.setdefault(a.lower(), a)
+        _QUEUE_ALERT["told"] = tuple(_told.values())
+        # A stall that came back before every person heard the last one was over: this alert's recovery is whole.
+        _QUEUE_ALERT["recovery_tries"] = 0
         _QUEUE_ALERT["last_sent_at"] = now
         _QUEUE_ALERT["last_count"] = waiting
         _QUEUE_ALERT["active"] = True

@@ -312,8 +312,12 @@ def _minutes(seconds: int) -> str:
     return f"{m} min" if m < 60 else f"{m // 60} h {m % 60:02d} min"
 
 
-async def send_queue_alert_email(*, waiting: int = 0, oldest_seconds: int = 0, recovered: bool = False) -> bool:
-    """The queue's own e-mail to super@ (cron.run_queue_stall_alert): how many wait for a person and since
+async def send_queue_alert_email(*, waiting: int = 0, oldest_seconds: int = 0, recovered: bool = False,
+                                 also_to: tuple = (), super_too: bool = True) -> bool:
+    """The queue's own e-mail to super@ (cron.run_queue_stall_alert), with the people who asked for it by name
+    copied (also_to; users.queue_alerts, 060; one e-mail takes QUEUE_ALERT_COPIES_MAX of them, the caller sends
+    the rest with super_too=False: to those people alone, super@ is not written twice): how many wait for a
+    person and since
     when, or that the line moves again. It names no chat and links to the chats list, where the queue is: it
     used to borrow the chat-waiting e-mail with "-" for a chat id, so its subject read "Chat (-) waiting" and
     its link opened a chat that doesn't exist (GET /api/conversations/- → 502, 20-21 Nov 2026).
@@ -335,6 +339,10 @@ async def send_queue_alert_email(*, waiting: int = 0, oldest_seconds: int = 0, r
         lead = ("1 client is waiting for a person and nobody has taken the chat." if waiting == 1
                 else f"{waiting} clients are waiting for a person and nobody has taken their chats.")
         detail = f"The oldest has waited {_minutes(oldest_seconds)}."
+    people = copied_addresses(also_to)[:QUEUE_ALERT_COPIES_MAX]
+    if not super_too and not people:
+        logger.warning("queue alert e-mail for the people alone, and no address to write to: not sent")
+        return False
     return await _send_super_inbox_email(
         subject=subject,
         html_body=(
@@ -344,7 +352,31 @@ async def send_queue_alert_email(*, waiting: int = 0, oldest_seconds: int = 0, r
         ),
         text_body=f"{lead}\n" + (f"{detail}\n" if detail else "") + f"\nOpen the chats: {link}",
         what="queue recovered email" if recovered else "queue stalled email",
+        **({"cc": _copied(people)} if super_too
+           else {"to_override": people[0], "cc": ", ".join(people[1:]) or None}),
     )
+
+
+# The people one alert e-mail copies (Postmark takes 50 recipients in all).
+QUEUE_ALERT_COPIES_MAX = 20
+
+
+def copied_addresses(addresses) -> list[str]:
+    """The people an alert can be written to, as the sender sees them: trimmed, each address once whatever its
+    case, never super@ itself (it is the To), nothing that is no address. Not cut to one e-mail's worth: the
+    caller sends QUEUE_ALERT_COPIES_MAX an e-mail."""
+    to = (settings.super_alert_email or "").strip().lower()
+    seen: dict[str, str] = {}
+    for a in addresses or ():
+        a = (a or "").strip()
+        if a and "@" in a and a.lower() != to:
+            seen.setdefault(a.lower(), a)
+    return list(seen.values())
+
+
+def _copied(addresses) -> str | None:
+    """The Cc of one alert e-mail: copied_addresses, at most QUEUE_ALERT_COPIES_MAX. None when nobody is copied."""
+    return ", ".join(copied_addresses(addresses)[:QUEUE_ALERT_COPIES_MAX]) or None
 
 
 async def send_ops_alert_email(subject: str, body: str, *, cc_super: bool = False) -> bool:

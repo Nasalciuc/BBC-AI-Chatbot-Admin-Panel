@@ -7317,6 +7317,132 @@ async def get_queue_for_operator(
     return out
 
 
+# A chat that has waited this long with nobody on it is the queue alert's (app.api.cron.QUEUE_ALERT_AFTER_SECONDS
+# reads this one number).
+QUEUE_STALLED_AFTER_SECONDS = 120
+
+
+def _stalled_by_tunnel(rows: list, now) -> dict:
+    """{"sales": 2, "support": 1}: the waiting chats past QUEUE_STALLED_AFTER_SECONDS, per tunnel. A row with no
+    tunnel is a sales chat (the column's default); a queued_at that is no time is left out."""
+    from datetime import datetime, timezone
+
+    out: dict = {}
+    for row in rows:
+        try:
+            at = datetime.fromisoformat(str(row.get("queued_at")).replace("Z", "+00:00"))
+        except (ValueError, TypeError):  # noqa: silent — a malformed timestamp: waiting_now still counts the row
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        if (now - at).total_seconds() >= QUEUE_STALLED_AFTER_SECONDS:
+            tunnel = str(row.get("tunnel") or "sales")
+            out[tunnel] = out.get(tunnel, 0) + 1
+    return out
+
+
+# The people with users.queue_alerts on are read a page at a time, all of them: there is no ceiling, because
+# whoever falls past one could be the only person of the tunnel that stalled.
+QUEUE_ALERT_PEOPLE_PAGE = 200
+# get_queue_stats reads this many waiting chats, the oldest first.
+QUEUE_SAMPLE_ROWS = 200
+# conversations.tunnel: a chat with none is a sales chat (the column's default).
+QUEUE_TUNNELS = ("sales", "support")
+
+
+async def _stalled_beyond_the_sample(db_client, stalled: dict, now) -> dict:
+    """When the queue read came back full (QUEUE_SAMPLE_ROWS, the oldest first), a tunnel with no stalled chat
+    in it may still have one further down the line: each such tunnel is asked for on its own. A tunnel found is
+    counted 1 ("at least one"). One that could not be asked is taken as stalled: its people are told once too
+    often rather than not at all, and the log says so."""
+    from datetime import timedelta
+
+    out = dict(stalled)
+    cutoff = (now - timedelta(seconds=QUEUE_STALLED_AFTER_SECONDS)).isoformat()
+    for tunnel in QUEUE_TUNNELS:
+        if out.get(tunnel):
+            continue
+        try:
+            def ask(tunnel=tunnel):
+                q = (db_client.table("conversations").select("id")
+                     .not_.is_("queued_at", "null").lte("queued_at", cutoff)
+                     .is_("assigned_agent_id", "null").in_("status", list(OPEN_STATUSES)))
+                q = q.eq("tunnel", tunnel) if tunnel != "sales" else q.or_("tunnel.is.null,tunnel.eq.sales")
+                return q.limit(1).execute()
+
+            res = await _run_sync(ask)
+            if res.data:
+                out[tunnel] = 1
+        except Exception as e:
+            logger.warning(f"get_queue_stats: the {tunnel} tunnel could not be asked for a stalled chat past the "
+                           f"sample, taken as stalled: {type(e).__name__}: {e}")
+            out[tunnel] = 1
+    return out
+
+
+async def get_queue_alert_recipients() -> Optional[list]:
+    """The active people who asked to be told when the line stalls (users.queue_alerts, 060), as
+    [{"email", "tunnel_scope"}]. [] when nobody did, and while the column is not there (060 not applied: nobody can
+    have asked; said at INFO). None when they could not be read: the caller then tells super@ alone, and counts it."""
+    try:
+        db_client = get_client()
+        people: list = []
+        after = None
+        # Every one of them, a page at a time: who is copied is decided after, by the tunnel that stalled, so a
+        # read cut short could keep only people of the other tunnel. Each page starts after the last id read, not
+        # at an offset: a person switched off between two pages would move everybody after them up by one, and the
+        # first of the next page would be skipped.
+        while True:
+            def ask(after=after):
+                q = (db_client.table("users").select("id, email, tunnel_scope")
+                     .eq("queue_alerts", True).eq("is_active", True))
+                if after is not None:
+                    q = q.gt("id", after)
+                return q.order("id").limit(QUEUE_ALERT_PEOPLE_PAGE).execute()
+
+            page = (await _run_sync(ask)).data or []
+            people.extend(page)
+            if len(page) < QUEUE_ALERT_PEOPLE_PAGE:
+                break
+            last = page[-1].get("id")
+            if last is None or last == after:
+                # A full page that does not move the reading on would be read for ever: it ends here, and says so.
+                logger.warning(f"get_queue_alert_recipients: a page of {len(page)} people did not move past the last "
+                               "id read, the people after it are not read")
+                break
+            after = last
+        return [{"email": r.get("email"), "tunnel_scope": r.get("tunnel_scope")}
+                for r in people if (r.get("email") or "").strip()]
+    except Exception as e:
+        if _is_missing_column_error(e) and "queue_alerts" in str(e):
+            # The state between the deploy and migration 060: nobody can have asked yet. Not a failed read.
+            logger.info("get_queue_alert_recipients: users.queue_alerts is not there yet (migration 060 not applied)")
+            return []
+        logger.warning(f"get_queue_alert_recipients error: {type(e).__name__}: {e}")
+        return None
+
+
+async def get_queue_alert_flags(user_ids: list) -> Optional[dict]:
+    """{user id: True} for the people of this list with users.queue_alerts on (060), for the switch in Users &
+    access. None when it cannot be told: the column is not there yet (060 not applied; said once at INFO, the page
+    then shows no switch) or the read failed (WARNING)."""
+    ids = [i for i in (user_ids or []) if i]
+    if not ids:
+        return {}
+    try:
+        db_client = get_client()
+        res = await _run_sync(
+            lambda: db_client.table("users").select("id").in_("id", ids).eq("queue_alerts", True).execute()
+        )
+        return {r["id"]: True for r in (res.data or [])}
+    except Exception as e:
+        if _is_missing_column_error(e):
+            logger.info("get_queue_alert_flags: users.queue_alerts is not there yet (migration 060 not applied)")
+        else:
+            logger.warning(f"get_queue_alert_flags error: {type(e).__name__}: {e}")
+        return None
+
+
 async def get_queue_stats() -> dict:
     """Numbers for /health.queue: how long are clients waiting, and how fast are
     they picked up.
@@ -7329,6 +7455,8 @@ async def get_queue_stats() -> dict:
     out = {
         "waiting_now": 0,
         "oldest_seconds": 0,
+        # Per tunnel, the chats waiting past the queue alert's threshold: who is told by name depends on it (060).
+        "stalled_by_tunnel": {},
         "claimed_today": 0,
         "avg_time_to_claim_seconds": None,
     }
@@ -7339,22 +7467,28 @@ async def get_queue_stats() -> dict:
         db_client = get_client()
         res = await _run_sync(
             lambda: db_client.table("conversations")
-            .select("queued_at")
+            .select("queued_at, tunnel")
             .not_.is_("queued_at", "null")
             .is_("assigned_agent_id", "null")
             .in_("status", list(OPEN_STATUSES))
             .order("queued_at", desc=False)
-            .limit(200)
+            .limit(QUEUE_SAMPLE_ROWS)
             .execute()
         )
         rows = res.data or []
+        # One clock for both ages: a chat crossing the threshold between two reads of it would raise the alert
+        # (oldest_seconds) and leave its tunnel's people out (stalled_by_tunnel).
+        now = datetime.now(timezone.utc)
         out["waiting_now"] = len(rows)
+        out["stalled_by_tunnel"] = _stalled_by_tunnel(rows, now)
+        if len(rows) >= QUEUE_SAMPLE_ROWS:
+            out["stalled_by_tunnel"] = await _stalled_beyond_the_sample(db_client, out["stalled_by_tunnel"], now)
         if rows:
             _oldest = str(rows[0].get("queued_at"))
             try:
                 out["oldest_seconds"] = int(
                     (
-                        datetime.now(timezone.utc)
+                        now
                         - datetime.fromisoformat(_oldest.replace("Z", "+00:00"))
                     ).total_seconds()
                 )

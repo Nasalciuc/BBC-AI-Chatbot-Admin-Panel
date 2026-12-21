@@ -21,6 +21,8 @@ import {
   cannotDo,
   isInvite,
   lastActive,
+  queueAlertHint,
+  canSetQueueAlert,
   roleChange,
   statusOf,
   tunnelFor,
@@ -220,6 +222,32 @@ export function PersonPanel({
                       }
                     />
                     <span className='text-xs text-k-6b6b6b'>Off takes them out of the queue and the routing.</span>
+                  </span>
+                </>
+              )}
+              {user.queue_alerts !== undefined && (
+                <>
+                  <label htmlFor='person-queue-alerts' className='text-k-555555'>
+                    E-mail when a chat waits
+                  </label>
+                  <span className='flex items-center gap-2'>
+                    <Switch
+                      id='person-queue-alerts'
+                      checked={user.queue_alerts === true}
+                      disabled={!canSetQueueAlert(canManage, ownerLock) || save.isPending}
+                      onCheckedChange={(v) =>
+                        save.mutate(
+                          { queue_alerts: v },
+                          {
+                            onSuccess: () =>
+                              toast.success(v ? `${first} is e-mailed when a chat waits.` : `${first} is no longer e-mailed when a chat waits.`),
+                          }
+                        )
+                      }
+                    />
+                    <span className='text-xs text-k-6b6b6b'>
+                      {queueAlertHint(user.tunnel_scope)}
+                    </span>
                   </span>
                 </>
               )}

@@ -42,6 +42,9 @@ def fresh(monkeypatch):
     sd._RETRY.clear()
     monkeypatch.setenv("SUPPORT_DESK", "1")
     monkeypatch.setattr(settings, "cs_email", "cs@example.org")
+    # The lookup is signed with the shared key unless a test sets the lookup its own: a CRM_BOOKING_LOOKUP_KEY in
+    # the environment of whoever runs the tests must not decide what they sign with.
+    monkeypatch.setattr(settings, "crm_booking_lookup_key", "")
     flags._reset_for_tests()
     yield
     flags._reset_for_tests()
@@ -1357,6 +1360,75 @@ async def test_what_the_lookup_makes_of_each_answer(monkeypatch, status, headers
     monkeypatch.setattr(settings, "crm_chat_api_key", "lookup-secret")
     _transport(monkeypatch, lambda request: httpx.Response(status, json=body, headers=headers))
     assert (await sd.booking_lookup(WA_PHONE, None, None))[0] == how
+
+
+def _signed_with(seen, key: bytes) -> bool:
+    import hashlib
+    import hmac
+
+    unix = seen["headers"]["x-gateway-time"]
+    expected = "sha256=" + hmac.new(key, f"{unix}.".encode() + seen["body"], hashlib.sha256).hexdigest()
+    return seen["headers"]["x-gateway-signature"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own,shared,signs,which", [
+    ("lookup-only", "webhook-and-all", b"lookup-only", "own"),     # its own key: the webhook's key reads no booking
+    ("  lookup-only \n", "webhook-and-all", b"lookup-only", "own"),
+    ("", "webhook-and-all", b"webhook-and-all", "shared"),          # none set: as before
+    ("   ", "webhook-and-all", b"webhook-and-all", "shared"),
+])
+async def test_the_lookup_is_signed_with_its_own_key_when_one_is_set(monkeypatch, own, shared, signs, which):
+    import httpx
+
+    monkeypatch.setattr(settings, "crm_booking_lookup_key", own)
+    monkeypatch.setattr(settings, "crm_chat_api_key", shared)
+    seen = {}
+
+    def handler(request: httpx.Request):
+        seen.update(headers=dict(request.headers), body=request.content)
+        return httpx.Response(200, json={"found": False, "bookings": []})
+
+    _transport(monkeypatch, handler)
+    assert (await sd.booking_lookup(WA_PHONE, None, None))[0] == "not_found"
+    assert _signed_with(seen, signs)
+    assert not _signed_with(seen, b"webhook-and-all" if which == "own" else b"lookup-only")
+    assert sd.health()["lookup_key"] == which and sd.lookup_key() == (signs, which)
+
+
+@pytest.mark.asyncio
+async def test_the_webhook_keeps_its_key_when_the_lookup_has_its_own(monkeypatch):
+    from app.services import whatsapp_channel as wa_channel
+
+    monkeypatch.setattr(settings, "crm_booking_lookup_key", "lookup-only")
+    monkeypatch.setattr(settings, "crm_chat_api_key", "webhook-and-all")
+    assert wa_channel._secret() == b"webhook-and-all"
+
+
+@pytest.mark.asyncio
+async def test_with_no_key_at_all_the_lookup_is_not_called_and_health_says_none(monkeypatch):
+    monkeypatch.setattr(settings, "crm_booking_lookup_key", "")
+    monkeypatch.setattr(settings, "crm_chat_api_key", "")
+    _transport(monkeypatch, lambda request: pytest.fail("the CRM was called without a key"))
+    assert await sd.booking_lookup(WA_PHONE, None, None) == ("failed", [])
+    assert sd.health()["lookup_key"] == "none" and sd.SUPPORT_HEALTH["lookup_failed"] == 1
+    assert sd.SUPPORT_HEALTH["lookup_unauthorized"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,unauthorized", [(401, 1), (403, 1), (422, 0), (500, 0), (503, 0)])
+async def test_a_key_the_crm_refuses_is_counted_apart_from_other_failures(monkeypatch, caplog, status, unauthorized):
+    import httpx
+
+    monkeypatch.setattr(settings, "crm_booking_lookup_key", "lookup-only")
+    monkeypatch.setattr(settings, "crm_chat_api_key", "webhook-and-all")
+    _transport(monkeypatch, lambda request: httpx.Response(status, json={}))
+    with caplog.at_level("WARNING", logger="app.services.support_desk"):
+        assert await sd.booking_lookup(WA_PHONE, None, None) == ("failed", [])
+    assert sd.SUPPORT_HEALTH["lookup_failed"] == 1 and sd.SUPPORT_HEALTH["lookup_unauthorized"] == unauthorized
+    said = " ".join(r.getMessage() for r in caplog.records)
+    assert ("the key in use: own" in said) is bool(unauthorized)
+    assert "lookup-only" not in said and "webhook-and-all" not in said, "which key, never the key"
 
 
 @pytest.mark.asyncio

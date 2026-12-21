@@ -212,6 +212,27 @@ export function validEmail(email: string): boolean {
   return /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email.trim())
 }
 
+// ── E-mail when a chat waits ──────────────────────────────────────────
+
+/** What the "E-mail when a chat waits" switch covers for this person: the tunnel SAVED on them, which is what the
+ * server reads (a role picked in the panel and not saved yet changes nothing). No tunnel saved reads as sales, as
+ * on the server. The e-mail is the queue's, not one per chat: the server repeats it while the stall lasts when
+ * more chats wait or 15 minutes have passed. */
+export function queueAlertHint(tunnelScope: string | null | undefined): string {
+  const which =
+    tunnelScope === 'all' ? 'any chat' : tunnelScope === 'support' ? 'a Ticketing / CS chat' : 'a sales chat'
+  return (
+    `When ${which} has waited 2 minutes with nobody on it. One e-mail for the queue, not one per chat; ` +
+    'again if more chats wait, or after 15 minutes.'
+  )
+}
+
+/** Who moves the "E-mail when a chat waits" switch: whoever manages access, on anybody but another owner. Unlike
+ * the role, a person's own switch is theirs to move (the server refuses only a change of one's own role). */
+export function canSetQueueAlert(canManage: boolean, ownerLock: boolean): boolean {
+  return canManage && !ownerLock
+}
+
 // ── Access log ────────────────────────────────────────────────────────
 
 export type LogFilter = 'all' | 'roles' | 'invites' | 'status' | 'chats'
