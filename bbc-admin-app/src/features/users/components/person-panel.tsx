@@ -22,6 +22,7 @@ import {
   isInvite,
   lastActive,
   queueAlertHint,
+  canSetQueueAlert,
   roleChange,
   statusOf,
   tunnelFor,
@@ -233,7 +234,7 @@ export function PersonPanel({
                     <Switch
                       id='person-queue-alerts'
                       checked={user.queue_alerts === true}
-                      disabled={!canEditAccess || save.isPending}
+                      disabled={!canSetQueueAlert(canManage, ownerLock) || save.isPending}
                       onCheckedChange={(v) =>
                         save.mutate(
                           { queue_alerts: v },
@@ -245,7 +246,7 @@ export function PersonPanel({
                       }
                     />
                     <span className='text-xs text-k-6b6b6b'>
-                      {queueAlertHint(pendingRole ?? user.role)}
+                      {queueAlertHint(user.tunnel_scope)}
                     </span>
                   </span>
                 </>
