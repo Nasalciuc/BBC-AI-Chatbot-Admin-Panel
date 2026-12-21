@@ -150,6 +150,10 @@ test('wired: the watch starts again after the card, and the off arm keeps its ch
   // more after that answer (CodeRabbit #340); the next page starts with the chance free.
   const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'), hook.indexOf('const pointerEvents = ['))
   assert.match(evaluate, /if \(rowOnly && !rowAgainNow\(\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(rowOnly && samePageOffRef\.current\) return/)
+  // A phone's test: a window no longer a phone's width asks for no row on the card's page; the next page's second
+  // chance (samePageRef false there) is asked on any width, as before the test.
+  assert.match(evaluate, /if \(rowOnly && samePageRef\.current && !matches\(PHONE\)\) return/)
+  assert.doesNotMatch(evaluate, /if \(rowOnly && !matches\(PHONE\)\) return/)
   assert.equal(ROW_SAME_PAGE_OFF_ARM, 'row_same_page_off')
   // The request is told apart in api.ts, on its way out: the hook's own request is as it was.
   assert.doesNotMatch(hook, /same_page/)

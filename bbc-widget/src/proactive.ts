@@ -1606,6 +1606,10 @@ export function useProactive({
       if (rowOnly && !rowAgainNow()) return
       // The row on the card's own page, answered "off" on this page: asked once (rowSamePage.ts).
       if (rowOnly && samePageOffRef.current) return
+      // That test is a phone's (the computer's row in the panel's place is the recovery test's): a window turned or
+      // widened past a phone's width since the card showed asks for no row on this page (CodeRabbit #340). The row's
+      // second chance on the next page is not this test's, and keeps no such rule, as before.
+      if (rowOnly && samePageRef.current && !matches(PHONE)) return
       // The quote form went away after the press: it was sent in place. Nothing on this page after that.
       if (press?.form && !press.form.isConnected) {
         sentInline = true
