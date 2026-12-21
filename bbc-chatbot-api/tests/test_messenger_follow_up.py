@@ -473,6 +473,17 @@ async def test_a_follow_up_left_at_sending_is_told_to_the_agents_after_five_minu
     assert mark["state"] == "unrecorded" and mark["note"] == "said" and len(old.patches) == 1
     assert fu.FOLLOW_UP_HEALTH["unrecorded"] == 1 and fu.STALE_MINUTES == 5
     assert "not recorded" in fu.UNRECORDED_NOTE and fu.UNRECORDED_NOTE != fu.UNCONFIRMED_NOTE
+    assert "may or may not have reached" in fu.UNRECORDED_NOTE and "not sent" not in fu.UNRECORDED_NOTE, \
+        "it may have gone (Messenger took it and only the mark was lost): the agents are not told it did not"
+    # Its line stored and the mark not written: owed still, told again next minute under the same id, counted once.
+    fu.FOLLOW_UP_HEALTH["unrecorded"] = 0
+    twice = World(monkeypatch, [])
+    twice.patch_ok = [False, True]
+    twice.owed.return_value = owing(6)
+    await fu.run_messenger_follow_up()
+    assert fu.FOLLOW_UP_HEALTH["unrecorded"] == 0 and len(twice.rows) == 1
+    await fu.run_messenger_follow_up()
+    assert fu.FOLLOW_UP_HEALTH["unrecorded"] == 1 and twice.ids == [fu.note_id("c1")] * 2
     # Its line not stored: not counted as told, still owed. A mark with no time is not in flight.
     unsaved = World(monkeypatch, [])
     unsaved.owed.return_value = [{"id": "c1", "metadata": {fu.KEY: {"state": "sending", "note": "owed"}}}]
@@ -686,6 +697,8 @@ async def inline(fn, *a, **kw):
 
 REAL_CANDIDATES = db.get_messenger_follow_up_candidates
 REAL_CHAT = db.get_messenger_follow_up_chat
+NEVER_OWED = [("tunnel.is.null,tunnel.eq.sales",), ("visitor_email.is.null,visitor_email.eq.",),
+              ("visitor_phone.is.null,visitor_phone.eq.",)]
 REAL_OWED = db.get_messenger_follow_up_notes_owed
 REAL_LEAD_TRIP = db.get_lead_trip
 
@@ -703,7 +716,8 @@ async def test_the_candidates_are_open_ai_unheld_messenger_chats_in_the_window_l
     assert asked["is_"] == [("assigned_agent_id", "null"), ("metadata->>messenger_follow_up", "null")], \
         "a chat decided leaves the read: it never stands before one that is not"
     assert "negated" not in asked
-    assert asked["gt"] == [("last_user_message_at", "2026-12-20T14:00:00+00:00")] and "or_" not in asked
+    assert asked["gt"] == [("last_user_message_at", "2026-12-20T14:00:00+00:00")]
+    assert asked["or_"] == NEVER_OWED, "left out by the read, so they never fill its limit"
     assert asked["lte"] == [("last_user_message_at", "2026-12-21T12:40:00+00:00")]
     assert asked["order"] == [("last_user_message_at",), ("id",)] and asked["limit"] == [(7,)]
     for column in ("id", "status", "mode", "tunnel", "assigned_agent_id", "metadata", "last_user_message_at",
@@ -720,7 +734,8 @@ async def test_the_next_page_starts_after_a_time_and_an_id(monkeypatch):
     await REAL_CANDIDATES("2026-12-21T07:42:00.123456Z", "2026-12-21T12:40:00+00:00", limit=20, after_id=row)
     asked, = client.log
     at = "2026-12-21T07:42:00.123456+00:00"
-    assert asked["or_"] == [(f'last_user_message_at.gt."{at}",and(last_user_message_at.eq."{at}",id.gt.{row})',)]
+    assert asked["or_"] == NEVER_OWED + [
+        (f'last_user_message_at.gt."{at}",and(last_user_message_at.eq."{at}",id.gt.{row})',)]
     assert "gt" not in asked and asked["lte"] == [("last_user_message_at", "2026-12-21T12:40:00+00:00")]
     assert asked["order"] == [("last_user_message_at",), ("id",)]
     assert asked["is_"][-1] == ("metadata->>messenger_follow_up", "null") and asked["eq"][0] == ("mode", "ai")

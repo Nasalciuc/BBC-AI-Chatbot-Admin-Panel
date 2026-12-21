@@ -6737,7 +6737,8 @@ _FOLLOW_UP_COLUMNS = ("id, status, mode, tunnel, assigned_agent_id, metadata, la
 
 async def get_messenger_follow_up_candidates(wrote_after: str, wrote_before: str, limit: int = 20,
                                              after_id: Optional[str] = None) -> list[dict]:
-    """Open chats on Messenger in AI mode that no agent holds and no follow-up was decided for, whose person last
+    """Open sales chats on Messenger in AI mode, with no e-mail and no phone, that no agent holds and no follow-up
+    was decided for, whose person last
     wrote between `wrote_after` and `wrote_before` (the longest quiet first; a chat decided leaves this read, so it
     never stands before one that is not): what app.services.messenger_follow_up decides on, row by row (it
     checks each again). A read that fails raises: "nobody to write to" is never told from "could not read".
@@ -6755,7 +6756,12 @@ async def get_messenger_follow_up_candidates(wrote_after: str, wrote_before: str
              .eq("mode", "ai")
              .is_("assigned_agent_id", "null")
              .eq("metadata->>chat_channel", "messenger")
-             .is_("metadata->>messenger_follow_up", "null"))
+             .is_("metadata->>messenger_follow_up", "null")
+             # Who is never owed it leaves the read here, not on the row: a support chat, a chat with a contact.
+             # Left for a day in front of the limit, enough of them hid every chat behind them.
+             .or_("tunnel.is.null,tunnel.eq.sales")
+             .or_("visitor_email.is.null,visitor_email.eq.")
+             .or_("visitor_phone.is.null,visitor_phone.eq."))
         if after_id:
             # Both go into a filter written by hand: only what parses as a time and as an id does (they raise).
             at = datetime.fromisoformat(str(wrote_after).replace("Z", "+00:00")).isoformat()

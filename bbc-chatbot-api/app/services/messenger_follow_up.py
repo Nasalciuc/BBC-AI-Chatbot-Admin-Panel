@@ -59,7 +59,7 @@ ASK_TRIP = ("Hi again, it's Skye from BuyBusinessClass. If you still need busine
 UNCONFIRMED_NOTE = ("Skye's follow-up may not have reached the client on Messenger: Messenger did not confirm it. "
                     "It is not shown above.")
 UNRECORDED_NOTE = ("Skye's follow-up to this client on Messenger was started and how it ended was not recorded. "
-                   "It may have reached the client. If it is not shown above, treat it as not sent.")
+                   "It may or may not have reached the client.")
 
 FOLLOW_UP_HEALTH: dict[str, int] = {
     "would_send": 0,     # shadow: chats that would have been written to (each counted once)
@@ -275,8 +275,8 @@ async def _show(cid: str, row: dict) -> None:
 
 async def _say(cid: str, mark: dict, note: str = UNCONFIRMED_NOTE) -> bool:
     """The agents' line about a follow-up that is not known to have gone, under the chat's one id for it (a save
-    made again brings the row stored before). Not stored: the mark keeps saying it is owed, and the next minute
-    tries."""
+    made again brings the row stored before). True once it is stored AND the mark says so: until then the mark
+    keeps saying it is owed, and the next minute tries (the line is never shown twice)."""
     from app.services.conversation_service import add_message
 
     if not await add_message(cid, "system", note, model_used="template", outbound=False, message_id=note_id(cid)):
@@ -285,6 +285,7 @@ async def _say(cid: str, mark: dict, note: str = UNCONFIRMED_NOTE) -> bool:
         return False
     if not await _mark(cid, {**mark, "note": "said"}):
         logger.warning(f"[follow-up] conv {cid}: its line is stored, and that was not written: said again next minute")
+        return False
     return True
 
 
