@@ -227,3 +227,42 @@ test('the three events of a card carry the situation of its moment', () => {
   assert.match(hook, /situationRef\.current = situationProps\('note'\)/)
   assert.match(hook, /\.\.\.contactTestProps\(opening\),\n\s+\.\.\.situationRef\.current,\n\s+\}\)\n\s+return opening/)
 })
+
+// ── the visit's session beside the decider's word ───────────────────────────────────────────────────────────────
+
+test('an offer request with gen 3 scores names the visit\'s session; one without scores goes out as it is', async () => {
+  const { GEN3_KEY, GEN3_FRESH_MS } = await import('../src/gen3.ts')
+  const { withSession } = await import('../src/api.ts')
+  // api.ts takes no imports that run, so it names the share's key and its freshness itself: the same as gen3.ts.
+  assert.match(src('api.ts'), new RegExp(`const GEN3_SHARE_KEY = '${GEN3_KEY}'`))
+  assert.equal(GEN3_FRESH_MS, 30 * 60 * 1000)
+  const SID = '0193b2c0-7a1e-7c3d-9e5f-0a1b2c3d4e5f'
+  const now = 1_797_850_000_000
+  const share = JSON.stringify({ sid: SID, version: 'gen3-bc-2026-12-10', scores: { 15: 0.2 }, at: now - 1000 })
+  inBrowser(new Map([[GEN3_KEY, share]]), new Map(), () => {
+    const body = { visitor_id: 'v', trigger: 'gen3', gen3: { scores: { 15: 0.2 } } }
+    assert.deepEqual(withSession(body, now), { ...body, session: SID })
+    // The branch not taken: no scores in the request (no consent, or nothing scored yet), no session named.
+    const bare = { visitor_id: 'v', trigger: 'kayak' }
+    assert.equal(withSession(bare, now), bare)
+  })
+  // The share gone or too old meanwhile: the request goes out as it is.
+  inBrowser(new Map(), new Map(), () => {
+    const body = { trigger: 'gen3', gen3: { scores: { 15: 0.2 } } }
+    assert.equal(withSession(body, now), body)
+  })
+  inBrowser(new Map([[GEN3_KEY, share]]), new Map(), () => {
+    const body = { trigger: 'gen3', gen3: { scores: { 15: 0.2 } } }
+    assert.equal(withSession(body, now + 31 * 60 * 1000), body)
+    // A share dated in the future was not written by this visit's clock.
+    assert.equal(withSession(body, now - 5 * 60 * 1000), body)
+  })
+  // A share that is no share: nothing named, nothing thrown.
+  for (const bad of ['not json', '{}', JSON.stringify({ sid: 5, at: now }), JSON.stringify({ sid: SID })]) {
+    inBrowser(new Map([[GEN3_KEY, bad]]), new Map(), () => {
+      const body = { trigger: 'gen3', gen3: { scores: { 15: 0.2 } } }
+      assert.equal(withSession(body, now), body)
+    })
+  }
+  assert.match(src('api.ts'), /body: JSON\.stringify\(withSession\(body\)\),/)
+})

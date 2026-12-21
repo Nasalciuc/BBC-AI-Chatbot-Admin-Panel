@@ -421,6 +421,16 @@ class ProactiveOfferRequest(BaseModel):
     # The visit's own events (app.services.visit_stream): the last codes of gen 3's tracker on the page, `code:seconds`,
     # with the visitor's analytics consent only. Kept to the tracker's codes; anything else is dropped, never a 422.
     stream: Optional[Any] = None
+    # The visit's PostHog session (the one gen 3's share names; with the visitor's analytics consent only), so a
+    # decision kept in its table can be read beside the visit's events (app.services.proactive_decisions). Kept only
+    # when it is a UUID; anything else is dropped, never a 422.
+    session: Optional[str] = None
+
+    @field_validator("session", mode="before")
+    @classmethod
+    def _session_or_none(cls, v):
+        from app.services.proactive_decisions import session_of
+        return session_of(v)
 
     @field_validator("visit", mode="before")
     @classmethod
@@ -557,7 +567,8 @@ async def proactive_offer(
     The owner's test (app.services.agent_first_test): on the agent's side, while an agent who may say hello has
     "On the site now" open, the card waits (show=False with retry_after_s; only a Redis key, no row), and after a
     hello or a "Not now" it doesn't come. Every answer names the side while the test runs ("test")."""
-    from app.services import agent_first_test, note_bandit, proactive, proactive_plan, proactive_value
+    from app.services import agent_first_test, note_bandit, proactive, proactive_decisions, proactive_plan
+    from app.services import proactive_value
     from app.services import proactive_decider as decider
     from app.services.closing import is_within_team_hours
     _started = time.monotonic()
@@ -633,6 +644,9 @@ async def proactive_offer(
             word = await decider.decide(_visit, deep=is_gen3, ip_key=_ip_key,
                                         within_s=_gen3_left() if is_gen3 else _card_left())
             decider.step_soon(payload.visitor_id, word.as_step(payload.trigger, _visit))
+            # The word in its table too (proactive_decisions; off at merge), in the background.
+            proactive_decisions.log_soon(proactive_decisions.row_of(
+                payload.visitor_id, payload.session, payload.site, "on", payload.trigger, _visit, word))
             return word
         except Exception as e:
             # The decider's own code broke (decide itself answers every failure of the model): counted and logged, and
@@ -653,7 +667,8 @@ async def proactive_offer(
             # Answered at once; Claude is asked in the background and its word is logged (nothing waits on it).
             # (with what "on" would have left the model of the answer's time here, before the plan's read)
             decider.shadow_soon(payload.visitor_id, payload.trigger, _visit_with, deep=True, shown=False,
-                                ip_key=_ip_key, left_s=_gen3_left())
+                                ip_key=_ip_key, left_s=_gen3_left(),
+                                session_id=payload.session, site=payload.site)
             return _no_card(decider.DECIDER_SHADOW)
         decision = await _decide()
         if decision is None:
@@ -730,7 +745,8 @@ async def proactive_offer(
         # The shadow at a card's moment: the rules have answered; Claude's word on the same moment is asked now, in the
         # background, and logged beside what the rules did.
         decider.shadow_soon(payload.visitor_id, payload.trigger, _visit_with, deep=False,
-                            shown=bool(out.get("show")), ip_key=_ip_key, left_s=_left_after_hold)
+                            shown=bool(out.get("show")), ip_key=_ip_key, left_s=_left_after_hold,
+                            session_id=payload.session, site=payload.site)
     if out.get("show") and _cell:
         # One card more in its value cell, and the visit's plan keeps it under an id of its own that the answer
         # carries: the widget sends it back at /chat/init with the chat this card opens, which is tagged with the cell

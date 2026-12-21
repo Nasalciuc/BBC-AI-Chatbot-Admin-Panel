@@ -231,6 +231,32 @@ export function offerMeasures(t: OfferTiming | undefined): { offer_ms?: number; 
  * writes nothing). No answer within `timeoutMs`, an error or a reply of the wrong shape: null, and
  * nothing is shown. `onTiming` hears how it went, once, whatever the outcome.
  */
+/** Where the site leaves gen 3's scores of the visit, with the visit's PostHog session (gen3.ts GEN3_KEY, the same
+ *  key; this file takes no imports that run, so the tests load it in node), and how long a share says anything about
+ *  now (gen3.ts GEN3_FRESH_MS, GEN3_AHEAD_MS). */
+const GEN3_SHARE_KEY = 'bbc_gen3_chat'
+const GEN3_SHARE_FRESH_MS = 30 * 60 * 1000
+const GEN3_SHARE_AHEAD_MS = 60 * 1000
+
+/** The offer request with the visit's PostHog session beside its gen 3 scores: the session the site's share names,
+ *  and only when the request carries scores (so only with the analytics consent, and only for the visit the scores
+ *  are of: proactive.ts sends scores only of this visit's share). The server keeps the decider's word beside it
+ *  (proactive_decisions), to be read with what the visit did next. A request without scores, or a share gone or too
+ *  old meanwhile, goes out as it is. */
+export function withSession<T extends { gen3?: unknown }>(body: T, now = Date.now()): T & { session?: string } {
+  if (!body.gen3) return body
+  try {
+    const r: unknown = JSON.parse(localStorage.getItem(GEN3_SHARE_KEY) || 'null')
+    if (!r || typeof r !== 'object') return body
+    const { sid, at } = r as { sid?: unknown; at?: unknown }
+    if (typeof sid !== 'string' || !sid || typeof at !== 'number' || !Number.isFinite(at)) return body
+    if (now - at > GEN3_SHARE_FRESH_MS || at - now > GEN3_SHARE_AHEAD_MS) return body
+    return { ...body, session: sid }
+  } catch {
+    return body  // storage blocked or the value unreadable: no session named
+  }
+}
+
 export async function fetchProactiveOffer(
   apiUrl: string,
   /** `site`: bbc | bct, so the server's opening names the brand the visitor is on. `refused`: on the quote
@@ -272,7 +298,8 @@ export async function fetchProactiveOffer(
     const res = await apiFetch(`${apiUrl}/api/chat/proactive/offer`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      // With the visit's PostHog session when the request carries gen 3's scores (gen3.ts withSession).
+      body: JSON.stringify(withSession(body)),
       signal: ctrl?.signal,
     })
     if (!res.ok) return done('http', null)
