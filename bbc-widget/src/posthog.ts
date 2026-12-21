@@ -90,6 +90,28 @@ function tagVisit(): void {
   try { visitTag = tagSession(active(), proactiveArm(), visitTag) } catch { /* tracking never breaks the chat */ }
 }
 
+/** Where this browser keeps its visitor id (api.ts VISITOR_KEY, the same key). */
+const VISITOR_ID_KEY = 'bbc_visitor_id'
+let visitWatched = false
+
+/** The side follows the visit between the widget's own events too (CodeRabbit #340), since the site's events do not
+ *  pass through here: when the site's PostHog comes on (the visitor accepts the cookies after /chat/live answered),
+ *  whether or not the widget's own copy was started; and when another tab changes this browser's visitor id (a form
+ *  for someone else): the side was the earlier visitor's, and tagVisit takes it off. Started once a page, by the
+ *  first /chat/live answer (live.ts). */
+function watchVisit(): void {
+  tagVisit()
+  if (visitWatched || typeof window === 'undefined') return
+  visitWatched = true
+  try {
+    if (!sitePostHog()) watchSitePostHog(window, tagVisit)
+    window.addEventListener('storage', (e) => {
+      // key null: the whole storage was cleared.
+      if (e.key === VISITOR_ID_KEY || e.key === null) tagVisit()
+    })
+  } catch { /* tracking never breaks the chat */ }
+}
+
 /**
  * The widget's PostHog: the same calls as before (posthog?.capture(…)), sent to the site's PostHog, the
  * widget's own copy, or nowhere (choosePostHog). Tracking never breaks the chat: every call is guarded.
@@ -109,7 +131,7 @@ export const posthog = {
     tapCapture(event, properties)
   },
   /** The proactive chat's side on the session, now (live.ts: a /chat/live answer just named it). */
-  tagVisit,
+  tagVisit: watchVisit,
   identify(distinctId: string): void {
     try { active()?.identify?.(distinctId) } catch { /* tracking never breaks the chat */ }
   },

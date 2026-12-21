@@ -587,8 +587,11 @@ async def proactive_offer(
     decision = None
     # The moments the decider weighs are the ones whose cards are counted per value cell (proactive_value). Not test 1,
     # the rows, the recovery, the row on the card's own page or the note.
+    # `same_page` says something only on the quote moment's ask for the row beside the form (proactive.offer): on any
+    # other ask it changes nothing here either (CodeRabbit #340).
+    _same_page_row = payload.same_page and payload.trigger == "quote" and payload.place == "form"
     weighed = (payload.trigger in decider.DECIDED_TRIGGERS and not payload.after_card and payload.recovery is None
-               and not payload.same_page)
+               and not _same_page_row)
     # While the decider is off nothing of it runs: no cell, no count, no plan. The route answers as before it existed.
     _cell = decider.value_cell(payload.trigger, payload.visit) if weighed and decider_mode != "off" else None
     # C4: the early side asks whether it still runs (a count, read where every process sees it). Read before anything

@@ -9,8 +9,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-const { ROW_SAME_PAGE_OFF_ARM, noteRowSamePage, rowSamePageRunning, opensRowOnPage, resetRowSamePageForTests } =
-  await import('../src/rowSamePage.ts')
+const rowSamePage = await import('../src/rowSamePage.ts')
+const { ROW_SAME_PAGE_OFF_ARM, noteRowSamePage, rowSamePageRunning, opensRowOnPage, resetRowSamePageForTests } = rowSamePage
 const { withCardPage, noteCardPage, resetCardPageForTests } = await import('../src/api.ts')
 const { readConfig } = await import('../src/liveRead.ts')
 
@@ -44,6 +44,30 @@ test('the test runs only while the server names an arm; an answer without one sw
   assert.equal('row_same_page' in readConfig({ enabled: false }), false)
   // live.ts says it at every answer, also one that names no arm (the test switched off meanwhile).
   assert.match(src('live.ts'), /if \(res\.ok\) noteRowSamePage\(cfg\.row_same_page\)/)
+  resetRowSamePageForTests()
+})
+
+test('whoever listens hears when the test starts or stops running, and only then', () => {
+  resetRowSamePageForTests()
+  const { onRowSamePage } = rowSamePage
+  let heard = 0
+  const stop = onRowSamePage(() => { heard++ })
+  noteRowSamePage(undefined)  // still off
+  assert.equal(heard, 0)
+  noteRowSamePage('off')      // the test runs (either arm)
+  noteRowSamePage('on')       // still running
+  assert.equal(heard, 1)
+  noteRowSamePage(undefined)
+  assert.equal(heard, 2)
+  // One listener that throws never costs the others their word.
+  let other = 0
+  onRowSamePage(() => { throw new Error('no') })
+  onRowSamePage(() => { other++ })
+  noteRowSamePage('on')
+  assert.equal(other, 1)
+  stop()
+  noteRowSamePage(undefined)
+  assert.equal(heard, 3)
   resetRowSamePageForTests()
 })
 
@@ -96,10 +120,14 @@ test('only the row\'s ask on the card\'s own page says so; every other request g
 test('wired: the watch starts again after the card, and the off arm keeps its chance for the next page', () => {
   const ask = hook.slice(hook.indexOf('const ask = async'), hook.indexOf('const evaluate = () => {'))
   // Decided where the card is marked shown, after the visit's moment is 'shown' (the new run reads it: rowAgainOpen).
-  assert.match(ask, /if \(row\) ssSet\(ROW_AGAIN_KEY, 'used'\)\n\s+if \(opensRowOnPage\(\{\n\s+running: rowSamePageRunning\(\), surface, trigger, row, afterCard, rowOnly, formOnly, adsRecovery,\n\s+already: samePageRef\.current,\n\s+\}\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+samePageRef\.current = true\n\s+noteCardPage\(\)\n\s+setRowWatch\(n => n \+ 1\)\n\s+\}/)
+  assert.match(ask, /if \(row\) ssSet\(ROW_AGAIN_KEY, 'used'\)\n\s+const samePageCard = \{\n\s+surface, trigger, row, afterCard, rowOnly, formOnly, adsRecovery, already: samePageRef\.current,\n\s+\}\n\s+if \(opensRowOnPage\(\{ \.\.\.samePageCard, running: rowSamePageRunning\(\) \}\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+samePageRef\.current = true\n\s+noteCardPage\(\)\n\s+setRowWatch\(n => n \+ 1\)\n\s+\}/)
+  // A card that showed before /chat/live said whether the test runs: only the server's word is missing, and the watch
+  // starts when it names an arm, once a page as the other (CodeRabbit #340).
+  assert.match(ask, /\} else if \(opensRowOnPage\(\{ \.\.\.samePageCard, running: true \}\)\) \{\n(?:\s*\/\/[^\n]*\n)*\s+samePageWaitsRef\.current = true\n\s+\}/)
+  assert.match(hook, /useEffect\(\(\) => onRowSamePage\(\(\) => \{\n\s+if \(!rowSamePageRunning\(\) \|\| !samePageWaitsRef\.current \|\| samePageRef\.current\) return\n\s+samePageWaitsRef\.current = false\n\s+samePageRef\.current = true\n\s+noteCardPage\(\)\n\s+setRowWatch\(n => n \+ 1\)\n\s+\}\), \[\]\)/)
   // The run starts again because `rowWatch` is one of its dependencies; nothing else changes it.
   assert.match(hook, /\}, \[allowed, rowAgain, step, apiUrl, recoveryOpen, embedded, rowWatch\]\)/)
-  assert.equal(hook.split('setRowWatch(').length - 1, 1)
+  assert.equal(hook.split('setRowWatch(').length - 1, 2)
   // The new run decides at its start what it watches for, as a new page's does: nothing of that is new.
   assert.match(hook, /const rowChance = rowAgain && rowAgainNow\(\)/)
   assert.match(hook, /const rowOnly = rowChance && !formOnly/)
@@ -108,7 +136,11 @@ test('wired: the watch starts again after the card, and the off arm keeps its ch
   const off = ask.indexOf('res.arm === ROW_SAME_PAGE_OFF_ARM')
   const dropped = ask.indexOf('if (disposed || !res || !res.show || !res.message || passed) {')
   assert.ok(off > 0 && dropped > off)
-  assert.match(ask, /if \(!disposed && !passed && res && !res\.show && res\.arm === ROW_SAME_PAGE_OFF_ARM\) \{\n(?:\s*\/\/[^\n]*\n)*\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
+  assert.match(ask, /if \(!disposed && !passed && res && !res\.show && res\.arm === ROW_SAME_PAGE_OFF_ARM\) \{\n(?:\s*\/\/[^\n]*\n)*\s+samePageOffRef\.current = true\n\s+giveBack\(\)\n\s+release\(\)\n\s+return\n\s+\}/)
+  // The chance given back and the refusal still standing, the next tick would ask and count again: this page asks no
+  // more after that answer (CodeRabbit #340); the next page starts with the chance free.
+  const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'), hook.indexOf('const pointerEvents = ['))
+  assert.match(evaluate, /if \(rowOnly && !rowAgainNow\(\)\) return\n(?:\s*\/\/[^\n]*\n)*\s+if \(rowOnly && samePageOffRef\.current\) return/)
   assert.equal(ROW_SAME_PAGE_OFF_ARM, 'row_same_page_off')
   // The request is told apart in api.ts, on its way out: the hook's own request is as it was.
   assert.doesNotMatch(hook, /same_page/)

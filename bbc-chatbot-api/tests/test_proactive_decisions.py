@@ -259,3 +259,37 @@ async def test_no_row_while_the_decider_is_off(monkeypatch):
         await _offer(_req("kayak", session=SID))
         await _offer(_req("gen3", card="kayak", session=SID))
     assert rows == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+async def test_same_page_says_nothing_on_an_ask_that_is_not_the_rows(monkeypatch, mode):
+    """`same_page` is the word of the row asked on the card's own page (the quote moment, beside the form). On any
+    other ask it changes nothing: a gen3 moment that carries it is weighed and answered as one without it
+    (CodeRabbit #340). The widget never sends it there; the request's model accepts it."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", mode)
+    flags._reset_for_tests()
+
+    async def ask(**more):
+        call = _model(_answer("wait", "too_early"))
+        with patch("app.ai.llm.call", call):
+            out = await _offer(_req("gen3", card="kayak", **more))
+        return {k: v for k, v in out.items() if k != "decider"}, len(call.seen)
+
+    plain = await ask()
+    assert plain[1] == 1 and plain[0]["arm"] != "gen3_off"
+    decider._reset_for_tests()
+    assert await ask(same_page=True) == plain
+    decider._reset_for_tests()
+    assert await ask(same_page=True, place="form") == plain
+
+
+@pytest.mark.asyncio
+async def test_the_row_asked_on_the_cards_own_page_is_never_weighed(monkeypatch):
+    """The branch taken: that row has arms of its own, and the decider is not asked about it."""
+    monkeypatch.setenv("PROACTIVE_DECIDER", "on")
+    flags._reset_for_tests()
+    call = _model(_answer("never", "low_interest"))
+    with patch("app.ai.llm.call", call):
+        out = await _offer(_req("quote", place="form", same_page=True, refused=["email"]))
+    assert call.seen == [] and "decider" not in out

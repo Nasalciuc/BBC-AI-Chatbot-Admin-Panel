@@ -138,21 +138,70 @@ test('the session is tagged once per side and PostHog, and asked before every ev
   assert.equal(ph.calls.length, 1)
 })
 
-test('the tag comes off when the visit has no side any more, and never off a session we did not tag', () => {
+test('the tag comes off when the visit has no side any more, once', () => {
   const ph = fakePostHog()
   let tag = tagSession(ph, 'proactive', null)
   tag = tagSession(ph, null, tag)
   assert.deepEqual(ph.calls, [['register', { proactive_arm: 'proactive' }], ['unregister', 'proactive_arm']])
   tag = tagSession(ph, null, tag)
   assert.equal(ph.calls.length, 2)
-  // The branch not taken: a visit that never had a side touches no PostHog.
+  // A page with no side takes the tag off once, whether or not this page put it there: PostHog keeps a session's
+  // properties across the pages of a visit, and the server may have stopped naming sides meanwhile (CodeRabbit #340).
   const clean = fakePostHog()
   let none = tagSession(clean, null, null)
-  none = tagSession(clean, null, none)
-  assert.deepEqual(clean.calls, [])
+  assert.deepEqual(clean.calls, [['unregister', 'proactive_arm']])
+  for (let i = 0; i < 5; i++) none = tagSession(clean, null, none)
+  assert.equal(clean.calls.length, 1)
   // A side named later is still put on.
   tagSession(clean, 'control', none)
-  assert.deepEqual(clean.calls, [['register', { proactive_arm: 'control' }]])
+  assert.deepEqual(clean.calls[1], ['register', { proactive_arm: 'control' }])
+  // A take-off that throws is tried again at the next event.
+  let n = 0
+  const bad = { unregister_for_session: () => { n++; throw new Error('no') } }
+  const after = tagSession(bad, null, null)
+  assert.equal(after, null)
+  tagSession(bad, null, after)
+  assert.equal(n, 2)
+})
+
+test('a new PostHog session gets the side again; the same session is tagged once (CodeRabbit #340)', () => {
+  // PostHog drops what was registered for a session when it starts a new one (idle 30 minutes, or 24 hours long).
+  let sid = 'session-1'
+  const ph = { ...fakePostHog(), get_session_id: () => sid }
+  let tag = tagSession(ph, 'control', null)
+  tag = tagSession(ph, 'control', tag)
+  assert.equal(ph.calls.length, 1)
+  sid = 'session-2'
+  tag = tagSession(ph, 'control', tag)
+  assert.deepEqual(ph.calls, [['register', { proactive_arm: 'control' }], ['register', { proactive_arm: 'control' }]])
+  tag = tagSession(ph, 'control', tag)
+  assert.equal(ph.calls.length, 2)
+  // The branch not taken: with no side, a new session needs nothing taken off (the SDK dropped it).
+  const none = { ...fakePostHog(), get_session_id: () => sid }
+  let off = tagSession(none, null, null)
+  sid = 'session-3'
+  off = tagSession(none, null, off)
+  assert.equal(none.calls.length, 1)
+  // A PostHog that names no session, or whose call throws, is tagged once as before.
+  for (const get of [() => undefined, () => 5, () => { throw new Error('no') }]) {
+    const odd = { ...fakePostHog(), get_session_id: get }
+    let t = tagSession(odd, 'proactive', null)
+    t = tagSession(odd, 'proactive', t)
+    assert.equal(odd.calls.length, 1)
+  }
+})
+
+test('the side follows the visit between the widget\'s events: the site\'s PostHog coming on, another tab\'s visitor (CodeRabbit #340)', () => {
+  const ph = src('posthog.ts')
+  // What live.ts calls at each /chat/live answer tags, and starts the two watches once a page.
+  assert.match(ph, /tagVisit: watchVisit,/)
+  assert.match(ph, /function watchVisit\(\): void \{\n\s+tagVisit\(\)\n\s+if \(visitWatched \|\| typeof window === 'undefined'\) return\n\s+visitWatched = true/)
+  // The site's PostHog is watched for whether or not the widget's own copy was started.
+  assert.match(ph, /if \(!sitePostHog\(\)\) watchSitePostHog\(window, tagVisit\)/)
+  // Another tab changed this browser's visitor id (the same key as api.ts), or cleared the storage.
+  assert.match(ph, /const VISITOR_ID_KEY = 'bbc_visitor_id'/)
+  assert.match(src('api.ts'), /const VISITOR_KEY = 'bbc_visitor_id'/)
+  assert.match(ph, /window\.addEventListener\('storage', \(e\) => \{\n(?:\s*\/\/[^\n]*\n)*\s+if \(e\.key === VISITOR_ID_KEY \|\| e\.key === null\) tagVisit\(\)/)
 })
 
 test('no PostHog, one without the calls, or one that throws: nothing breaks, and a throw is tried again', () => {
@@ -206,6 +255,13 @@ test('the quote form\'s moment is told apart by what the send was refused for', 
   assert.equal(situationOf('quote', ['date', 'place']), 'form_refused')
   // The refusal belongs to the quote form's moment alone.
   assert.equal(situationOf('kayak', ['email']), 'kayak_arrival')
+  // A send refused for a field whose kind cannot be read is a refusal all the same (CodeRabbit #340); with a kind
+  // read, the kinds decide as before, and on another moment the word says nothing.
+  assert.equal(situationOf('quote', [], true), 'form_refused')
+  assert.equal(situationOf('quote', ['email'], true), 'contact_wall')
+  assert.equal(situationOf('quote', ['date'], true), 'form_refused')
+  assert.equal(situationOf('kayak', [], true), 'kayak_arrival')
+  assert.deepEqual(situationProps('quote', [], true), { situation: 'form_refused' })
 })
 
 test('a trigger this does not know carries no situation', () => {
@@ -217,9 +273,11 @@ test('a trigger this does not know carries no situation', () => {
 test('the three events of a card carry the situation of its moment', () => {
   const hook = src('proactive.ts')
   // proactive_eligible: the moment asked, with what its send was refused for.
-  assert.match(hook, /posthog\?\.capture\('proactive_eligible', \{\n[^\n]+\n[^\n]+\n\s+\.\.\.situationProps\(trigger, refusedAsked\),/)
+  assert.match(hook, /posthog\?\.capture\('proactive_eligible', \{\n[^\n]+\n[^\n]+\n\s+\.\.\.situationProps\(trigger, refusedAsked, unreadAsked\),/)
+  // Both as they stood when the moment was asked.
+  assert.match(hook, /const refusedAsked = trigger === 'quote' \? \[\.\.\.refused\] : \[\]\n(?:\s*\/\/[^\n]*\n)*\s+const unreadAsked = trigger === 'quote' && refusedUnread/)
   // proactive_shown: the moment's situation, not the card's name (a gen3 moment shows another card's face).
-  assert.match(hook, /const situation = situationProps\(trigger, refusedAsked\)\n\s+situationRef\.current = situation/)
+  assert.match(hook, /const situation = situationProps\(trigger, refusedAsked, unreadAsked\)\n\s+situationRef\.current = situation/)
   assert.match(hook, /\.\.\.situation,\n\s+\.\.\.\(heldMs > 0 \? \{ after_held_ms: heldMs \} : \{\}\),\n\s+\}\)/)
   // proactive_engaged: the situation its opening came in.
   assert.match(hook, /\.\.\.contactTestProps\(o\),\n[^\n]+\n\s+\.\.\.situationRef\.current,\n\s+\}\)/)

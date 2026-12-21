@@ -21,10 +21,23 @@
 export const ROW_SAME_PAGE_OFF_ARM = 'row_same_page_off'
 
 let running = false
+const listeners = new Set<() => void>()
 
-/** A /chat/live answer came: the test runs when it names an arm, and is off when it names none. */
+/** A /chat/live answer came: the test runs when it names an arm, and is off when it names none. Whoever listens
+ *  (proactive.ts) hears it when that changed. */
 export function noteRowSamePage(v: unknown): void {
+  const before = running
   running = v === 'on' || v === 'off'
+  if (running === before) return
+  for (const hear of [...listeners]) {
+    try { hear() } catch { /* one listener never costs the others their word */ }
+  }
+}
+
+/** Hear when the test starts or stops running for this page. Returns how to stop listening. */
+export function onRowSamePage(hear: () => void): () => void {
+  listeners.add(hear)
+  return () => { listeners.delete(hear) }
 }
 
 /** Whether the server said the test runs (this page's last /chat/live answer). */
@@ -47,4 +60,5 @@ export function opensRowOnPage(s: {
 
 export function resetRowSamePageForTests(): void {
   running = false
+  listeners.clear()
 }

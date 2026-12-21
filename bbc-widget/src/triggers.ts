@@ -420,11 +420,13 @@ export type Situation =
 const CONTACT_KINDS: readonly string[] = ['email', 'phone', 'name']
 
 /** The situation of a moment: its trigger, and for the quote form's the kinds of the fields the send it follows was
- *  refused for (none: it was not refused). Null for a trigger this does not know: the event then carries none. */
-export function situationOf(trigger: string, refused: readonly string[] = []): Situation | null {
+ *  refused for (none: it was not refused). `unread`: that send was refused for a field whose kind cannot be read: a
+ *  refusal all the same, never a form left standing (CodeRabbit #340). Null for a trigger this does not know: the
+ *  event then carries none. */
+export function situationOf(trigger: string, refused: readonly string[] = [], unread = false): Situation | null {
   switch (trigger) {
     case 'quote':
-      if (!refused.length) return 'form_stalled'
+      if (!refused.length) return unread ? 'form_refused' : 'form_stalled'
       return refused.some(kind => CONTACT_KINDS.includes(kind)) ? 'contact_wall' : 'form_refused'
     case 'form_left': return 'form_stalled'
     case 'kayak': return 'kayak_arrival'
@@ -439,8 +441,8 @@ export function situationOf(trigger: string, refused: readonly string[] = []): S
 }
 
 /** The situation as an event carries it: nothing when there is none. */
-export function situationProps(trigger: string, refused: readonly string[] = []): { situation?: Situation } {
-  const s = situationOf(trigger, refused)
+export function situationProps(trigger: string, refused: readonly string[] = [], unread = false): { situation?: Situation } {
+  const s = situationOf(trigger, refused, unread)
   return s ? { situation: s } : {}
 }
 

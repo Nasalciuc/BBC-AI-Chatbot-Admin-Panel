@@ -71,30 +71,41 @@ export function noteProactiveArm(v: unknown, visitorId: string): void {
 export interface SessionTagger {
   register_for_session?: (props: Record<string, unknown>) => unknown
   unregister_for_session?: (name: string) => unknown
+  get_session_id?: () => unknown
 }
 
-/** What tagSession did last: the PostHog it tagged and with which side (null: it took the tag off). */
-export interface SessionTag { on: SessionTagger; arm: ProactiveArm | null }
+/** What tagSession did last: the PostHog it tagged, with which side (null: it took the tag off), and in which of its
+ *  sessions (null: it names none). */
+export interface SessionTag { on: SessionTagger; arm: ProactiveArm | null; sid: string | null }
 
 /**
  * Puts the side on `ph`'s session, so the events the site itself sends (the quote form's, the page views) carry it as
  * the widget's do; takes it off when the visit has no side any more (everyone gets cards again, or the visitor id
- * changed). Does nothing when `ph` already holds this side (`last`), so it can be called before every event. Returns
- * what it holds now, for the next call. Never throws: a PostHog without these calls is left as it is.
+ * changed). Does nothing when `ph` already holds this side in this session (`last`), so it can be called before every
+ * event. Returns what it holds now, for the next call. Never throws: a PostHog without these calls is left as it is.
+ *
+ * PostHog drops what was registered for a session when it starts a new one (30 minutes idle, 24 hours long): the
+ * side is put on the new session at the next call (CodeRabbit #340). And it keeps a session's properties across the
+ * pages of a visit, while `last` starts empty on each page: so the first call of a page with no side takes the tag
+ * off once, whether or not this page put it there (the server stopped naming sides while the visit went on).
  */
 export function tagSession(ph: SessionTagger | undefined, arm: ProactiveArm | null, last: SessionTag | null): SessionTag | null {
   if (!ph) return last
-  if (last && last.on === ph && last.arm === arm) return last
-  // Never tagged by us and no side: nothing of ours to take off.
-  if (!arm && !(last && last.on === ph && last.arm)) return { on: ph, arm: null }
+  let sid: string | null = null
+  try {
+    const id = ph.get_session_id?.()
+    sid = typeof id === 'string' && id ? id : null
+  } catch { /* a PostHog that names no session: tagged once */ }
+  const same = !!last && last.on === ph
+  if (same && last.arm === arm && (!arm || last.sid === sid)) return last
   try {
     if (arm) ph.register_for_session?.({ [PROACTIVE_ARM_PROP]: arm })
     else ph.unregister_for_session?.(PROACTIVE_ARM_PROP)
   } catch {
     // Tracking never breaks the chat; not held, so the next event tries again.
-    return last && last.on === ph ? last : null
+    return same ? last : null
   }
-  return { on: ph, arm }
+  return { on: ph, arm, sid }
 }
 
 /** For the tests alone: this page's memory as at its start. */

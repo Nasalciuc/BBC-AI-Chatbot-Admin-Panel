@@ -22,7 +22,7 @@
  * form we recognise (the site's HTML changed: the quote moment would otherwise die silently).
  */
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { ROW_SAME_PAGE_OFF_ARM, opensRowOnPage, rowSamePageRunning } from './rowSamePage'
+import { ROW_SAME_PAGE_OFF_ARM, onRowSamePage, opensRowOnPage, rowSamePageRunning } from './rowSamePage'
 import { alexWaitLeftMs, holdAlex, noteAlexAnswer, noteAlexShown, noteSide } from './agentTest'
 import {
   ensureVisitorId, fetchProactiveOffer, getVisitorId, noteCardPage, offerMeasures, type ContactTestSide, type DeciderWord,
@@ -544,6 +544,18 @@ export function useProactive({
   // again as a new page's would (`rowWatch` is one of its dependencies), and asks for the row alone, saying so.
   const [rowWatch, setRowWatch] = useState(0)
   const samePageRef = useRef(false)
+  // That test's "off" arm answered on this page: the page asks for the row no more.
+  const samePageOffRef = useRef(false)
+  // A card that would have opened that watch showed before /chat/live said whether the test runs: it opens when the
+  // answer names an arm (CodeRabbit #340), once a page as the other.
+  const samePageWaitsRef = useRef(false)
+  useEffect(() => onRowSamePage(() => {
+    if (!rowSamePageRunning() || !samePageWaitsRef.current || samePageRef.current) return
+    samePageWaitsRef.current = false
+    samePageRef.current = true
+    noteCardPage()
+    setRowWatch(n => n + 1)
+  }), [])
   // The form the row stands beside now, for the watch below (it starts again when the Ads panel makes room for the row).
   const rowFormRef = useRef<HTMLFormElement | null>(null)
   rowFormRef.current = rowForm
@@ -1099,6 +1111,8 @@ export function useProactive({
       // The refusal this answer is asked for: the site may name the same send's fields again while the answer is
       // on its way (onSite), and the row asks for what the form had when the server was asked (CodeRabbit #279).
       const refusedAsked = trigger === 'quote' ? [...refused] : []
+      // The same send's refusal for a field whose kind cannot be read, as it stood at this ask (for `situation`).
+      const unreadAsked = trigger === 'quote' && refusedUnread
       const lang = browserLanguage()
       // The visitor this answer is asked for: test 1's answer is theirs alone (formLeftTest.ts stillVisitor).
       const askedFor = ensureVisitorId()
@@ -1205,7 +1219,7 @@ export function useProactive({
       if (!isGen3 || gen3Logged(res?.arm)) posthog?.capture('proactive_eligible', {
         trigger, arm: res ? res.arm : 'no_answer', device, has_context: hasContext(trip), site: brand.id,
         // What the visit was doing when the moment came (triggers.ts situationOf).
-        ...situationProps(trigger, refusedAsked),
+        ...situationProps(trigger, refusedAsked, unreadAsked),
         // The decision log (triggers.ts decisionProps, decisionOf): the page when it was decided, and what it decided.
         ...decided, decision: decisionOf(!!res, passed, !!res?.show && !!res.message),
         ...(reading ? { moment: 'reading' } : {}),
@@ -1338,7 +1352,10 @@ export function useProactive({
       }
       if (!disposed && !passed && res && !res.show && res.arm === ROW_SAME_PAGE_OFF_ARM) {
         // The "off" arm of the row on the card's own page: asked and counted by the server, never shown. Its second
-        // chance goes back, so the next page may still bring the row, as before the test; this run asks no more.
+        // chance goes back, so the next page may still bring the row, as before the test. This page asks no more
+        // (`samePageOffRef`, read by evaluate): the refusal still stands, and each tick would ask and count it anew
+        // (CodeRabbit #340).
+        samePageOffRef.current = true
         giveBack()
         release()
         return
@@ -1442,14 +1459,17 @@ export function useProactive({
         if (!done || done === 'asked') ssSet(DONE_KEY, 'shown')
       } else if (!rowOnly) ssSet(DONE_KEY, 'shown')
       if (row) ssSet(ROW_AGAIN_KEY, 'used')
-      if (opensRowOnPage({
-        running: rowSamePageRunning(), surface, trigger, row, afterCard, rowOnly, formOnly, adsRecovery,
-        already: samePageRef.current,
-      })) {
+      const samePageCard = {
+        surface, trigger, row, afterCard, rowOnly, formOnly, adsRecovery, already: samePageRef.current,
+      }
+      if (opensRowOnPage({ ...samePageCard, running: rowSamePageRunning() })) {
         // This page's watch has asked its one moment (`fired`): a new one starts, for the row alone (rowSamePage.ts).
         samePageRef.current = true
         noteCardPage()
         setRowWatch(n => n + 1)
+      } else if (opensRowOnPage({ ...samePageCard, running: true })) {
+        // Only the server's word is missing (no /chat/live answer yet): the watch starts when it names an arm.
+        samePageWaitsRef.current = true
       }
       ssSet(ATTENTION_KEY, '1')
       // A new opening on screen: its answer is measured too (the card's, earlier in the visit, may have been).
@@ -1460,7 +1480,7 @@ export function useProactive({
       setOffer(opening)
       // The situation this opening came in, for its own events (shown now, engaged later): the moment's, not the
       // card's name (a gen3 moment shows the reader's or Kayak's card and is still a score's).
-      const situation = situationProps(trigger, refusedAsked)
+      const situation = situationProps(trigger, refusedAsked, unreadAsked)
       situationRef.current = situation
       // By the card's own name (a gen3 moment's card is the reader's or Kayak's): what "On the site now" reads.
       noteAlexShown(shownAs)
@@ -1577,6 +1597,8 @@ export function useProactive({
       // The row's second chance, read again each time: a contact left in a chat that sent while this ran (a send
       // finishing after the chat closed), or the site's stop, closes it.
       if (rowOnly && !rowAgainNow()) return
+      // The row on the card's own page, answered "off" on this page: asked once (rowSamePage.ts).
+      if (rowOnly && samePageOffRef.current) return
       // The quote form went away after the press: it was sent in place. Nothing on this page after that.
       if (press?.form && !press.form.isConnected) {
         sentInline = true
