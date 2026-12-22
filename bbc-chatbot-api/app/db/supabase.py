@@ -7372,6 +7372,10 @@ async def restart_queue_age(conversation_id: str) -> bool:
             .execute(),
             idempotent=False,
         )
+        if res.data:
+            # The queue rows cached before the close carry the old age: in this process the next read is new.
+            # (Another worker keeps its own for the 5 seconds of QUEUE_CACHE_SECONDS.)
+            _queue_cache.clear()
         return bool(res.data)
     except Exception as e:
         _downgrade_queued_at(e)

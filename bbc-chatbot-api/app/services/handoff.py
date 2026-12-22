@@ -270,6 +270,10 @@ async def _safe_system_msg(
     return await add_message(conversation_id, "system", content)
 
 
+# messenger_channel.PAGE_MODEL, named here so this module does not import the channel (a test holds the two equal).
+PAGE_INBOX_MODEL = "page_inbox"
+
+
 async def _handoff_phrase_recently_sent(conversation_id: str, lookback: int = 8) -> bool:
     """Check if a handoff/connecting phrase was sent recently in last N messages."""
     try:
@@ -284,7 +288,10 @@ async def _handoff_phrase_recently_sent(conversation_id: str, lookback: int = 8)
         )
         for msg in reversed(msgs):
             role = msg.get("role", "")
-            if role in ("ai", "system"):
+            # Not a line the Facebook Page itself sent (model page_inbox, a system row since #341): its automatic
+            # reply ("a specialist will contact you") is the Page's promise, not ours, and counted here it kept
+            # the client's handoff from being said for the next 8 messages.
+            if role in ("ai", "system") and msg.get("model_used") != PAGE_INBOX_MODEL:
                 content = (msg.get("content") or "").lower()
                 if any(p in content for p in _patterns):
                     return True

@@ -6749,3 +6749,31 @@ async def test_a_patch_that_fails_does_not_fail_the_echo_while_the_quiet_is_off(
     chat.patch_ok = False
     assert (await mc.handle(event(kind="echo", mid="e1", text="Hi."))) == {"replies": []}
     assert chat.patches == []
+
+
+# ── the Page's automatic reply is not our promise of a person ─────
+
+
+@pytest.mark.asyncio
+async def test_a_page_s_own_line_is_not_a_handoff_phrase_we_said(monkeypatch):
+    """Meta's automatic reply ("a specialist will contact you") is kept as a system line since #341. Counted as a
+    handoff we had already said, it kept the client's real handoff from being said for the next 8 messages."""
+    from app.services import handoff
+
+    assert handoff.PAGE_INBOX_MODEL == mc.PAGE_MODEL == "page_inbox"
+    page = {"role": "system", "model_used": mc.PAGE_MODEL,
+            "content": mc.PAGE_LINE.format(text="A specialist will contact you. One moment.")}
+    client = {"role": "user", "content": "I want a person", "model_used": None}
+    rows = AsyncMock(return_value=[page, client])
+    monkeypatch.setattr(handoff.db, "get_recent_messages", rows)
+    assert await handoff._handoff_phrase_recently_sent("c1") is False
+    # The lines that are ours still count, whatever their model, and so does the same text from Skye or an agent's
+    # system line (rule 5: the branch not taken).
+    for ours in ({"role": "system", "model_used": "template", "content": "Connecting you with a specialist"},
+                 {"role": "system", "model_used": None, "content": "One moment"},
+                 {"role": "ai", "model_used": "haiku", "content": "A specialist will contact you"},
+                 {**page, "model_used": "template"}):
+        rows.return_value = [page, ours, client]
+        assert await handoff._handoff_phrase_recently_sent("c1") is True, ours
+    rows.return_value = [{**page, "role": "user"}]
+    assert await handoff._handoff_phrase_recently_sent("c1") is False

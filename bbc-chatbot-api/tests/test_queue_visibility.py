@@ -1515,7 +1515,9 @@ class TestAReopenedChatsAgeInTheLine:
         monkeypatch.setattr(sb, "get_client", lambda: fake)
         monkeypatch.setattr(sb, "_run_sync", _inline)
         monkeypatch.setattr(sb, "_queued_at_column_available", lambda: True)
+        monkeypatch.setattr(sb, "_queue_cache", {("sales", None): {"at": 1.0, "rows": [{"id": "c1"}]}})
         assert await sb.restart_queue_age("c1") is True
+        assert sb._queue_cache == {}, "the rows cached before the close carry the old age: the next read is new"
         asked, = fake.log
         (written,), = asked["update"]
         assert list(written) == ["queued_at"]
@@ -1525,7 +1527,10 @@ class TestAReopenedChatsAgeInTheLine:
         assert asked["negated"] == 1, "queued_at is NOT null: only a chat that was in the line"
         # Not in the line, or held: nothing written, and it says so.
         monkeypatch.setattr(sb, "get_client", lambda: FakeDb(lambda asked: []))
+        kept = {("sales", None): {"at": 1.0, "rows": []}}
+        monkeypatch.setattr(sb, "_queue_cache", kept)
         assert await sb.restart_queue_age("c1") is False
+        assert sb._queue_cache == kept and kept, "nothing written, nothing to read again"
 
     @pytest.mark.asyncio
     async def test_a_write_that_fails_and_a_missing_column_write_nothing(self, monkeypatch, caplog):
