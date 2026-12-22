@@ -234,6 +234,17 @@ Does a person who writes first get more answers than Alex's card (5.7 % on 15-22
   registry keeps the moment as `moment:quote:ads_recovery_on` / `moment:quote:ads_recovery_off` and the test reads
   without PostHog. Nothing is written by the offer.
 - `/health/detail` counts it under `proactive`: `ads_recovery_offers`, `ads_recovery_off`, `ads_recovery_shown`.
+- While the row on the card's own page is tested (`ROW_SAME_PAGE_PERCENT` above 0, 0 at merge), every answer also
+  carries this visitor's arm: `"row_same_page": "on" | "off"` (`proactive.row_same_page_arm`, bucketed by visitor id).
+  With an arm named, the widget starts its watch again once a phone card showed (`rowSamePage.ts`), and that watch's ask
+  for the row beside a refused quote form says `"same_page": true` on `POST /api/chat/proactive/offer`. "on" answers
+  with the quote moment's row and `"arm": "row_same_page_on"`; "off" answers `{"show": false, "arm":
+  "row_same_page_off"}` and the widget gives the row's chance back for the next page. No arm to name (the test off, no
+  visitor id) answers `"arm": "row_same_page_none"`. Counted under `proactive`: `row_same_page_offers`,
+  `row_same_page_off`, `row_same_page_shown`.
+- While some visitors get no card (`PROACTIVE_PERCENT` below 100), every answer carries the visitor's side of the
+  proactive chat: `"proactive_chat": "proactive" | "control"` (`proactive.visit_arm`). The widget puts it on the visit's
+  PostHog session as `proactive_arm`.
 
 ## Redis keys
 

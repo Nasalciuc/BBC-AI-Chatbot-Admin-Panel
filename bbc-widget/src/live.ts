@@ -16,6 +16,8 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { alexAt, alexCard, alexShown, noteSide } from './agentTest'
 import { noteFormLeftArm } from './formLeftTest'
 import { noteAdsRecoveryArm } from './adsRecoveryTest'
+import { noteRowSamePage } from './rowSamePage'
+import { noteProactiveArm } from './proactiveArm'
 import { apiFetch, ensureVisitorId, getVisitorId } from './api'
 import {
   afterRefusedPass, beatBody, configFor, failedAsk, keptPass, lastBeatAgain, nextPollDelay, readConfig, readHello,
@@ -140,6 +142,14 @@ export async function askConfig(apiUrl: string): Promise<LiveConfig> {
   // The recovery test's arm, kept the same way (adsRecoveryTest.ts): an answer without one means that test is off, and
   // the widget then never asks for the row in the Ads panel's place.
   if (res.ok && ensureVisitorId() === visitorId) noteAdsRecoveryArm(cfg.ads_recovery, visitorId)
+  // The proactive chat's side, kept the same way (proactiveArm.ts): an answer without one means everyone gets cards.
+  // The session is tagged with it at once (posthog.ts), so the site's own events carry it before the widget's next one.
+  // Whether the row's second chance on the card's own page runs (rowSamePage.ts): an answer without an arm means off.
+  if (res.ok) noteRowSamePage(cfg.row_same_page)
+  if (res.ok && ensureVisitorId() === visitorId) {
+    noteProactiveArm(cfg.proactive_chat, visitorId)
+    posthog.tagVisit()
+  }
   // Kept only for the id it was asked for: a visitor id changed meanwhile (a form for someone else) must not
   // inherit the last one's pass, which would only be refused (CodeRabbit #273). The registry's pass alone (the list
   // off) is kept too: the next page renews it.

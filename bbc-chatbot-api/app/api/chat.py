@@ -355,7 +355,14 @@ async def chat_live(payload: LivePassRequest, request: Request):
     # The recovery test (proactive.ads_recovery_arm): this visitor's arm while it runs, as test 1's above. Nothing while
     # it is off, and the widget then never asks for the row in place of the Ads panel.
     _ar = proactive.ads_recovery_arm(payload.visitor_id)
-    arms = {**form_left, **({"ads_recovery": _ar} if _ar else {})}
+    # The proactive chat's own side ("proactive" or "control"), while some visitors get no card (proactive.visit_arm):
+    # on every answer, as the two above, so the whole visit's events carry it. Nothing while everyone gets cards.
+    _pc = proactive.visit_arm(payload.visitor_id)
+    # The row on the card's own page (proactive.row_same_page_arm): this visitor's arm while that test runs, as the ones
+    # above. Nothing while it is off, and the widget then never starts its watch again after a card.
+    _rs = proactive.row_same_page_arm(payload.visitor_id)
+    arms = {**form_left, **({"ads_recovery": _ar} if _ar else {}), **({"proactive_chat": _pc} if _pc else {}),
+            **({"row_same_page": _rs} if _rs else {})}
     if side == agent_first_test.ALEX and not visit_registry.registry_enabled():
         return JSONResponse({"enabled": False, "test": side, **arms}, headers={"Cache-Control": "no-store"})
     # The address as the rate limiter reads it (X-Forwarded-For, then the peer): a cf-connecting-ip header is the
@@ -408,6 +415,9 @@ class ProactiveOfferRequest(BaseModel):
     # The recovery test (proactive.ads_recovery_arm): the row asked for in place of an Ads panel the visitor left
     # untouched, answered by the test's arms. Anything but that word is dropped, never a 422.
     recovery: Optional[Literal["ads_panel"]] = None
+    # The row asked for on the page that showed the visit's card (proactive.row_same_page_arm; bbc-widget
+    # rowSamePage.ts), answered by that test's arms. Anything but true is false.
+    same_page: bool = False
     # gen 3 plus Claude (app.services.proactive_decider, owner 19 Dec 2026): the visit as the widget saw it when the
     # moment came (triggers.ts decisionProps, the source, the quote form), the visit's gen 3 scores ({"scores":
     # {"15": 0.21, ...}, "version": ...}) and, at a gen3 moment, the card that fits the visit. Kept to known words and
@@ -418,6 +428,16 @@ class ProactiveOfferRequest(BaseModel):
     # The visit's own events (app.services.visit_stream): the last codes of gen 3's tracker on the page, `code:seconds`,
     # with the visitor's analytics consent only. Kept to the tracker's codes; anything else is dropped, never a 422.
     stream: Optional[Any] = None
+    # The visit's PostHog session (the one gen 3's share names; with the visitor's analytics consent only), so a
+    # decision kept in its table can be read beside the visit's events (app.services.proactive_decisions). Kept only
+    # when it is a UUID; anything else is dropped, never a 422.
+    session: Optional[str] = None
+
+    @field_validator("session", mode="before")
+    @classmethod
+    def _session_or_none(cls, v):
+        from app.services.proactive_decisions import session_of
+        return session_of(v)
 
     @field_validator("visit", mode="before")
     @classmethod
@@ -481,7 +501,7 @@ class ProactiveOfferRequest(BaseModel):
     def _trip_or_none(cls, v):
         return v if isinstance(v, (dict, TripContext)) else None
 
-    @field_validator("opens_field", "send_label", mode="before")
+    @field_validator("opens_field", "send_label", "same_page", mode="before")
     @classmethod
     def _true_or_false(cls, v):
         return v is True
@@ -554,7 +574,8 @@ async def proactive_offer(
     The owner's test (app.services.agent_first_test): on the agent's side, while an agent who may say hello has
     "On the site now" open, the card waits (show=False with retry_after_s; only a Redis key, no row), and after a
     hello or a "Not now" it doesn't come. Every answer names the side while the test runs ("test")."""
-    from app.services import agent_first_test, note_bandit, proactive, proactive_plan, proactive_value
+    from app.services import agent_first_test, note_bandit, proactive, proactive_decisions, proactive_plan
+    from app.services import proactive_value
     from app.services import proactive_decider as decider
     from app.services.closing import is_within_team_hours
     _started = time.monotonic()
@@ -565,8 +586,12 @@ async def proactive_offer(
     decider_mode = decider.mode()
     decision = None
     # The moments the decider weighs are the ones whose cards are counted per value cell (proactive_value). Not test 1,
-    # the rows, the recovery or the note.
-    weighed = payload.trigger in decider.DECIDED_TRIGGERS and not payload.after_card and payload.recovery is None
+    # the rows, the recovery, the row on the card's own page or the note.
+    # `same_page` says something only on the quote moment's ask for the row beside the form (proactive.offer): on any
+    # other ask it changes nothing here either (CodeRabbit #340).
+    _same_page_row = payload.same_page and payload.trigger == "quote" and payload.place == "form"
+    weighed = (payload.trigger in decider.DECIDED_TRIGGERS and not payload.after_card and payload.recovery is None
+               and not _same_page_row)
     # While the decider is off nothing of it runs: no cell, no count, no plan. The route answers as before it existed.
     _cell = decider.value_cell(payload.trigger, payload.visit) if weighed and decider_mode != "off" else None
     # C4: the early side asks whether it still runs (a count, read where every process sees it). Read before anything
@@ -630,6 +655,9 @@ async def proactive_offer(
             word = await decider.decide(_visit, deep=is_gen3, ip_key=_ip_key,
                                         within_s=_gen3_left() if is_gen3 else _card_left())
             decider.step_soon(payload.visitor_id, word.as_step(payload.trigger, _visit))
+            # The word in its table too (proactive_decisions; off at merge), in the background.
+            proactive_decisions.log_soon(proactive_decisions.row_of(
+                payload.visitor_id, payload.session, payload.site, "on", payload.trigger, _visit, word))
             return word
         except Exception as e:
             # The decider's own code broke (decide itself answers every failure of the model): counted and logged, and
@@ -650,7 +678,8 @@ async def proactive_offer(
             # Answered at once; Claude is asked in the background and its word is logged (nothing waits on it).
             # (with what "on" would have left the model of the answer's time here, before the plan's read)
             decider.shadow_soon(payload.visitor_id, payload.trigger, _visit_with, deep=True, shown=False,
-                                ip_key=_ip_key, left_s=_gen3_left())
+                                ip_key=_ip_key, left_s=_gen3_left(),
+                                session_id=payload.session, site=payload.site)
             return _no_card(decider.DECIDER_SHADOW)
         decision = await _decide()
         if decision is None:
@@ -718,7 +747,7 @@ async def proactive_offer(
         lang=payload.lang, device=payload.device, place=payload.place, c4=payload.c4,
         c4_open=_c4_open, team_online=_team_online, opens_field=payload.opens_field,
         after_card=payload.after_card, agent_online=_agent_online, how=(payload.left or {}).get("how"),
-        send_label=payload.send_label, recovery=payload.recovery,
+        send_label=payload.send_label, recovery=payload.recovery, same_page=payload.same_page,
     )
     if out.get("show") and trigger == "kayak" and payload.c4 and not is_gen3:
         # (a gen3 moment's Kayak card is Claude's, not the C4 test's, and its answer has no time left for the count)
@@ -727,7 +756,8 @@ async def proactive_offer(
         # The shadow at a card's moment: the rules have answered; Claude's word on the same moment is asked now, in the
         # background, and logged beside what the rules did.
         decider.shadow_soon(payload.visitor_id, payload.trigger, _visit_with, deep=False,
-                            shown=bool(out.get("show")), ip_key=_ip_key, left_s=_left_after_hold)
+                            shown=bool(out.get("show")), ip_key=_ip_key, left_s=_left_after_hold,
+                            session_id=payload.session, site=payload.site)
     if out.get("show") and _cell:
         # One card more in its value cell, and the visit's plan keeps it under an id of its own that the answer
         # carries: the widget sends it back at /chat/init with the chat this card opens, which is tagged with the cell

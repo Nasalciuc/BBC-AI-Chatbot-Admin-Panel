@@ -147,7 +147,8 @@ test('no arm, no recovery: the open panel stops the watch as it always did', () 
   assert.match(hook, /const adsRecovery = step === 'chat' && recoveryOpen && allowed && !embedded && brand\.id === 'bbc'\n\s+&& bingAdVisit\(getUtm\(\)\) && !matches\(PHONE\)\n\s+if \(step !== 'buttons' && !adsRecovery\) return/)
   assert.doesNotMatch(hook, /const adsRecovery = [^\n]*adsPanelOpen/)
   // Its run starts again when the arm comes or goes, never for a visit outside the test (recoveryOpen stays false).
-  assert.match(hook, /\}, \[allowed, rowAgain, step, apiUrl, recoveryOpen, embedded\]\)/)
+  // `rowWatch`: once a phone card showed, the run starts again for the row alone (row-same-page.test.mjs).
+  assert.match(hook, /\}, \[allowed, rowAgain, step, apiUrl, recoveryOpen, embedded, rowWatch\]\)/)
   // Once a visit: the "off" arm's answer on record keeps the next pages as they were.
   assert.match(hook, /if \(adsRecovery && \(!rowChance \|\| adsRecoveryAsked\(\) \|\| pauseRunning\(lsGet\(PAUSE_KEY\), Date\.now\(\)\)\n\s+\|\| ssGet\(NOTE_CLOSED_KEY\)\)\) return/)
   const evaluate = hook.slice(hook.indexOf('const evaluate = () => {'), hook.indexOf('const tick = setInterval(evaluate, 1000)'))

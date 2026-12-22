@@ -67,10 +67,13 @@ EVENTS: tuple[str, ...] = (
     "quote_unfinished_sent",
     "quote_window_closed",
     "quote_window_opened",
+    "search_failed",
     "search_submitted",
     "section_viewed",
     "session_started",
     "trip_prefilled",
+    "visit_hidden",
+    "visit_returned",
     "widget_view_resized",
 )
 
@@ -131,10 +134,13 @@ CATEGORY: dict[str, str] = {
     "quote_unfinished_sent": "money",
     "quote_window_closed": "product",
     "quote_window_opened": "product",
+    "search_failed": "product",
     "search_submitted": "product",
     "section_viewed": "product",
     "session_started": "tech",
     "trip_prefilled": "product",
+    "visit_hidden": "product",
+    "visit_returned": "product",
     "widget_view_resized": "product",
 }
 
@@ -196,10 +202,13 @@ EMITTERS: dict[str, tuple[str, ...]] = {
     "quote_unfinished_sent": ("site",),
     "quote_window_closed": ("widget",),
     "quote_window_opened": ("site",),
+    "search_failed": ("site",),
     "search_submitted": ("site",),
     "section_viewed": ("site",),
     "session_started": ("sdk",),
     "trip_prefilled": ("site",),
+    "visit_hidden": ("site",),
+    "visit_returned": ("site",),
     "widget_view_resized": ("widget",),
 }
 
@@ -271,10 +280,13 @@ POSTHOG_NAME: dict[str, Optional[str]] = {
     "quote_unfinished_sent": "quote_unfinished_sent",
     "quote_window_closed": "quote_window_closed",
     "quote_window_opened": "quote_window_opened",
+    "search_failed": "search_failed",
     "search_submitted": "search_submitted",
     "section_viewed": "home_section_viewed",
     "session_started": None,
     "trip_prefilled": "trip_prefilled",
+    "visit_hidden": "visit_hidden",
+    "visit_returned": "visit_returned",
     "widget_view_resized": "widget_large_view",
 }
 FROM_POSTHOG_NAME: dict[str, str] = {old: new for new, old in POSTHOG_NAME.items() if old}
@@ -451,6 +463,7 @@ PROPS: dict[str, dict[str, object]] = {
         "opening_at": "int",
         "reply": "string",
         "seconds_to_reply": "int",
+        "situation": ["contact_wall", "form_refused", "form_stalled", "kayak_arrival", "ad_arrival", "reading", "score", "asked"],
         "surface": "string",
         "trigger": "string",
         "variant": "string",
@@ -525,6 +538,7 @@ PROPS: dict[str, dict[str, object]] = {
         "scrolled": "number",
         "since_prompt_s": "int",
         "site_signals": "bool",
+        "situation": ["contact_wall", "form_refused", "form_stalled", "kayak_arrival", "ad_arrival", "reading", "score", "asked"],
         "stream_n": "int",
         "trigger": "string",
         "value_cell": "string",
@@ -566,6 +580,7 @@ PROPS: dict[str, dict[str, object]] = {
         "offer_ms": "int",
         "opening_at": "int",
         "row_field": "string",
+        "situation": ["contact_wall", "form_refused", "form_stalled", "kayak_arrival", "ad_arrival", "reading", "score", "asked"],
         "surface": "string",
         "titled": "bool",
         "trigger": "string",
@@ -594,6 +609,7 @@ PROPS: dict[str, dict[str, object]] = {
     },
     "quote_form_opened": {
         "form": "string",
+        "route_market": ["domestic_us", "north_america", "intercontinental"],
     },
     "quote_form_sent": {
         "form": "string",
@@ -612,6 +628,7 @@ PROPS: dict[str, dict[str, object]] = {
         "lead_score": "int",
         "na_end": "bool",
         "placement": "string",
+        "route_market": ["domestic_us", "north_america", "intercontinental"],
         "trip_type": "string",
     },
     "quote_price_seen": {
@@ -659,12 +676,17 @@ PROPS: dict[str, dict[str, object]] = {
         "placement": "string",
         "with_airline": "bool",
     },
+    "search_failed": {
+        "field": ["origin", "destination"],
+        "reason": ["no_airport", "no_estimate", "error"],
+    },
     "search_submitted": {
         "adults": "int",
         "children": "int",
         "depart_date": "date",
         "infants": "int",
         "return_date": "date",
+        "route_market": ["domestic_us", "north_america", "intercontinental"],
         "trip_type": "string",
     },
     "section_viewed": {
@@ -687,6 +709,13 @@ PROPS: dict[str, dict[str, object]] = {
         "filled_from": "string",
         "form": "string",
         "placement": "string",
+    },
+    "visit_hidden": {
+        "form_open": "bool",
+        "visible_s": "int",
+    },
+    "visit_returned": {
+        "away_s": "int",
     },
     "widget_view_resized": {
         "on": "bool",
@@ -955,6 +984,7 @@ class ProactiveEngagedProps(TypedDict, total=False):
     opening_at: int
     reply: str
     seconds_to_reply: int
+    situation: Literal["contact_wall", "form_refused", "form_stalled", "kayak_arrival", "ad_arrival", "reading", "score", "asked"]
     surface: str
     trigger: str
     variant: str
@@ -1053,6 +1083,7 @@ class ProactiveQualifiedProps(TypedDict, total=False):
     scrolled: float
     since_prompt_s: int
     site_signals: bool
+    situation: Literal["contact_wall", "form_refused", "form_stalled", "kayak_arrival", "ad_arrival", "reading", "score", "asked"]
     stream_n: int
     trigger: str
     value_cell: str
@@ -1103,6 +1134,7 @@ class ProactiveShownProps(TypedDict, total=False):
     offer_ms: int
     opening_at: int
     row_field: str
+    situation: Literal["contact_wall", "form_refused", "form_stalled", "kayak_arrival", "ad_arrival", "reading", "score", "asked"]
     surface: str
     titled: bool
     trigger: str
@@ -1146,6 +1178,7 @@ class QuoteFormOpenedProps(TypedDict, total=False):
     """quote_form_opened: A quote form was opened."""
 
     form: str
+    route_market: Literal["domestic_us", "north_america", "intercontinental"]
 
 
 class QuoteFormSentProps(TypedDict, total=False):
@@ -1173,6 +1206,7 @@ class QuoteFormSubmittedProps(TypedDict, total=False):
     lead_score: int
     na_end: bool
     placement: str
+    route_market: Literal["domestic_us", "north_america", "intercontinental"]
     trip_type: str
 
 
@@ -1239,6 +1273,13 @@ class QuoteWindowOpenedProps(TypedDict, total=False):
     with_airline: bool
 
 
+class SearchFailedProps(TypedDict, total=False):
+    """search_failed: The site could not serve a route the visitor asked for: a place typed that has no airport (`field` says which end), a route with no estimate, or a request that failed. Never what was typed."""
+
+    field: Literal["origin", "destination"]
+    reason: Literal["no_airport", "no_estimate", "error"]
+
+
 class SearchSubmittedProps(TypedDict, total=False):
     """search_submitted: The site's flight search was sent. The route, cabin and travellers are the envelope's trip fields."""
 
@@ -1247,6 +1288,7 @@ class SearchSubmittedProps(TypedDict, total=False):
     depart_date: str
     infants: int
     return_date: str
+    route_market: Literal["domestic_us", "north_america", "intercontinental"]
     trip_type: str
 
 
@@ -1278,6 +1320,19 @@ class TripPrefilledProps(TypedDict, total=False):
     filled_from: str
     form: str
     placement: str
+
+
+class VisitHiddenProps(TypedDict, total=False):
+    """visit_hidden: The page went out of view: another tab or app, a locked phone. On a phone it is the last sign a page reliably gets that the visitor is leaving. At most five a page."""
+
+    form_open: bool
+    visible_s: int
+
+
+class VisitReturnedProps(TypedDict, total=False):
+    """visit_returned: The page came back into view after at least five seconds out of it. At most five a page."""
+
+    away_s: int
 
 
 class WidgetViewResizedProps(TypedDict, total=False):

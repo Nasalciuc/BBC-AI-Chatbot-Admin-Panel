@@ -71,7 +71,7 @@ Measured on all 10,809 site visits of 4–7 Dec, with read-only PostHog queries:
 | Scoring service (Bun) vs `Gen3Onnx.score_visit` | 1,219 scores on 250 test visits, difference 0; in CI, 40 different requests at once each scored as alone, a sequence past its 200th code read as the tracker keeps one, a width the float32 input cannot hold (1e39) scored as a missing width, as in Python, a score that is no number from 0 to 1 a failure, and each model file the service loads, by its `models.json`, the repository's byte for byte (`scoring/check_service.py`) |
 | Rounding | all 1,000 ties from 0.05 s to 99.95 s as ClickHouse returns them (half to even) |
 | URL functions | 16 cases as HogQL `extractURLParameter` and `path` return them |
-| Event codes | 54 unit cases (`tests/test_encode_event.py`) |
+| Event codes | 72 unit cases (`tests/test_encode_event.py`), the site's events of 21 Dec 2026 among them: no codes, so the sequences are as before |
 
 ## How it works
 

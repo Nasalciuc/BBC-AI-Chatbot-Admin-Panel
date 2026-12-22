@@ -22,9 +22,13 @@
  * form we recognise (the site's HTML changed: the quote moment would otherwise die silently).
  */
 import { useEffect, useRef, useState } from 'preact/hooks'
+import {
+  onRowSamePage, opensRowOnPage, rowSamePageRunning, samePageAsks, samePageNo, samePageWidthHolds,
+  skipsOlderRefusal,
+} from './rowSamePage'
 import { alexWaitLeftMs, holdAlex, noteAlexAnswer, noteAlexShown, noteSide } from './agentTest'
 import {
-  ensureVisitorId, fetchProactiveOffer, getVisitorId, offerMeasures, type ContactTestSide, type DeciderWord,
+  ensureVisitorId, fetchProactiveOffer, getVisitorId, noteCardPage, offerMeasures, type ContactTestSide, type DeciderWord,
   type OfferConfirm, type OfferTiming, type YesStepSide,
 } from './api'
 import { rowField, type ChannelKind, type ChatButton, type RowField } from './channel'
@@ -57,7 +61,7 @@ import {
   AGENT_FIRST_ARM, DECIDER_NEVER_ARM, cardForVisit, decidedWait, gen3AsksAgain, gen3CardDropped, gen3Logged, gen3Word,
   offAfterNever, quoteHeldByWord, quoteWordAfter, type QuoteWord,
   adKeyword, adVisit, bingAdVisit, blockedPath, formLeftBlocks, givesMomentBack, pickFormLeft, givesRowBack, inViewBeforeStartMs, keywordNamesPlace,
-  givesPromptBack, promptQuiet, decisionOf, decisionProps,
+  givesPromptBack, promptQuiet, decisionOf, decisionProps, situationProps, type Situation,
   offAfter, pauseRunning, pickTrigger, quietReasons, readOff, rowAgainOpen, rowMoment,
   quoteClick, readingMoment, replyKind, socialVisit, thankYouPage, worksOnPressedForm, type OpeningTrigger, type PageState,
   type QuoteState, type Trigger,
@@ -539,6 +543,24 @@ export function useProactive({
   useEffect(() => { if (step !== 'chat') setPanelChat(null) }, [step])
   const [quiet, setQuiet] = useState(() => quoteSentInVisit() || ssGet(DONE_KEY) === 'shown')
   const [rowForm, setRowForm] = useState<HTMLFormElement | null>(null)
+  // The row's second chance on the card's own page (rowSamePage.ts): once a phone card showed, the watch below starts
+  // again as a new page's would (`rowWatch` is one of its dependencies), and asks for the row alone, saying so.
+  const [rowWatch, setRowWatch] = useState(0)
+  const samePageRef = useRef(false)
+  // That test's "off" arm answered on this page: the page asks for the row no more.
+  const samePageOffRef = useRef(false)
+  // The pressed form and its refusal, handed from the run that ends to the one that starts for the row (below).
+  const keptPressRef = useRef<{ press: Press; refused: FieldKind[]; refusedUnread: boolean } | null>(null)
+  // A card that would have opened that watch showed before /chat/live said whether the test runs: it opens when the
+  // answer names an arm (CodeRabbit #340), once a page as the other.
+  const samePageWaitsRef = useRef(false)
+  useEffect(() => onRowSamePage(() => {
+    if (!rowSamePageRunning() || !samePageWaitsRef.current || samePageRef.current) return
+    samePageWaitsRef.current = false
+    samePageRef.current = true
+    noteCardPage()
+    setRowWatch(n => n + 1)
+  }), [])
   // The form the row stands beside now, for the watch below (it starts again when the Ads panel makes room for the row).
   const rowFormRef = useRef<HTMLFormElement | null>(null)
   rowFormRef.current = rowForm
@@ -563,6 +585,9 @@ export function useProactive({
   }
   useEffect(() => stopShownWatch, [])
   const engagedRef = useRef(false)
+  // The situation the opening on screen came in (triggers.ts situationOf), for its proactive_engaged. Empty for an
+  // opening kept from an earlier page: this page did not see its moment.
+  const situationRef = useRef<{ situation?: Situation }>({})
   const stepRef = useRef(step)
   stepRef.current = step
   const allowedRef = useRef(allowed)
@@ -835,6 +860,20 @@ export function useProactive({
     let refusedUnread = false
     const contactOnlyRefusal = () => refused.length > 0 && !refusedUnread
       && refused.every(kind => kind === 'email' || kind === 'phone' || kind === 'name')
+    // The row's watch started again on the card's own page (rowSamePage.ts): the form the visitor pressed before that,
+    // and what its send was refused for, are the earlier run's own. Taken over while that form is still on the page,
+    // so a refusal that came before the server named the arm is still the row's moment (CodeRabbit #340). The site's
+    // events are said again below; they cannot give the form itself back.
+    const keptPress = keptPressRef.current
+    keptPressRef.current = null
+    // When that press was, for the site's events said again below (rowSamePage.ts skipsOlderRefusal).
+    let takenPressAt: number | null = null
+    if (rowOnly && samePageRef.current && keptPress?.press?.form?.isConnected) {
+      press = keptPress.press
+      takenPressAt = keptPress.press.at
+      refused = keptPress.refused
+      refusedUnread = keptPress.refusedUnread
+    }
     // The press the site's last refusal belonged to: a second word of the site with no press of ours
     // between is a send of its own, and starts a list of its own (CodeRabbit #268, round 3).
     let siteSaidFor: number | null = null
@@ -1091,6 +1130,8 @@ export function useProactive({
       // The refusal this answer is asked for: the site may name the same send's fields again while the answer is
       // on its way (onSite), and the row asks for what the form had when the server was asked (CodeRabbit #279).
       const refusedAsked = trigger === 'quote' ? [...refused] : []
+      // The same send's refusal for a field whose kind cannot be read, as it stood at this ask (for `situation`).
+      const unreadAsked = trigger === 'quote' && refusedUnread
       const lang = browserLanguage()
       // The visitor this answer is asked for: test 1's answer is theirs alone (formLeftTest.ts stillVisitor).
       const askedFor = ensureVisitorId()
@@ -1161,6 +1202,12 @@ export function useProactive({
       const recoveryOff = adsRecovery && !!res && !res.show && res.arm === ADS_RECOVERY_OFF_ARM
       const comes = !dropped && (recoveryOff || (!!res?.show && !!res.message))
       let passed = dropped ?? (!disposed && comes ? momentPassed(trigger, before, askedTrip) : null)
+      // The "off" arm of the row on the card's own page shows nothing, so it is no answer that `comes` (no popup is
+      // waited for); but whether its moment passed while it was on its way is read as the "on" arm's is, before the
+      // decision is logged: the two arms say `passed` of the same visits (CodeRabbit #340).
+      if (!passed && !disposed && !dropped && samePageNo(res)) {
+        passed = momentPassed(trigger, before, askedTrip)
+      }
       // E1: a popup of the site opened while the answer was on its way — the card waits for it to close. The
       // quote card too, looking past the quote form's own modal as its moment did (CodeRabbit #270).
       const pressed = press?.form ?? null
@@ -1196,6 +1243,8 @@ export function useProactive({
       // server, or with no answer, the log stays today's.
       if (!isGen3 || gen3Logged(res?.arm)) posthog?.capture('proactive_eligible', {
         trigger, arm: res ? res.arm : 'no_answer', device, has_context: hasContext(trip), site: brand.id,
+        // What the visit was doing when the moment came (triggers.ts situationOf).
+        ...situationProps(trigger, refusedAsked, unreadAsked),
         // The decision log (triggers.ts decisionProps, decisionOf): the page when it was decided, and what it decided.
         ...decided, decision: decisionOf(!!res, passed, !!res?.show && !!res.message),
         ...(reading ? { moment: 'reading' } : {}),
@@ -1326,6 +1375,24 @@ export function useProactive({
         release()
         return
       }
+      // The row on the card's own page ends here, with nothing shown, when the server said this test's "no" (the
+      // "off" arm: asked and counted, never shown; or the test stopped meanwhile), or when the window is no longer a
+      // phone's at the answer (the test is a phone's: no row at a computer's width, whatever the arm; only the quote
+      // moment's answer: test 1's card, asked by the same watch, is not this test's to stop). The page
+      // remembers it also when its run has ended (the server counted the ask), and asks no more (`samePageOffRef`,
+      // read by evaluate): the refusal still stands, and each tick would ask and count it anew. The row's second
+      // chance goes back, so the next page may still bring the row, as before the test. A moment that passed
+      // meanwhile (read above) ends below as the "on" arm's does: given back for a new press, or used
+      // (CodeRabbit #340).
+      const samePageEnds = !passed && (samePageNo(res)
+        || (!!res?.show && trigger === 'quote'
+          && !samePageWidthHolds({ rowOnly, samePage: samePageRef.current, phone: matches(PHONE) })))
+      if (samePageEnds) samePageOffRef.current = true
+      if (samePageEnds && !disposed) {
+        giveBack()
+        release()
+        return
+      }
       if (recoveryOff && !disposed && !passed) {
         // The recovery test's "off" arm: asked and counted (proactive_eligible above), never shown. The panel stays and
         // the row's second chance goes back, as before the test (the comparison rests on it); the visit asks no more.
@@ -1425,6 +1492,18 @@ export function useProactive({
         if (!done || done === 'asked') ssSet(DONE_KEY, 'shown')
       } else if (!rowOnly) ssSet(DONE_KEY, 'shown')
       if (row) ssSet(ROW_AGAIN_KEY, 'used')
+      const samePageCard = {
+        surface, trigger, row, afterCard, rowOnly, formOnly, adsRecovery, already: samePageRef.current,
+      }
+      if (opensRowOnPage({ ...samePageCard, running: rowSamePageRunning() })) {
+        // This page's watch has asked its one moment (`fired`): a new one starts, for the row alone (rowSamePage.ts).
+        samePageRef.current = true
+        noteCardPage()
+        setRowWatch(n => n + 1)
+      } else if (opensRowOnPage({ ...samePageCard, running: true })) {
+        // Only the server's word is missing (no /chat/live answer yet): the watch starts when it names an arm.
+        samePageWaitsRef.current = true
+      }
       ssSet(ATTENTION_KEY, '1')
       // A new opening on screen: its answer is measured too (the card's, earlier in the visit, may have been).
       engagedRef.current = false
@@ -1432,6 +1511,10 @@ export function useProactive({
       cardFormRef.current = trigger === 'quote' ? pressed : null
       setQuiet(true)
       setOffer(opening)
+      // The situation this opening came in, for its own events (shown now, engaged later): the moment's, not the
+      // card's name (a gen3 moment shows the reader's or Kayak's card and is still a score's).
+      const situation = situationProps(trigger, refusedAsked, unreadAsked)
+      situationRef.current = situation
       // By the card's own name (a gen3 moment's card is the reader's or Kayak's): what "On the site now" reads.
       noteAlexShown(shownAs)
       // `heldMs`: how long the site kept the computer's panel hidden before it came on screen (onScreen.ts, below).
@@ -1453,6 +1536,7 @@ export function useProactive({
         ...(adsRecovery ? { recovery: 'bing_ads_panel' } : {}),
         ...(leftAsked ? { left_how: leftAsked.how } : {}),
         ...(afterCard ? { after_card: true } : {}),
+        ...situation,
         ...(heldMs > 0 ? { after_held_ms: heldMs } : {}),
       })
       // A new opening replaces the last one: its watch, if still waiting, says nothing more.
@@ -1546,6 +1630,12 @@ export function useProactive({
       // The row's second chance, read again each time: a contact left in a chat that sent while this ran (a send
       // finishing after the chat closed), or the site's stop, closes it.
       if (rowOnly && !rowAgainNow()) return
+      // The row on the card's own page (rowSamePage.ts samePageAsks): asked once a page after that test's "no", and
+      // only while the window is a phone's (the computer's row in the panel's place is the recovery test's). The
+      // row's second chance on the next page is not this test's, and keeps no such rule, as before (CodeRabbit #340).
+      if (!samePageAsks({
+        rowOnly, samePage: samePageRef.current, phone: matches(PHONE), answered: samePageOffRef.current,
+      })) return
       // The quote form went away after the press: it was sent in place. Nothing on this page after that.
       if (press?.form && !press.form.isConnected) {
         sentInline = true
@@ -1664,6 +1754,8 @@ export function useProactive({
     if (exitWatch) document.documentElement.addEventListener('mouseleave', onLeave)
     // What the site said before this watch started (the queue), then what it says from now on.
     for (const e of siteEvents()) {
+      // A refusal older than the press this run took over is an earlier send's (CodeRabbit #340).
+      if (skipsOlderRefusal(e.name, e.at, takenPressAt)) continue
       if (!adsRecovery || e.name === 'contact_clicked' || e.name === 'quote_form_submitted') onSite(e)
     }
     const offSite = onSiteEvent(onSite)
@@ -1679,6 +1771,8 @@ export function useProactive({
       // An answer still undecided when its run ends is never shown (disposed): its reservation goes back now.
       if (pending && ssGet(held) === 'asked') ssSet(held, '')
       pending = false
+      // For the run that starts again for the row on the card's own page (above); any other run finds nothing kept.
+      keptPressRef.current = samePageRef.current && press ? { press, refused, refusedUnread } : null
       clearInterval(tick)
       offSite()
       offLeft()
@@ -1695,7 +1789,7 @@ export function useProactive({
       document.removeEventListener('visibilitychange', onVisibility)
       if (exitWatch) document.documentElement.removeEventListener('mouseleave', onLeave)
     }
-  }, [allowed, rowAgain, step, apiUrl, recoveryOpen, embedded])
+  }, [allowed, rowAgain, step, apiUrl, recoveryOpen, embedded, rowWatch])
 
   return {
     offer,
@@ -1755,6 +1849,8 @@ export function useProactive({
         site: brand.id,
         ...(o.variant ? { variant: o.variant } : {}),
         ...contactTestProps(o),
+        // The situation its opening came in (none for an opening kept from an earlier page: not known here).
+        ...situationRef.current,
       })
     },
     noteOpening: async (stillWanted, door = 'note') => {
@@ -1798,6 +1894,8 @@ export function useProactive({
       stopShownWatch()
       shownRef.current = opening
       engagedRef.current = false
+      // The visitor asked for the chat: this opening's situation, for its shown and its engaged (triggers.ts).
+      situationRef.current = situationProps('note')
       // Alex's opening in the chat they opened: unanswered, it is listed for an agent like his card (agentTest.ts).
       noteAlexShown('note')
       // `variant`: the note's bandit compares its two first questions from the tap on, not only from the
@@ -1806,6 +1904,7 @@ export function useProactive({
         trigger: 'note', surface: 'panel', door, device: matches(PHONE) ? 'phone' : 'computer', site: brand.id,
         opening_at: opening.shownAt,
         ...(res.variant ? { variant: res.variant } : {}), ...offerMeasures(took[0]), ...contactTestProps(opening),
+        ...situationRef.current,
       })
       return opening
     },
