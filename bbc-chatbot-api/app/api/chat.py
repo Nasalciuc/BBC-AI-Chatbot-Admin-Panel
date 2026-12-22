@@ -1252,6 +1252,11 @@ async def chat(
                 return await _post_sale_reply(req.conversation_id, clean_message)
             logger.info(f"[reopen] Conv {req.conversation_id} closed — client wrote again, reopening")
             reopen_mode = "human" if conv_info.get("assigned_agent_id") else "ai"
+            if reopen_mode == "ai":
+                # Back in the line with today's age, not the age of its first life (db.restart_queue_age). BEFORE
+                # the chat is open again: a queue read between the two writes would keep the open chat with its
+                # old age for the 5 seconds the queue is cached.
+                await db.restart_queue_age(req.conversation_id)
             await db.update_conversation(req.conversation_id, {
                 'status': 'active',
                 'mode': reopen_mode,

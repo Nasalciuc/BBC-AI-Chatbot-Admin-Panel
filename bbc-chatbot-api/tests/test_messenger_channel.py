@@ -698,11 +698,53 @@ async def test_a_turn_the_chat_refuses_gets_no_reply(chat):
 # ── kept without a reply ──────────────────────────────────────────
 
 
+PAGE_SAID = mc.PAGE_LINE.format(text="Hi, Ana from the team here.")
+
+
 @pytest.mark.asyncio
-async def test_the_page_inbox_writes_and_skye_leaves_the_thread_to_it(chat):
+async def test_what_the_page_sent_is_kept_as_a_system_line_and_skye_goes_on_answering(chat):
+    """21 Dec 2026: Meta's automatic reply came back as an echo after a person's first message, was stored as an
+    agent's message and silenced Skye for half an hour: the person's next two messages got no answer."""
+    out = await mc.handle(event(kind="echo", mid="e1", text="  Hi, Ana from the team here. "))
+    assert out == {"replies": []}
+    assert [(r["role"], r["content"]) for r in chat.rows] == [("system", PAGE_SAID)]
+    assert "not by an agent" in PAGE_SAID and "person" not in PAGE_SAID.lower().replace("ana from", "")
+    assert chat.patches == [], "no quiet time is written: nothing keeps Skye out of the thread"
+    assert mc.MESSENGER_HEALTH["inbox_replies"] == 1 and mc.inbox_quiet() is False
+    # The person writes right after it: answered, as any message. A quiet time an earlier version stored is not
+    # read either.
+    chat.conv["metadata"] = {"messenger_inbox_at": now_iso(minutes=-5)}
+    chat.latest = {**chat.conv, "updated_at": now_iso()}
+    with patch("app.db.supabase.latest_conversation_of_visitor", new=AsyncMock(return_value=chat.latest)):
+        out = await mc.handle(event(mid="m5", text="LA to London please"))
+    assert len(chat.requests) == 1 and out["replies"] and mc.MESSENGER_HEALTH["kept_unanswered"] == 0
+
+
+@pytest.mark.asyncio
+async def test_the_page_s_line_is_never_an_agent_s_message_nor_sent_back(chat):
+    from app.services import conversation_service
+
+    seen = []
+    real = conversation_service.add_message
+
+    async def spy(cid, role, content, *a, **kw):
+        seen.append((role, kw.get("model_used"), kw.get("outbound")))
+        return await real(cid, role, content, *a, **kw)
+
+    with patch("app.services.conversation_service.add_message", new=spy):
+        await mc.handle(event(kind="echo", mid="e1", text="We will get back to you."))
+    assert seen == [("system", mc.PAGE_MODEL, False)] and mc.PAGE_MODEL == "page_inbox"
+    # An echo with no words (a photo sent from the inbox) stores nothing and is still counted.
+    await mc.handle(event(kind="echo", mid="e2", text="   "))
+    assert len(chat.rows) == 1 and mc.MESSENGER_HEALTH["inbox_replies"] == 2
+
+
+@pytest.mark.asyncio
+async def test_with_the_inbox_quiet_on_skye_leaves_the_thread_to_the_page(chat, monkeypatch):
+    monkeypatch.setenv("MESSENGER_INBOX_QUIET", "true")
     out = await mc.handle(event(kind="echo", mid="e1", text="Hi, Ana from the team here."))
     assert out == {"replies": []}
-    assert [(r["role"], r["content"]) for r in chat.rows] == [("agent", "Hi, Ana from the team here.")]
+    assert [(r["role"], r["content"]) for r in chat.rows] == [("system", PAGE_SAID)]
     assert "messenger_inbox_at" in chat.patches[-1] and mc.MESSENGER_HEALTH["inbox_replies"] == 1
     # The person answers while the inbox has the thread: kept, Skye quiet.
     chat.conv["metadata"] = {"messenger_inbox_at": now_iso(minutes=-5)}
@@ -718,11 +760,12 @@ async def test_the_page_inbox_writes_and_skye_leaves_the_thread_to_it(chat):
 
 
 @pytest.mark.asyncio
-async def test_the_inbox_quiet_time_not_saved_fails_the_echo_and_its_row_is_not_stored_twice(chat):
+async def test_the_inbox_quiet_time_not_saved_fails_the_echo_and_its_row_is_not_stored_twice(chat, monkeypatch):
+    monkeypatch.setenv("MESSENGER_INBOX_QUIET", "true")
     chat.patch_ok = False
     with pytest.raises(mc.EventFailed):
         await mc.handle(event(kind="echo", mid="e1", text="Hi, Ana from the team here."))
-    assert [(r["role"], r["content"]) for r in chat.rows] == [("agent", "Hi, Ana from the team here.")]
+    assert [(r["role"], r["content"]) for r in chat.rows] == [("system", PAGE_SAID)]
     # Delivered again: the quiet time is saved now, the echo kept once.
     chat.patch_ok = True
     assert (await mc.handle(event(kind="echo", mid="e1", text="Hi, Ana from the team here."))) == {"replies": []}
@@ -812,6 +855,7 @@ async def test_without_redis_an_echo_whose_quiet_time_failed_is_not_stored_twice
     delivers the echo again."""
     redis_client.set_client_for_tests(None)
     monkeypatch.setattr(settings, "redis_url", None)
+    monkeypatch.setenv("MESSENGER_INBOX_QUIET", "true")
     c = Chat().start()
     try:
         c.patch_ok = False
@@ -821,7 +865,7 @@ async def test_without_redis_an_echo_whose_quiet_time_failed_is_not_stored_twice
         assert (await mc.handle(event(kind="echo", mid="e1", text="Hi, Ana from the team here."))) == {"replies": []}
     finally:
         c.stop()
-    assert [(r["role"], r["content"]) for r in c.rows] == [("agent", "Hi, Ana from the team here.")]
+    assert [(r["role"], r["content"]) for r in c.rows] == [("system", PAGE_SAID)]
     assert mc.MESSENGER_HEALTH["saved_once"] == 1 and mc.MESSENGER_HEALTH["no_dedupe"] == 2
 
 
@@ -6690,6 +6734,46 @@ async def test_after_the_sale_a_message_not_saved_is_delivered_again_through_the
     assert out["replies"][0]["text"].startswith("Thank you! Your consultant will reach out")
 
 
-def test_health_says_whether_it_is_on_and_each_count():
+def test_health_says_whether_it_is_on_and_each_count(monkeypatch):
     h = mc.health()
     assert h["enabled"] is True and {"events", "turns", "send_failed", "window_closed", "kept_unanswered"} <= set(h)
+    assert h["inbox_quiet"] is False and h["follow_up"]["mode"] == "shadow" and "would_send" in h["follow_up"]
+    monkeypatch.setenv("MESSENGER_INBOX_QUIET", "true")
+    assert mc.health()["inbox_quiet"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_patch_that_fails_does_not_fail_the_echo_while_the_quiet_is_off(chat):
+    """Rule 5, the branch not taken: with the quiet off nothing is patched, so a database that refuses patches
+    cannot fail the echo and have the gateway deliver it again."""
+    chat.patch_ok = False
+    assert (await mc.handle(event(kind="echo", mid="e1", text="Hi."))) == {"replies": []}
+    assert chat.patches == []
+
+
+# ── the Page's automatic reply is not our promise of a person ─────
+
+
+@pytest.mark.asyncio
+async def test_a_page_s_own_line_is_not_a_handoff_phrase_we_said(monkeypatch):
+    """Meta's automatic reply ("a specialist will contact you") is kept as a system line since #341. Counted as a
+    handoff we had already said, it kept the client's real handoff from being said for the next 8 messages."""
+    from app.services import handoff
+
+    assert handoff.PAGE_INBOX_MODEL == mc.PAGE_MODEL == "page_inbox"
+    page = {"role": "system", "model_used": mc.PAGE_MODEL,
+            "content": mc.PAGE_LINE.format(text="A specialist will contact you. One moment.")}
+    client = {"role": "user", "content": "I want a person", "model_used": None}
+    rows = AsyncMock(return_value=[page, client])
+    monkeypatch.setattr(handoff.db, "get_recent_messages", rows)
+    assert await handoff._handoff_phrase_recently_sent("c1") is False
+    # The lines that are ours still count, whatever their model, and so does the same text from Skye or an agent's
+    # system line (rule 5: the branch not taken).
+    for ours in ({"role": "system", "model_used": "template", "content": "Connecting you with a specialist"},
+                 {"role": "system", "model_used": None, "content": "One moment"},
+                 {"role": "ai", "model_used": "haiku", "content": "A specialist will contact you"},
+                 {**page, "model_used": "template"}):
+        rows.return_value = [page, ours, client]
+        assert await handoff._handoff_phrase_recently_sent("c1") is True, ours
+    rows.return_value = [{**page, "role": "user"}]
+    assert await handoff._handoff_phrase_recently_sent("c1") is False

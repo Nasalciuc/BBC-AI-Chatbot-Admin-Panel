@@ -6734,6 +6734,137 @@ async def get_idle_open_conversations(started_before: str, limit: int = 500) -> 
     return res.data or []
 
 
+_FOLLOW_UP_COLUMNS = ("id, status, mode, tunnel, assigned_agent_id, metadata, last_user_message_at, last_reply_at, "
+                      "visitor_email, visitor_phone")
+
+
+async def get_messenger_follow_up_candidates(wrote_after: str, wrote_before: str, limit: int = 20,
+                                             after_id: Optional[str] = None) -> list[dict]:
+    """Open sales chats on Messenger in AI mode, with no e-mail and no phone, that no agent holds and no follow-up
+    was decided for, whose person last
+    wrote between `wrote_after` and `wrote_before` (the longest quiet first; a chat decided leaves this read, so it
+    never stands before one that is not): what app.services.messenger_follow_up decides on, row by row (it
+    checks each again). A read that fails raises: "nobody to write to" is never told from "could not read".
+
+    `after_id`: the next page. The rows after the one whose last message is `wrote_after` and whose id is
+    `after_id`, in the read's order (the time, then the id): chats of that same instant with a later id are still
+    brought, which a time alone would pass over."""
+    from datetime import datetime
+    from uuid import UUID
+
+    def _q():
+        q = (db_client.table("conversations")
+             .select(_FOLLOW_UP_COLUMNS)
+             .in_("status", list(OPEN_STATUSES))
+             .eq("mode", "ai")
+             .is_("assigned_agent_id", "null")
+             .eq("metadata->>chat_channel", "messenger")
+             .is_("metadata->>messenger_follow_up", "null")
+             # Who is never owed it leaves the read here, not on the row: a support chat, a chat with a contact.
+             # Left for a day in front of the limit, enough of them hid every chat behind them.
+             .or_("tunnel.is.null,tunnel.eq.sales")
+             .or_("visitor_email.is.null,visitor_email.eq.")
+             .or_("visitor_phone.is.null,visitor_phone.eq."))
+        if after_id:
+            # Both go into a filter written by hand: only what parses as a time and as an id does (they raise).
+            at = datetime.fromisoformat(str(wrote_after).replace("Z", "+00:00")).isoformat()
+            q = q.or_(f'last_user_message_at.gt."{at}",'
+                      f'and(last_user_message_at.eq."{at}",id.gt.{UUID(str(after_id))})')
+        else:
+            q = q.gt("last_user_message_at", wrote_after)
+        return (q.lte("last_user_message_at", wrote_before)
+                .order("last_user_message_at").order("id")
+                .limit(limit)
+                .execute())
+
+    db_client = get_client()
+    res = await _run_sync(_q, label="cron")
+    return res.data or []
+
+
+async def get_messenger_follow_up_chat(conversation_id: str) -> Optional[dict]:
+    """One chat as it is now, in the candidates' columns: what the follow-up checks again right before it decides.
+    {} when the chat is gone, None when it could not be read (rule 7): nothing is sent on a chat not read."""
+    try:
+        db_client = get_client()
+        res = await _run_sync(
+            lambda: db_client.table("conversations")
+            .select(_FOLLOW_UP_COLUMNS)
+            .eq("id", conversation_id)
+            .limit(1)
+            .execute(),
+            label="cron",
+        )
+        rows = res.data or []
+        return dict(rows[0]) if rows else {}
+    except Exception as e:
+        logger.warning(f"get_messenger_follow_up_chat failed conv={conversation_id}: {type(e).__name__}: {e}")
+        return None
+
+
+async def get_messenger_follow_up_notes_owed(limit: int = 20) -> list[dict]:
+    """Chats whose follow-up may owe the chat a line (metadata.messenger_follow_up.note = "owed"): sent or not
+    confirmed by Messenger with its line not stored yet, or still "sending". A read that fails raises."""
+    db_client = get_client()
+    res = await _run_sync(
+        lambda: db_client.table("conversations")
+        .select("id, metadata")
+        .eq("metadata->messenger_follow_up->>note", "owed")
+        .limit(limit)
+        .execute(),
+        label="cron",
+    )
+    return res.data or []
+
+
+async def get_lead_trip(conversation_id: str) -> Optional[dict]:
+    """The route a chat's lead has so far: {"origin_code", "destination_code"} (either may be empty), {} when the
+    chat has no lead yet. None when it could not be read (rule 7): the caller waits a minute, it never guesses."""
+    try:
+        db_client = get_client()
+        res = await _run_sync(
+            lambda: db_client.table("leads")
+            .select("origin_code, destination_code")
+            .eq("conversation_id", conversation_id)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute(),
+            label="cron",
+        )
+        rows = res.data or []
+        return dict(rows[0]) if rows else {}
+    except Exception as e:
+        logger.warning(f"get_lead_trip failed conv={conversation_id}: {type(e).__name__}: {e}")
+        return None
+
+
+async def count_online_operators(tunnels, timeout_seconds: int = 120) -> Optional[int]:
+    """How many operators who could take a chat of one of `tunnels` are online now (a heartbeat within
+    `timeout_seconds`; "all" sees every tunnel). None when it could not be read (rule 7): the queue alert then goes
+    on as if someone were, never quieter for a read that failed."""
+    wanted = sorted({str(t) for t in (tunnels or ()) if t} | {"all"})
+    try:
+        from datetime import datetime, timedelta, timezone
+
+        db_client = get_client()
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=timeout_seconds)).isoformat()
+        res = await _run_sync(
+            lambda: db_client.table("users")
+            .select("id")
+            .eq("is_active", True)
+            .gt("last_seen_at", cutoff)
+            .in_("tunnel_scope", wanted)
+            .in_("role", list(_OPERATOR_ROLES))
+            .limit(50)
+            .execute(),
+            label="cron",
+        )
+        return len(res.data or [])
+    except Exception as e:
+        logger.warning(f"count_online_operators failed: {type(e).__name__}: {e}")
+        return None
+
+
 async def get_stale_presence_left_conversations(timeout_minutes: int = 5) -> list[dict]:
     """Open conversations whose client left the website at least
     timeout_minutes ago, by the same rule the panel shows
@@ -7222,12 +7353,46 @@ async def enqueue_conversation(conversation_id: str) -> bool:
         return False
 
 
+async def restart_queue_age(conversation_id: str) -> bool:
+    """A closed chat its client wrote in again starts a new life in the line: its age starts now, only while it
+    was in the line (queued_at set) and nobody holds it. Without this the chat came back with the queued_at of its
+    first life: on 21 Dec 2026 a chat queued on 16 Dec was reopened and the queue alert said the oldest client had
+    waited 118 hours. False when nothing was written (not in the line, held, or the write failed: logged)."""
+    if not _queued_at_column_available():
+        return False
+    try:
+        from datetime import datetime, timezone
+        db_client = get_client()
+        res = await _run_sync(
+            lambda: db_client.table("conversations")
+            .update({"queued_at": datetime.now(timezone.utc).isoformat()})
+            .eq("id", conversation_id)
+            .is_("assigned_agent_id", "null")
+            .not_.is_("queued_at", "null")
+            .execute(),
+            idempotent=False,
+        )
+        if res.data:
+            # The queue rows cached before the close carry the old age: in this process the next read is new.
+            # (Another worker keeps its own for the 5 seconds of QUEUE_CACHE_SECONDS.) The generation moves too:
+            # a queue read that began before this write does not put its old rows back.
+            global _queue_cache_generation
+            _queue_cache_generation += 1
+            _queue_cache.clear()
+        return bool(res.data)
+    except Exception as e:
+        _downgrade_queued_at(e)
+        logger.warning(f"[{conversation_id}] restart_queue_age failed: {type(e).__name__}: {e}")
+        return False
+
+
 # ── Shared queue: one raw fetch per (tunnel, team) per 5s, filtered per viewer ──
 # The heartbeat runs every 5s per operator. Querying conversations once per
 # operator per beat would be ~120 queries/minute on the hottest table with ten
 # people online — the very cost that ruled out a separate poll. The raw rows are
 # cached for 5s; the per-viewer parts (the 60s reservation) are applied after.
 _queue_cache: dict = {}          # (tunnel, team_id) -> {"at": float, "rows": list}
+_queue_cache_generation = 0      # moved by restart_queue_age: rows read before it are not cached after it
 QUEUE_CACHE_SECONDS = 5
 
 
@@ -7273,6 +7438,7 @@ async def get_queue_for_operator(
             return []
         try:
             db_client = get_client()
+            _generation = _queue_cache_generation
             def _q():
                 q = (
                     db_client.table("conversations")
@@ -7293,7 +7459,8 @@ async def get_queue_for_operator(
                 return q.execute()
             res = await _run_sync(_q, label="queue")
             rows = res.data or []
-            _queue_cache[_key] = {"at": _now, "rows": rows}
+            if _generation == _queue_cache_generation:
+                _queue_cache[_key] = {"at": _now, "rows": rows}
         except Exception as e:
             _downgrade_queued_at(e)
             logger.warning(f"get_queue_for_operator error (tunnel={tunnel}): {e}")

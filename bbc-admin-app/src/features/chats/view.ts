@@ -435,6 +435,17 @@ export function routeText(c: Pick<Conversation, 'route'>): string {
   return c.route ? `${c.route.from} → ${c.route.to}` : ''
 }
 
+/** What the API stores as `model_used` on a line the Facebook Page itself sent (an automatic reply, or someone
+ *  writing from the Page inbox): messenger_channel.PAGE_MODEL. */
+export const PAGE_INBOX_MODEL = 'page_inbox'
+
+/** The system line that says the client asked for a person. Never a line the Facebook Page sent: its words are
+ *  the Page's own ("Your personal travel consultant will reply soon" has "person" in it) and say nothing about
+ *  what the client asked. */
+export function askedForPersonLine(m: Pick<Message, 'role' | 'content' | 'model_used'>): boolean {
+  return m.role === 'system' && m.model_used !== PAGE_INBOX_MODEL && /asked for a person|person/i.test(m.content)
+}
+
 /** A waiting row (taken blind): whether they asked for a person and how
  *  much they wrote. Never where they fly, never their words. */
 export function queueLine(c: Pick<Conversation, 'status' | 'message_count'>): string {

@@ -10,7 +10,16 @@ import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Conversation, Lead, Message } from '../src/lib/types.ts'
-import { agentOf, closedByLine, crmView, leadLine, modelLabel, threadLines } from '../src/features/chats/view.ts'
+import {
+  PAGE_INBOX_MODEL,
+  agentOf,
+  askedForPersonLine,
+  closedByLine,
+  crmView,
+  leadLine,
+  modelLabel,
+  threadLines,
+} from '../src/features/chats/view.ts'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (p: string) => readFileSync(join(root, p), 'utf-8')
@@ -127,4 +136,27 @@ test('"Who handled it" never says "the assistant" while loading, after a failed 
   const aiOnly = history.indexOf('The assistant handled the whole chat')
   assert.ok(loading > 0 && failed > loading && wrote > failed && aiOnly > wrote, { loading, failed, wrote, aiOnly })
   assert.match(history, /<span>\{data\.summary\} · wrote in the chat, no take was logged<\/span>/)
+})
+
+// 21 Dec 2026 (#341): the Facebook Page's automatic reply is kept as a system line. Its words are the Page's
+// ("Your personal travel consultant will reply soon"), and "person" in them made the panel show "Asked for a
+// person" at that minute and count "First reply" from it.
+test('a line the Facebook Page sent is never the client asking for a person', () => {
+  const line = (content: string, model_used: string | null, role: Message['role'] = 'system') =>
+    ({ role, content, model_used })
+  const page =
+    'Sent from the Facebook Page, not by an agent here (an automatic reply or the Page inbox): ' +
+    '"Your personal travel consultant will reply soon."'
+  assert.equal(PAGE_INBOX_MODEL, 'page_inbox')
+  assert.equal(askedForPersonLine(line(page, PAGE_INBOX_MODEL)), false)
+  assert.equal(askedForPersonLine(line('The client asked for a person', PAGE_INBOX_MODEL)), false)
+  // The lines that are: unchanged, whatever their model (rule 5, the branch not taken).
+  assert.equal(askedForPersonLine(line('The client asked for a person', 'template')), true)
+  assert.equal(askedForPersonLine(line('Connecting you with a person', null)), true)
+  assert.equal(askedForPersonLine(line(page, 'template')), true, 'only the Page model is left out, not the words')
+  assert.equal(askedForPersonLine(line('Chat closed', 'template')), false)
+  assert.equal(askedForPersonLine(line('I want a person', null, 'user')), false)
+  const panel = read('src/features/chats/components/details-panel.tsx')
+  assert.ok(panel.includes('p.messages.find(askedForPersonLine)'), 'the details panel asks the one helper')
+  assert.ok(!panel.includes('/asked for a person|person/i'), 'and keeps no copy of the rule')
 })

@@ -52,6 +52,12 @@ SITES = ("bbc", "bct")
 THREAD_DAYS = 7
 # Someone wrote from the Page's inbox this lately: Skye leaves the thread to them (their message is kept).
 INBOX_QUIET = timedelta(minutes=30)
+# What the Page sent from outside this panel (Meta's automatic replies, someone in the Page's inbox), as the chat
+# keeps it: a system line (never an agent's message: it moved the agents' clocks, read "Agent" in the panel and
+# went to Skye as a colleague's reply), tagged PAGE_MODEL. Its words name nobody as a "person" on purpose (the
+# panel finds the hand-off line by that word).
+PAGE_MODEL = "page_inbox"
+PAGE_LINE = 'Sent from the Facebook Page, not by an agent here (an automatic reply or the Page inbox): "{text}"'
 # "Connecting you with a specialist" is said once in this long, not after each message to an agent.
 QUEUED_EVERY_S = 1800
 # An event being answered, then the replies given for it: what a delivery made again by the gateway gets. The replies
@@ -155,7 +161,7 @@ MESSENGER_HEALTH: dict[str, int] = {
     "turns_failed": 0,       # events that failed: the gateway delivers them again, the recovery answers them later
     "turns_refused": 0,      # turns the chat refused (blocklist, a limit): kept, no reply
     "kept_unanswered": 0,    # messages kept without a reply: another app owns the thread, or the Page's inbox spoke
-    "inbox_replies": 0,      # messages written from the Page's inbox, kept in the chat
+    "inbox_replies": 0,      # what the Page sent from outside the panel (automatic replies, its inbox), kept
     "attachments": 0,        # messages with no text, answered with ATTACHMENT_REPLY
     "referrals": 0,          # where a person came from (an m.me link, an ad), kept
     "referral_unread": 0,    # a first chat made without its kept referral: Redis failed the read (its attribution lost)
@@ -202,6 +208,15 @@ MESSENGER_HEALTH: dict[str, int] = {
     "told_later": 0,         # agents told by the recovery minute: a stopped process's message, or a note not saved
     "outbox_given_up": 0,    # notes still not saved after OUTBOX_KEEP_S, or unreadable: given up
 }
+
+
+def inbox_quiet() -> bool:
+    """Whether Skye leaves a thread to whoever wrote from the Page for INBOX_QUIET (MESSENGER_INBOX_QUIET, off by
+    default). Off since 21 Dec 2026: the Page's automatic replies come back as echoes too, one after each first
+    message, so with the quiet on Skye went silent for half an hour in every new chat (three messages of two
+    chats were never answered). On again once the Page's automations are turned off in Meta and people answer
+    from its inbox."""
+    return bool(flag("MESSENGER_INBOX_QUIET", False))
 
 
 def enabled() -> bool:
@@ -2400,17 +2415,21 @@ async def _answer(event: InboundEvent) -> list[dict]:
         await _keep_target(cid, event.page_id, event.psid)
         meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
         if event.kind == "echo":
-            # Someone wrote from the Page's inbox: kept so the chat in the panel is whole, never sent back, and Skye
-            # leaves the thread to them a while. That while is what keeps her out of their thread: not saved, the
-            # event fails and is delivered again (the echo is not stored twice).
+            # The Page wrote from outside this panel (an automatic reply of Meta's, or someone in its inbox): kept
+            # so the chat in the panel is whole, as a system line (PAGE_LINE), never sent back. With
+            # MESSENGER_INBOX_QUIET on, Skye also leaves the thread to them a while: that while is what keeps her
+            # out of their thread, so not saved, the event fails and is delivered again (the echo is not stored
+            # twice).
             if event.text.strip():
-                await _save_once(event, "echo", cid, "agent", event.text.strip(), outbound=False)
-            if not await db.patch_conversation_presence(cid, {"messenger_inbox_at": datetime.now(timezone.utc).isoformat()}):
+                await _save_once(event, "echo", cid, "system", PAGE_LINE.format(text=event.text.strip()),
+                                 model_used=PAGE_MODEL, outbound=False)
+            if inbox_quiet() and not await db.patch_conversation_presence(
+                    cid, {"messenger_inbox_at": datetime.now(timezone.utc).isoformat()}):
                 raise RuntimeError("the inbox's quiet time was not saved")
             MESSENGER_HEALTH["inbox_replies"] += 1
             return []
         text = _text_of(event)
-        if event.standby or _inbox_spoke(meta):
+        if event.standby or (inbox_quiet() and _inbox_spoke(meta)):
             await _save_once(event, "user", cid, "user", text)
             MESSENGER_HEALTH["kept_unanswered"] += 1
             return []
@@ -3078,4 +3097,7 @@ async def _recover_one(r, k: str, waiting: set[str]) -> str:
 
 
 def health() -> dict:
-    return {**MESSENGER_HEALTH, "enabled": enabled()}
+    from app.services import messenger_follow_up
+
+    return {**MESSENGER_HEALTH, "enabled": enabled(), "inbox_quiet": inbox_quiet(),
+            "follow_up": messenger_follow_up.health()}

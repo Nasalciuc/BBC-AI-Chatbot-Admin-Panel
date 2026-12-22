@@ -67,3 +67,8 @@ bb13c7621140bc5579832bd7d0ca88643b97c164:bbc-chatbot-api/tests/test_crm_leads_ap
 # bbc-chatbot-api/tests/test_ban_guard_advanced.py: a made-up jwt_secret for the probe jail's tests, in the first
 # commit of #338; the file now builds it at run time, so the line below matches that one commit only
 282194a0a3b2d17cc5cd0d09f4e6cf8e65cfa999:bbc-chatbot-api/tests/test_ban_guard_advanced.py:generic-api-key:114
+
+# bbc-chatbot-api/tests/test_messenger_follow_up.py: the made-up SUPABASE_KEY other tests use too (a JWT shape with
+# no secret in it), in the first commit of #341; the file now uses "test-key", so the line below matches that one
+# commit only
+d68064c17a50872ef8c37b70152c26103517875f:bbc-chatbot-api/tests/test_messenger_follow_up.py:generic-api-key:13

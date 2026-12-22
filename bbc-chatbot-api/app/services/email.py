@@ -313,7 +313,7 @@ def _minutes(seconds: int) -> str:
 
 
 async def send_queue_alert_email(*, waiting: int = 0, oldest_seconds: int = 0, recovered: bool = False,
-                                 also_to: tuple = (), super_too: bool = True) -> bool:
+                                 also_to: tuple = (), super_too: bool = True, nobody_online: bool = False) -> bool:
     """The queue's own e-mail to super@ (cron.run_queue_stall_alert), with the people who asked for it by name
     copied (also_to; users.queue_alerts, 060; one e-mail takes QUEUE_ALERT_COPIES_MAX of them, the caller sends
     the rest with super_too=False: to those people alone, super@ is not written twice): how many wait for a
@@ -321,6 +321,7 @@ async def send_queue_alert_email(*, waiting: int = 0, oldest_seconds: int = 0, r
     when, or that the line moves again. It names no chat and links to the chats list, where the queue is: it
     used to borrow the chat-waiting e-mail with "-" for a chat id, so its subject read "Chat (-) waiting" and
     its link opened a chat that doesn't exist (GET /api/conversations/- → 502, 20-21 Nov 2026).
+    nobody_online: the alert says no agent is online and that it is not repeated meanwhile.
     Fire-and-forget safe: False on any failure, never raises."""
     link = f"{settings.admin_panel_url.rstrip('/')}/chats"
     if recovered:
@@ -339,6 +340,10 @@ async def send_queue_alert_email(*, waiting: int = 0, oldest_seconds: int = 0, r
         lead = ("1 client is waiting for a person and nobody has taken the chat." if waiting == 1
                 else f"{waiting} clients are waiting for a person and nobody has taken their chats.")
         detail = f"The oldest has waited {_minutes(oldest_seconds)}."
+        if nobody_online:
+            # cron.run_queue_stall_alert: said once, and not again until an agent is online or the stall is over.
+            detail += (" No agent is online to take it. This alert is not repeated until an agent comes online or "
+                       "the queue moves again.")
     people = copied_addresses(also_to)[:QUEUE_ALERT_COPIES_MAX]
     if not super_too and not people:
         logger.warning("queue alert e-mail for the people alone, and no address to write to: not sent")
