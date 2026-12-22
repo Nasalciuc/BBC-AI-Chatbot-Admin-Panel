@@ -1,4 +1,4 @@
--- 061 (21 Dec 2026): the Facebook Page's automatic replies, stored as agents' messages on Messenger chats.
+-- 062 (21 Dec 2026): the Facebook Page's automatic replies, stored as agents' messages on Messenger chats.
 --
 -- APPLIED: nu. A data fix, not a schema change: the code of this PR runs the same with or without it. It only
 -- corrects what the panel shows for chats older than the PR.
