@@ -1292,6 +1292,30 @@ class TestNobodyOnline:
         assert email.await_count == 2
 
     @pytest.mark.asyncio
+    async def test_a_person_the_unknown_presence_alert_did_not_reach_is_tried_again(self, monkeypatch):
+        """Held, then the cooldown alert goes while who is online is not known and one person's e-mail is lost:
+        kept, the hold would have ended that person's tries for as long as nobody was online."""
+        _reset()
+        self._online(monkeypatch, 0)
+        monkeypatch.setattr(cron.db, "get_queue_alert_recipients", AsyncMock(return_value=_many(21)))
+        #                  held alert: both went | cooldown, unknown: the 21st lost | next cooldown: both went
+        email = AsyncMock(side_effect=[True, True, True, False, True, True])
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+            assert _QUEUE_ALERT["told_offline"] == ("sales",)
+            self._online(monkeypatch, None)
+            self._later(16)
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+            assert _QUEUE_ALERT["told_offline"] == (), "not everybody heard: no hold"
+            self._online(monkeypatch, 0)
+            assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 1}
+            self._later(16)
+            assert (await run_queue_stall_alert())["state"] == "alerted", "their next try"
+            assert _QUEUE_ALERT["told_offline"] == ("sales",)
+        assert email.await_count == 6
+
+    @pytest.mark.asyncio
     async def test_an_alert_sent_while_who_is_online_is_not_known_starts_no_hold(self, monkeypatch):
         _reset()
         self._online(monkeypatch, None)

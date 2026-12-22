@@ -1321,9 +1321,10 @@ async def run_queue_stall_alert() -> dict:
         _everybody = found is not None and set(meant) <= set(people)
         if nobody and _everybody:
             _QUEUE_ALERT["told_offline"] = tuple(_tunnels)
-        elif who is None and _offline_once():
+        elif who is None and _offline_once() and _everybody:
             # Sent on the cooldown while who is online could not be read: the hold it had is kept, so the minute
-            # it is known again that nobody is online does not say the same queue once more.
+            # it is known again that nobody is online does not say the same queue once more. Only when everybody
+            # got this e-mail: a person it did not reach is tried again on the next cooldown, as with no hold.
             _QUEUE_ALERT["told_offline"] = _told_offline
         else:
             _QUEUE_ALERT["told_offline"] = ()
