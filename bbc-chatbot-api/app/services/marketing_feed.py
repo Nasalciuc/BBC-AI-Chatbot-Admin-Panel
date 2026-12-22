@@ -7,7 +7,7 @@ as it happens). Two endpoints read with their key (app/api/marketing.py), and on
 
 Where a chat came from and what came of it, never who: no name, no e-mail, no phone, no address, no message. The
 e-mail and the phone are read only to become "has a contact" (app/db/supabase._marketing_strip). The click ids
-(gclid, msclkid, fbclid, kayak_click_id) are sent in the events, so the team can tell their ad platforms which click
+(gclid, gbraid, wbraid, msclkid, fbclid, kayak_click_id, oppref) are sent in the events, so the team can tell their ad platforms which click
 became a lead; the counts carry none.
 
 Events are delivered at least once: a post the receiver does not answer with 2xx is posted again on the next run,
@@ -255,9 +255,15 @@ def attribution(conv: dict) -> dict:
     }
 
 
+# The click ids a chat's event carries, each only when the visit's link had it. gbraid and wbraid are Google's where it
+# sets no gclid (Apple devices and apps): without them those leads cannot be tied to their click, so Google Ads never
+# learns they converted. oppref is ChatGPT's ad click.
+CLICK_ID_KEYS = ("gclid", "gbraid", "wbraid", "msclkid", "fbclid", "kayak_click_id", "oppref")
+
+
 def click_ids(conv: dict) -> dict:
     out = {}
-    for k in ("gclid", "msclkid", "fbclid", "kayak_click_id"):
+    for k in CLICK_ID_KEYS:
         v = _text(conv.get(k), 512)
         if v:
             out[k] = v

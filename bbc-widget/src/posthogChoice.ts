@@ -9,6 +9,9 @@ export interface PostHogLike {
   identify?: (distinctId: string) => unknown
   reset?: () => unknown
   get_session_id?: () => unknown
+  /** posthog-js: a property on every event of this session, the site's own events too (proactiveArm.ts). */
+  register_for_session?: (props: Record<string, unknown>) => unknown
+  unregister_for_session?: (name: string) => unknown
   logger?: {
     info?: (message: string, attributes?: Record<string, unknown>) => unknown
     warn?: (message: string, attributes?: Record<string, unknown>) => unknown

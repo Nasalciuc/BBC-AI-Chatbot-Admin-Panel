@@ -5914,6 +5914,9 @@ _MARKETING_CONV_BASE = (
     "utm_source:metadata->>utm_source, utm_medium:metadata->>utm_medium, utm_campaign:metadata->>utm_campaign, "
     "utm_content:metadata->>utm_content, utm_term:metadata->>utm_term, "
     "gclid:metadata->>gclid, msclkid:metadata->>msclkid, fbclid:metadata->>fbclid, "
+    # Google's click ids where gclid is not set (Apple devices and apps) and ChatGPT's ad click: the widget has read
+    # them since 8 Dec 2026 (app/security/metadata.py), the feed sends them since 21 Dec 2026.
+    "gbraid:metadata->>gbraid, wbraid:metadata->>wbraid, oppref:metadata->>oppref, "
     "kayak_click_id:metadata->>kayak_click_id, page_url:metadata->>page_url, referrer:metadata->>referrer, "
     "card:metadata->>proactive_trigger, user_agent:metadata->>user_agent"
 )

@@ -146,6 +146,9 @@ DECIDER_HEALTH: dict = {
     "timeout": 0, "error": 0, "bad_output": 0, "capped": 0,
     # gen3 moments asked while the decider is off (answered GEN3_OFF), and shadow answers given.
     "gen3_off": 0, "shadow": 0,
+    # The decisions kept in their table (app.services.proactive_decisions): rows written, rows not written, rows met
+    # while the table does not exist yet (migration 061), rows dropped because too many were waiting.
+    "logged": 0, "log_failed": 0, "log_no_table": 0, "log_dropped": 0,
     # Decided without a call: a contact already left (guard), a never earlier in the visit (plan).
     "guard": 0, "plan_never": 0,
     # Which model was asked; the close calls tried by the bandit, and those where its draw went the other way.
@@ -809,7 +812,8 @@ def _in_background(coro, group: Optional[set] = None) -> bool:
 
 
 def shadow_soon(visitor_id: Optional[str], trigger: str, visit_with: Any, *, deep: bool, shown: bool,
-                ip_key: Optional[str] = None, left_s: Optional[float] = None) -> bool:
+                ip_key: Optional[str] = None, left_s: Optional[float] = None,
+                session_id: Any = None, site: Optional[str] = None) -> bool:
     """Shadow mode: the moment's answer has gone (the rules', or "nothing" at a gen3 moment); Claude is asked now, in
     the background, and its word is logged beside what the rules did. Nothing the visitor gets depends on it or waits
     for it. `visit_with`: the visit from its plan (the route's own builder). `left_s`: what "on" would have left of
@@ -820,7 +824,7 @@ def shadow_soon(visitor_id: Optional[str], trigger: str, visit_with: Any, *, dee
     then lacks the step (and a never in it) that "on" would have kept by then. Such an ask is counted (shadow_overlap)
     and logged (overlap=yes), not serialized: one visit's asks waiting on each other would hold the shadow's slots
     for the full wait (CodeRabbit)."""
-    from app.services import proactive_plan
+    from app.services import proactive_decisions, proactive_plan
 
     if len(_SHADOW) >= _SHADOW_MAX:
         DECIDER_HEALTH["shadow_skipped"] += 1
@@ -841,6 +845,10 @@ def shadow_soon(visitor_id: Optional[str], trigger: str, visit_with: Any, *, dee
             # The plan keeps what "on" would have kept: a late word is no word there, and the visit's next moments
             # would not have read it.
             await proactive_plan.note_step(visitor_id, word.as_in_on().as_step(trigger, visit))
+            # The word as Claude said it, beside what the rules did, in its table (proactive_decisions; off at merge):
+            # a late word is kept with `late`, so the row says both.
+            proactive_decisions.log_soon(proactive_decisions.row_of(
+                visitor_id, session_id, site, "shadow", trigger, visit, word, rules_showed=shown))
             DECIDER_HEALTH[f"shadow_{'showed' if shown else 'held'}_{word.action or 'none'}"] += 1
             # Would it have come in time in "on": an answer within the moment's wait (fit), or after it or never
             # (late). Other failures (an error, a bad answer, a cap) and the words without a call say nothing of it.

@@ -84,6 +84,13 @@ CASES = [
     # events the model ignores
     ("$web_vitals", {}, "", ""), ("$identify", {}, "", ""), ("proactive_eligible", {}, "", ""),
     ("proactive_pill_shown", {}, "", ""), ("chat_channel_typed", {}, "", ""), ("offer_popup_closed", {}, "", ""),
+    # The site's events of 21 Dec 2026 (contracts/events/README.md) are no tokens: the models were trained without them,
+    # so a visit's sequence is the same with them as without. The props added that day change no code either.
+    ("visit_hidden", {"visible_s": 12, "form_open": True}, "", ""), ("visit_returned", {"away_s": 40}, "", ""),
+    ("search_failed", {"reason": "no_airport", "field": "destination"}, "", ""),
+    ("proactive_shown", {"trigger": "kayak", "situation": "kayak_arrival"}, "", "Pk"),
+    ("search_submitted", {"route_market": "intercontinental"}, "", "s"),
+    ("quote_form_opened", {"form": "main", "route_market": "domestic_us"}, "", "q"),
 ]
 
 failed = [(e, p, c, want, encode_event(e, p, c)) for e, p, c, want in CASES if encode_event(e, p, c) != want]

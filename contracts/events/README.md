@@ -11,9 +11,16 @@ The registry has 60 events: those 56, `contact_form_submitted` (the widget's own
 by the site in shadow mode (`gen3/README.md`), and `gen3_score_failed` (11 Dec): a request for that score that
 failed, so an outage of the scoring service shows apart from visits it finds not eligible.
 
+21 Dec 2026, three more from the site, for the chat's moments ("Plan: chat proactiv și formular, regândite de la A la
+Z"): `visit_hidden` and `visit_returned` (the page out of view and back: on a phone the only sign of leaving a page
+gets), and `search_failed` (a route the site could not serve, never what was typed). `search_submitted`,
+`quote_form_opened` and `quote_form_submitted` may carry `route_market` (`domestic_us`, `north_america`,
+`intercontinental`), and the card's three events `situation`: what the visit was doing when the moment came
+(bbc-widget `triggers.ts` `situationOf`). The registry has 64 events today.
+
 | File | What it is |
 |---|---|
-| `registry.json` | the contract: the envelope and the 60 events |
+| `registry.json` | the contract: the envelope and the events |
 | `generate.py` | checks the registry and writes the three generated files; `--check` is CI's |
 | `bbc-widget/src/contract/events.gen.ts` | generated: the names, each event's props, the envelope, PostHog's names |
 | `bbc-chatbot-api/app/contract/events_gen.py` | generated: the same for the API, with a `TypedDict` per event |
