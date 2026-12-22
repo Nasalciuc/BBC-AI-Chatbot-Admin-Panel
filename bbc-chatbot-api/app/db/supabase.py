@@ -7374,7 +7374,10 @@ async def restart_queue_age(conversation_id: str) -> bool:
         )
         if res.data:
             # The queue rows cached before the close carry the old age: in this process the next read is new.
-            # (Another worker keeps its own for the 5 seconds of QUEUE_CACHE_SECONDS.)
+            # (Another worker keeps its own for the 5 seconds of QUEUE_CACHE_SECONDS.) The generation moves too:
+            # a queue read that began before this write does not put its old rows back.
+            global _queue_cache_generation
+            _queue_cache_generation += 1
             _queue_cache.clear()
         return bool(res.data)
     except Exception as e:
@@ -7389,6 +7392,7 @@ async def restart_queue_age(conversation_id: str) -> bool:
 # people online — the very cost that ruled out a separate poll. The raw rows are
 # cached for 5s; the per-viewer parts (the 60s reservation) are applied after.
 _queue_cache: dict = {}          # (tunnel, team_id) -> {"at": float, "rows": list}
+_queue_cache_generation = 0      # moved by restart_queue_age: rows read before it are not cached after it
 QUEUE_CACHE_SECONDS = 5
 
 
@@ -7434,6 +7438,7 @@ async def get_queue_for_operator(
             return []
         try:
             db_client = get_client()
+            _generation = _queue_cache_generation
             def _q():
                 q = (
                     db_client.table("conversations")
@@ -7454,7 +7459,8 @@ async def get_queue_for_operator(
                 return q.execute()
             res = await _run_sync(_q, label="queue")
             rows = res.data or []
-            _queue_cache[_key] = {"at": _now, "rows": rows}
+            if _generation == _queue_cache_generation:
+                _queue_cache[_key] = {"at": _now, "rows": rows}
         except Exception as e:
             _downgrade_queued_at(e)
             logger.warning(f"get_queue_for_operator error (tunnel={tunnel}): {e}")

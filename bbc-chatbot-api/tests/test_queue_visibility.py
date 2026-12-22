@@ -656,11 +656,14 @@ class FakeQuery:
     @property
     def not_(self):
         self.asked["negated"] = self.asked.get("negated", 0) + 1
+        self._negate_next = True
         return self
 
     def __getattr__(self, name):
         def call(*a, **kw):
             self.asked.setdefault(name, []).append(a)
+            if self.__dict__.pop("_negate_next", False):
+                self.asked.setdefault("negated_filters", []).append((name, *a))
             return self
         return call
 
@@ -1525,12 +1528,42 @@ class TestAReopenedChatsAgeInTheLine:
         assert asked["eq"] == [("id", "c1")]
         assert asked["is_"] == [("assigned_agent_id", "null"), ("queued_at", "null")]
         assert asked["negated"] == 1, "queued_at is NOT null: only a chat that was in the line"
+        assert asked["negated_filters"] == [("is_", "queued_at", "null")], "that one, not the agent"
         # Not in the line, or held: nothing written, and it says so.
         monkeypatch.setattr(sb, "get_client", lambda: FakeDb(lambda asked: []))
         kept = {("sales", None): {"at": 1.0, "rows": []}}
         monkeypatch.setattr(sb, "_queue_cache", kept)
         assert await sb.restart_queue_age("c1") is False
         assert sb._queue_cache == kept and kept, "nothing written, nothing to read again"
+
+    @pytest.mark.asyncio
+    async def test_a_queue_read_that_began_before_the_reset_does_not_cache_its_old_rows(self, monkeypatch):
+        from app.db import supabase as sb
+
+        old = [{"id": "c1", "queued_at": "2026-12-16T10:00:00+00:00", "metadata": {}}]
+        new = [{"id": "c1", "queued_at": "2026-12-22T12:00:00+00:00", "metadata": {}}]
+        answers = [old, new]
+        monkeypatch.setattr(sb, "get_client", lambda: FakeDb(lambda asked: [{"id": "c1"}]))
+        monkeypatch.setattr(sb, "_queued_at_column_available", lambda: True)
+        monkeypatch.setattr(sb, "_queue_cache", {})
+
+        async def run(fn, **kw):
+            res = fn()
+            if kw.get("label") == "queue":
+                res = type("R", (), {"data": answers.pop(0)})()
+                if res.data is old:
+                    # The client writes in the closed chat while this read is on its way.
+                    assert await sb.restart_queue_age("c1") is True
+            return res
+
+        monkeypatch.setattr(sb, "_run_sync", run)
+        first = await sb.get_queue_for_operator("sales", viewer_agent_id="a1")
+        assert [r["queued_at"] for r in first] == [old[0]["queued_at"]], "this read is what it is"
+        assert sb._queue_cache == {}, "and it is not kept"
+        again = await sb.get_queue_for_operator("sales", viewer_agent_id="a1")
+        assert [r["queued_at"] for r in again] == [new[0]["queued_at"]]
+        assert list(sb._queue_cache) == [("sales", "")], "a read with no reset under it is cached as before"
+        assert not answers
 
     @pytest.mark.asyncio
     async def test_a_write_that_fails_and_a_missing_column_write_nothing(self, monkeypatch, caplog):
