@@ -103,7 +103,7 @@ def test_the_rows_columns_are_the_tables():
                            decider.Decision(action="now", reason="paid_fast", by="claude", ms=1))
     for column in row:
         assert f"    {column} " in sql, column
-    assert "APPLIED: nu" in sql and sql.count("BEGIN;") == sql.count("COMMIT;") == 1
+    assert "APPLIED: da" in sql and sql.count("BEGIN;") == sql.count("COMMIT;") == 1
     assert "ENABLE ROW LEVEL SECURITY" in sql and "REVOKE ALL ON public.proactive_decisions FROM anon, authenticated" in sql
 
 
