@@ -1277,10 +1277,31 @@ class TestNobodyOnline:
             assert await run_queue_stall_alert() == {"state": "suppressed", "waiting": 1}, "inside the cooldown"
             assert _QUEUE_ALERT["told_offline"] == ("sales",), "the hold waits for the minute it is known"
             assert email.await_count == 1
-            # The cooldown over: said as before, with no word about who is online, and no hold from it.
+            # The cooldown over: said as before, with no word about who is online.
             self._later(16)
             assert (await run_queue_stall_alert())["state"] == "alerted"
-            assert "nobody_online" not in email.await_args.kwargs and _QUEUE_ALERT["told_offline"] == ()
+            assert "nobody_online" not in email.await_args.kwargs
+            if unknown == "unread":
+                # Not known is not "someone came": the hold it had is kept, and known again that nobody is
+                # online, the same queue is not said once more.
+                assert _QUEUE_ALERT["told_offline"] == ("sales",)
+                self._online(monkeypatch, 0)
+                assert (await run_queue_stall_alert()).get("nobody_online") is True
+            else:
+                assert _QUEUE_ALERT["told_offline"] == (), "the switch off: no hold"
+        assert email.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_an_alert_sent_while_who_is_online_is_not_known_starts_no_hold(self, monkeypatch):
+        _reset()
+        self._online(monkeypatch, None)
+        email = AsyncMock(return_value=True)
+        with patch("app.services.email.send_queue_alert_email", email), \
+             patch.object(cron.db, "get_queue_stats", _stats(1, 200, {"sales": 1})):
+            assert (await run_queue_stall_alert())["state"] == "alerted"
+            assert _QUEUE_ALERT["told_offline"] == (), "nobody was said to be offline: nothing to hold"
+            self._later(16)
+            assert (await run_queue_stall_alert())["state"] == "alerted", "every cooldown, as before"
         assert email.await_count == 2
 
     @pytest.mark.asyncio

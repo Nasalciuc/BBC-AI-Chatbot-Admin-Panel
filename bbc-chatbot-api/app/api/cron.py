@@ -1139,13 +1139,17 @@ async def _nobody_online(stats: dict) -> Optional[bool]:
     operators and those who see every tunnel), False when it is known that someone is. None when it is not known:
     it could not be read, or QUEUE_ALERT_OFFLINE_ONCE is off. The alert then goes by the cooldown and the queue's
     growth alone, as before: never quieter for a read that failed, and never said early as if someone had come."""
-    from app.flags import flag
     from config.settings import settings
 
-    if not bool(flag("QUEUE_ALERT_OFFLINE_ONCE", True)):
+    if not _offline_once():
         return None
     online = await db.count_online_operators(_stalled_tunnels(stats), timeout_seconds=settings.agent_timeout_seconds)
     return None if online is None else online == 0
+
+
+def _offline_once() -> bool:
+    from app.flags import flag
+    return bool(flag("QUEUE_ALERT_OFFLINE_ONCE", True))
 
 
 def _stalled_tunnels(stats: dict) -> list:
@@ -1315,8 +1319,14 @@ async def run_queue_stall_alert() -> dict:
         # The hold starts only when everybody the alert was meant for got it: with a person's e-mail lost, or the
         # people not read at all, the alert goes on every cooldown as before, which is their next try.
         _everybody = found is not None and set(meant) <= set(people)
-        _QUEUE_ALERT["told_offline"] = (
-            tuple(_tunnels) if (nobody and _everybody) else ())
+        if nobody and _everybody:
+            _QUEUE_ALERT["told_offline"] = tuple(_tunnels)
+        elif who is None and _offline_once():
+            # Sent on the cooldown while who is online could not be read: the hold it had is kept, so the minute
+            # it is known again that nobody is online does not say the same queue once more.
+            _QUEUE_ALERT["told_offline"] = _told_offline
+        else:
+            _QUEUE_ALERT["told_offline"] = ()
         _QUEUE_ALERT["offline_pending"] = False
         _QUEUE_ALERT["last_sent_at"] = now
         _QUEUE_ALERT["last_count"] = waiting
