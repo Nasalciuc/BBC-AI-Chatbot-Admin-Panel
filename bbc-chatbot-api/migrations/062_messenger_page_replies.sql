@@ -1,7 +1,8 @@
 -- 062 (21 Dec 2026): the Facebook Page's automatic replies, stored as agents' messages on Messenger chats.
 --
--- APPLIED: nu. A data fix, not a schema change: the code of this PR runs the same with or without it. It only
--- corrects what the panel shows for chats older than the PR.
+-- APPLIED: da (production, 22 Dec 2026, after the merge: the 4 rows named below). A data fix, not a schema
+-- change: the code of this PR runs the same with or without it. It only corrects what the panel shows for chats
+-- older than the PR.
 --
 -- Why: Meta's automatic replies (Business Suite, Inbox, Automations) come back to the webhook as echoes, and until
 -- this PR an echo was stored as an agent's message. The panel showed "Agent" where nobody had written, and the

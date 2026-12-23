@@ -909,7 +909,7 @@ def test_migration_062_only_rewrites_the_page_s_two_automatic_texts():
     from pathlib import Path
 
     sql = (Path(__file__).parent.parent / "migrations" / "062_messenger_page_replies.sql").read_text()
-    assert "APPLIED: nu" in sql and sql.count("BEGIN;") == sql.count("COMMIT;") == 1 and "lock_timeout" in sql
+    assert "APPLIED: da" in sql and sql.count("BEGIN;") == sql.count("COMMIT;") == 1 and "lock_timeout" in sql
     body = sql[sql.index("BEGIN;"):]
     assert "m.role = 'agent'" in body and "c.metadata->>'chat_channel' = 'messenger'" in body
     assert "SET role = 'system'" in body and f"model_used = '{mc.PAGE_MODEL}'" in body
