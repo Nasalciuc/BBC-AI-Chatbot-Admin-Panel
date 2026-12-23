@@ -6,7 +6,9 @@
 -- resets: nothing tied a word to a visit, so nobody could check whether the visitors Claude said "now" for went on to
 -- leave, to leave a contact or to send the form. In "on" the word reached PostHog only with the card's own events.
 --
--- APPLIED: nu
+-- APPLIED: da (production, 22 Dec 2026, 11:13 UTC, right after the merge of #340, with the owner's OK; Supabase
+-- records it as 061_proactive_decisions). Read back from the catalog the same day: the 29 columns, the three indexes,
+-- the two CHECKs, RLS on and nothing granted to anon or authenticated are the ones this file builds.
 --
 -- What it adds, nothing it rewrites:
 --   proactive_decisions   one row per moment the decider was asked about, in shadow and in "on" alike: the moment, the
