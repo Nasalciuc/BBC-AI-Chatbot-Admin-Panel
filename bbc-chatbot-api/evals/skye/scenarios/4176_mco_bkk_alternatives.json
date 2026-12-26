@@ -28,6 +28,6 @@
      "expect": {"reply_not": ["\\bcall you\\b"], "crm_requests": 0}},
     {"say": "Sam", "expect": {"crm_requests": 0}},
     {"say": "Yes,", "expect": {"crm_requests": 1, "crm_id_saved": true}},
-    {"say": "Thank you", "expect": {"crm_requests": 1, "crm_id_saved": true}}
+    {"say": "Thank you", "expect": {"reply_present": false, "crm_requests": 1, "crm_id_saved": true}}
   ]
 }

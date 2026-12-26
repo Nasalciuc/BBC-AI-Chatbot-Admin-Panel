@@ -264,7 +264,7 @@ def _same(got: Any, want: Any) -> bool:
     if isinstance(want, (int, float)) and not isinstance(want, bool):
         try:
             return float(got) == float(want)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError):  # noqa: silent — not a number, so not the number that is wanted
             return False
     return str(got if got is not None else "").strip().lower() == str(want).strip().lower()
 

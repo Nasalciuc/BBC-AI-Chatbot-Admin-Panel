@@ -771,12 +771,14 @@ class TestTheRunner:
         check passes. The runner asks for a reply in every step, in every suite (CodeRabbit #343)."""
         run = _runner()
 
+        answered = {"message": "  ", "type": "ai"}
+
         class Client:
             async def post(self, path, json=None, headers=None):
                 if path == "/api/chat/init":
                     return SimpleNamespace(status_code=200, raise_for_status=lambda: None,
                                            json=lambda: {"conversation_id": "cid-11"})
-                return SimpleNamespace(status_code=200, json=lambda: {"message": "  ", "type": "ai"})
+                return SimpleNamespace(status_code=200, json=lambda: dict(answered))
 
         monkeypatch.setattr(run, "_lead_of", lambda _cid: {})
         monkeypatch.setattr(run, "_phone_known", lambda _cid: False)
@@ -790,12 +792,54 @@ class TestTheRunner:
         assert step["verdict"] == "fail"
         assert [(c["check"], c["passed"]) for c in step["checks"]] == [
             ("reply_present", False), ("no_contact_ask", True), ("no_saving_claim", True)]
+        assert "type: ai" in step["checks"][0]["detail"]
         # Asked for by the step itself: said once.
         step = played({"reply_present": True, "no_saving_claim": True})
         assert [c["check"] for c in step["checks"]].count("reply_present") == 1 and step["verdict"] == "fail"
-        # A turn that is meant to stay silent says so.
+        # A turn that may stay silent says so.
         step = played({"reply_present": False, "no_saving_claim": True})
         assert step["verdict"] == "pass" and [c["check"] for c in step["checks"]] == ["no_saving_claim"]
+
+        # The API's own silence (a thanks after the request went to the CRM: an empty message, type post_sale)
+        # is still asked about, and the failure says how such a turn is declared (CodeRabbit #343).
+        answered.update(message="", type="post_sale")
+        step = played({"crm_requests": 0})
+        assert step["verdict"] == "fail"
+        detail = step["checks"][0]["detail"]
+        assert "type: post_sale" in detail and '"reply_present": false' in detail
+        step = played({"reply_present": False, "crm_requests": 0})
+        assert step["verdict"] == "pass" and [c["check"] for c in step["checks"]] == ["crm_requests"]
+        # With a reply, the step that may stay silent passes all the same: allowed, not required.
+        answered.update(message="Thank you! Your consultant will reach out today.", type="post_sale")
+        assert played({"reply_present": False, "crm_requests": 0})["verdict"] == "pass"
+
+    def test_a_thanks_after_the_request_is_with_the_crm_is_declared_a_turn_that_may_stay_silent(self):
+        """Once the request is with the CRM, the API keeps a thanks, an "ok" or a smile and answers nothing
+        (app.api.chat._post_sale_reply). The runner asks every turn for a reply, so such a step of a scenario
+        says "reply_present": false, or a chat that went right fails at its last step. These chats need the
+        model: CI never plays them, and the run that would find it out costs money (CodeRabbit #343)."""
+        from app.pipeline import after_contact
+
+        def undeclared(name: str, steps: list[dict]) -> list[str]:
+            found, sent = [], False
+            for n, step in enumerate(steps, 1):
+                expect = step.get("expect") or {}
+                if sent and after_contact.is_social_ack(step["say"]) and expect.get("reply_present") is not False:
+                    found.append(f"{name} step {n}")
+                sent = sent or (expect.get("crm_requests") or 0) >= 1
+            return found
+
+        files = sorted((API / "evals" / "skye" / "scenarios").glob("*.json"))
+        assert len(files) >= 3
+        assert [line for f in files
+                for line in undeclared(f.name, json.loads(f.read_text(encoding="utf-8"))["steps"])] == []
+        # The rule itself, on a chat written here: the "yes" that sends the request is answered, the thanks
+        # after it is not.
+        chat = [{"say": "Yes,", "expect": {"crm_requests": 1}}, {"say": "Thank you", "expect": {"crm_requests": 1}},
+                {"say": "and can I add a bag?", "expect": {"crm_requests": 1}}]
+        assert undeclared("x", chat) == ["x step 2"]
+        chat[1]["expect"]["reply_present"] = False
+        assert undeclared("x", chat) == []
 
     @pytest.mark.parametrize("error, says", [
         (FileNotFoundError("psql"), "The stack could not start: FileNotFoundError: psql"),
@@ -815,6 +859,20 @@ class TestTheRunner:
         monkeypatch.setattr(run, "build_database", broken)
         assert run.main() == 2
         assert says in capsys.readouterr().out
+
+    @pytest.mark.parametrize("argv, says", [
+        (["--judge"], "--judge reads the model's replies: it needs --model real."),
+        (["--summary", "page.md"], "--summary writes the answers suite's page: it needs --suite answers."),
+    ])
+    def test_an_option_the_run_cannot_honour_is_refused_before_anything_starts(
+            self, monkeypatch, capsys, tmp_path, argv, says):
+        run = _runner()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("POSTGREST_BIN", "/bin/true")
+        monkeypatch.setattr(sys, "argv", ["run.py", *argv])
+        monkeypatch.setattr(run, "build_database", lambda: pytest.fail("the run went on"))
+        assert run.main() == 2
+        assert says in capsys.readouterr().out and list(tmp_path.iterdir()) == []
 
     def _stubbed_main(self, monkeypatch, tmp_path, results, argv=()):
         """main() with the stack stood in for: no database, no server, no chat. What is left is what main itself

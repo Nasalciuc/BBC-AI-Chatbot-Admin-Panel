@@ -68,7 +68,10 @@ Pentru comparație se rulează aceeași suită pe `master` și pe ramura nouă, 
   - `kb_available`: căutarea a putut fi întrebată (a rulat, sau tura a avut motiv să nu caute: un salut, un buton).
 
 - **Pasul însuși:** `/api/chat` răspunde 200 (`http_200`); un pas la care API-ul a crăpat nu trece, orice ar arăta
-  cererea și CRM-ul.
+  cererea și CRM-ul. Tura răspunde cu text (`reply_present`), fără ca pasul să o ceară: un pas care verifică doar
+  ce NU spune replica ar trece pe o replică goală. O tură care are voie să tacă spune `"reply_present": false`.
+  API-ul tace intenționat în două cazuri: la un „mulțumesc”, un „ok” sau un zâmbet venit după ce cererea a plecat
+  în CRM, și la același fel de mesaj pe un chat care are deja contactul, când ultimul nostru mesaj nu întreba nimic.
 
 Numărul de cereri spre CRM și ID-urile se socotesc doar din rularea curentă: scenariile și rulările (`--runs 3`) merg
 una după alta pe același CRM fals.
@@ -150,9 +153,8 @@ insistă pe un preț. Contorul numără tăieri, nu propoziții: o replică trim
 **Replica trimisă pe stream.** Când modelul scrie replica, ea pleacă pe stream, iar `/api/chat` răspunde cu
 `message` gol și `streaming: true`. Suita citește atunci mesajul AI salvat în tura aceea, adică textul pe care îl
 vede până la urmă clientul. Dacă nu-l găsește, pasul blochează (`reply_read`): altfel toate regulile ar trece pe un
-text gol. `reply_present` pică orice tură care răspunde fără text, în orice suită și fără să fie cerută: un pas care
-verifică doar ce NU spune replica ar trece pe o replică goală. O tură care trebuie să tacă spune
-`"reply_present": false`.
+text gol. `reply_present` pică orice tură care răspunde fără text, în orice suită și fără să fie cerută (vezi „Pasul
+însuși” mai sus).
 
 Grupurile din `answers.json` adaugă reguli măsurate: la o întrebare (`answer`) replica nu cere contactul; la „ești AI?”
 (`identity`) spune AI; la un preț cerut direct (`price`) pomenește consultantul, iar contactul poate fi cerut.

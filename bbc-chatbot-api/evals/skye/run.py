@@ -173,7 +173,7 @@ class _Proxy(BaseHTTPRequestHandler):
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
                 status, headers, payload = r.status, r.headers.items(), r.read()
-        except urllib.error.HTTPError as e:
+        except urllib.error.HTTPError as e:  # noqa: silent — the upstream's error answer is passed on as it is
             status, headers, payload = e.code, e.headers.items(), e.read()
         self.send_response(status)
         for k, v in headers:
@@ -200,7 +200,7 @@ class FakeCRM(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
-        except ValueError:
+        except ValueError:  # noqa: silent — a body that is not JSON is recorded as an empty one
             body = {}
         with self.lock:
             n = len(self.received) + 1
@@ -471,8 +471,12 @@ async def play(client, scenario: dict, options: Optional[Options] = None) -> dic
         elif (not reply.strip() and expect.get("reply_present") is not False
               and not any(o.check == "reply_present" for o in outcomes)):
             # Asked for or not, in every suite: a step whose checks are all of the "the reply does not say X"
-            # kind passes on an empty reply. A turn that is meant to stay silent says "reply_present": false.
-            outcomes.insert(0, Outcome("reply_present", False, "the turn answered with no text"))
+            # kind passes on an empty reply. A turn that may stay silent says "reply_present": false: the API
+            # keeps a thanks and answers nothing once the request is with the CRM (type post_sale), or once it
+            # holds the contact and our last message asked nothing (type ack).
+            outcomes.insert(0, Outcome(
+                "reply_present", False, f"the turn answered with no text (type: {answer.get('type') or 'none'}); "
+                'a turn that may stay silent says "reply_present": false'))
         if options.model == "real" and step.get("measure_model"):
             # A reply a template wrote (the model failed, or the turn never asked it) says nothing of the model:
             # counted beside the rules the model is measured on, so a run of fallbacks cannot pass for a result.
@@ -624,6 +628,10 @@ def main() -> int:
     if args.judge and args.model != "real":
         print("--judge reads the model's replies: it needs --model real. Nothing run.")
         return 2
+    if args.summary and args.suite != "answers":
+        # Refused, not skipped: a page asked for and never written is found out only by whoever goes looking.
+        print("--summary writes the answers suite's page: it needs --suite answers. Nothing run.")
+        return 2
 
     tmp = Path(tempfile.mkdtemp(prefix="skye-eval-"))
     postgrest = None
@@ -668,7 +676,7 @@ def main() -> int:
             try:
                 doc = answers.load()
                 questions = dataset.load_questions()
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError) as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
                 # A file that cannot be read is the run's own input being wrong: exit 2, like a stack that
                 # cannot start, never the 1 that means a turn failed.
                 print(f"The answers suite's files could not be read ({type(e).__name__}: {e}): nothing run.")
@@ -713,7 +721,7 @@ def main() -> int:
                 with open(args.summary, "a", encoding="utf-8") as f:
                     f.write(page + "\n")
             path.write_text(json.dumps(report, indent=2, default=str))
-        except OSError as e:
+        except OSError as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
             # The results are printed above; it is the files that could not be kept. The run's surroundings:
             # exit 2, never the 1 that means a turn failed.
             print(f"The report or the summary could not be written ({type(e).__name__}: {e}).")
@@ -727,7 +735,7 @@ def main() -> int:
             print(f"{line} That is a broken run, not a result.")
         bad = [r for r in results if r["verdict"] in ("fail", "block", "capped")]
         return 1 if bad or broken else 0
-    except RuntimeError as e:
+    except RuntimeError as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
         print(f"The stack could not start: {e}")
         return 2
     finally:
