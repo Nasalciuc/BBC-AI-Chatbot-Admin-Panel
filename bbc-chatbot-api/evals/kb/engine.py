@@ -178,6 +178,15 @@ class QdrantEngine:
         self._client = client if client is not None else qdrant._get_client()
         if self._client is None:
             raise EngineUnavailable("QDRANT_URL and QDRANT_API_KEY are not set: the live index cannot be asked")
+        self._point_count: Optional[int] = None
+
+    def point_count(self) -> int:
+        """How many points the collection holds, asked once."""
+        if self._point_count is None:
+            resp = self._client.get(qdrant._collection_url())
+            resp.raise_for_status()
+            self._point_count = int((resp.json().get("result") or {}).get("points_count") or 0)
+        return self._point_count
 
     def indexed(self) -> dict[str, dict]:
         """Every point the collection holds: id -> payload. What is here and not in the snapshot (or the reverse) is
@@ -198,13 +207,19 @@ class QdrantEngine:
                 return points
 
     def rankings(self, entries: Sequence[Entry], texts: Sequence[str]) -> list[Ranking]:
-        """One search a text, without the tunnel filter and with every entry asked for. An entry the index does not
-        hold gets no score: it cannot be found, which is what -1.0 says in the ranking."""
+        """One search a text, without the tunnel filter and with every point of the collection asked for. An entry
+        the index does not hold gets no score: it cannot be found, which is what -1.0 says in the ranking.
+
+        Every point, not as many as the entries known here: the index holds more than those (pages of the site a
+        script crawled), and with a shorter list enough of them ahead would push a known entry off it, to be
+        read here as "not indexed" whatever its score (CodeRabbit #343). The request is production's own
+        (query_body) but for the points' words, which are not needed: an id and a score for each."""
         known = {e.id for e in entries}
-        limit = max(len(entries), 64)
+        limit = max(len(entries), self.point_count(), 64)
         out = []
         for text in texts:
-            resp = self._client.post(qdrant._collection_url("/points/query"), json=qdrant.query_body(text, None, limit))
+            body = {**qdrant.query_body(text, None, limit), "with_payload": False}
+            resp = self._client.post(qdrant._collection_url("/points/query"), json=body)
             resp.raise_for_status()
             scores = {str(p.get("id")): float(p.get("score", 0.0))
                       for p in (resp.json().get("result") or {}).get("points") or []}

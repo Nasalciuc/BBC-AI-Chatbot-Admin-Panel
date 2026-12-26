@@ -123,20 +123,36 @@ def sweep(questions: list[Question], rankings: dict[str, list[tuple[str, float]]
     return rows
 
 
-def on_the_threshold(questions: list[Question], rankings: dict[str, list[tuple[str, float]]], snapshot: Snapshot,
-                     threshold: float, limit: int = PRODUCTION_LIMIT, margin: float = 0.002) -> int:
-    """How many candidates that can reach a reply score within `margin` of the threshold, in either search (the
-    chat's tunnel, every entry). Such a score can fall on the other side on another machine (the model's arithmetic
-    differs in the last digits from one processor to the next), so a later run may differ from the baseline by this
-    many deliveries without anything having changed."""
+def may_flip(questions: list[Question], rankings: dict[str, list[tuple[str, float]]], snapshot: Snapshot,
+             setting: Setting, margin: float = 0.002,
+             worth: Callable[[str], bool] = qdrant.worth_searching) -> dict[str, dict[str, int]]:
+    """For each source, how many questions' outcome hangs on a score within `margin` of the threshold: how many
+    could go between found and not found, and how many between a false hit and a clean answer.
+
+    Such a score can fall on the other side on another machine (the model's arithmetic differs in the last digits
+    from one processor to the next), so a later run may differ from the baseline by that many, in that number,
+    without anything having changed. Counted for one kind of question, one search and one number at a time: a
+    score on the threshold among the written questions excuses nothing among the chats' (CodeRabbit #343).
+
+    A question hangs on the threshold when an entry that decides its outcome (one that answers it; or, for a
+    question nothing answers, one that has no business there) is among the best `limit` within the margin, and no
+    other such entry is clear above it."""
     by_id = snapshot.by_id()
-    close = set()
+    out = {source: {"found": 0, "false_hit": 0} for source in SOURCES}
     for q in questions:
-        for filter_tunnel in (True, False):
-            pool = [(i, score) for i, score in rankings[q.id]
-                    if i in by_id and (not filter_tunnel or by_id[i].tunnel == q.tunnel)][:limit]
-            close.update((q.id, i) for i, score in pool if abs(score - threshold) <= margin)
-    return len(close)
+        if not worth(q.text):
+            continue
+        pool = [(by_id[i], score) for i, score in rankings[q.id]
+                if i in by_id and (not setting.filter_tunnel or by_id[i].tunnel == q.tunnel)][:setting.limit]
+        if q.expect:
+            metric, deciding = "found", [score for entry, score in pool if entry.title in q.expect]
+        else:
+            metric, deciding = "false_hit", [score for entry, score in pool if entry.title not in q.allow]
+        clear = any(score > setting.threshold + margin for score in deciding)
+        on_it = any(abs(score - setting.threshold) <= margin for score in deciding)
+        if on_it and not clear:
+            out[q.source][metric] += 1
+    return out
 
 
 def noisy_entries(outcomes: list[Outcome]) -> list[dict]:

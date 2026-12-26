@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -44,10 +45,11 @@ THRESHOLDS = [round(0.30 + 0.05 * i, 2) for i in range(11)]          # 0.30 … 
 
 
 def _thresholds(text: str, production: float) -> list[float]:
-    values = sorted({round(float(part), 4) for part in text.split(",") if part.strip()} | {round(production, 4)})
-    if not values or values[0] < 0 or values[-1] > 1:
+    asked = [float(part) for part in text.split(",") if part.strip()]
+    # "nan" is a float, compares false with everything and is no JSON: said here, not found in the report.
+    if not all(math.isfinite(value) and 0 <= value <= 1 for value in asked):
         raise ValueError("thresholds are cosine similarities between 0 and 1")
-    return values
+    return sorted({round(value, 4) for value in asked} | {round(production, 4)})
 
 
 def _score_table(rankings: dict[str, list[tuple[str, float]]]) -> dict[str, dict[str, float]]:
@@ -95,9 +97,11 @@ def build(snapshot: dataset.Snapshot, questions: list[dataset.Question], thresho
     else:
         return result
     production = metrics.production_setting()
+    result["may_flip"] = {}
     for name, setting in (("production", production),
                           ("no_filter", metrics.Setting(False, production.threshold, production.limit))):
         evaluated = metrics.evaluate(questions, rankings, snapshot, setting)
+        result["may_flip"][name] = metrics.may_flip(questions, rankings, snapshot, setting)
         if name == "production":
             result["noisy"] = metrics.noisy_entries(evaluated["outcomes"])
             result["agreement"] = metrics.agreement(questions, evaluated["outcomes"], rankings, snapshot,
@@ -105,8 +109,6 @@ def build(snapshot: dataset.Snapshot, questions: list[dataset.Question], thresho
         evaluated["outcomes"] = [asdict(o) for o in evaluated["outcomes"]]
         result[name] = evaluated
     result["sweep"] = metrics.sweep(questions, rankings, snapshot, thresholds, production.limit)
-    result["on_the_threshold"] = metrics.on_the_threshold(questions, rankings, snapshot, production.threshold,
-                                                          production.limit)
     result["scores"] = _score_table(rankings)
     return result
 
@@ -127,7 +129,13 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     # Everything known to be in production's index: the database's entries and the FAQ a script seeded beside them.
-    snapshot, questions = dataset.load_corpus(), dataset.load_questions()
+    try:
+        snapshot, questions = dataset.load_corpus(), dataset.load_questions()
+    except (OSError, ValueError, KeyError, TypeError, SyntaxError) as e:
+        # A file missing, not JSON, or without a field it must have: the evaluation's own input is wrong. Exit 2,
+        # as for a rule broken; 1 is kept for a run worse than the baseline.
+        print(f"The evaluation's own files could not be read ({type(e).__name__}: {e}): nothing run.")
+        return 2
     wrong = dataset.problems(snapshot, questions)
     if wrong:
         print("The evaluation's own files break a rule (evals/kb/dataset.py): nothing run.")
@@ -153,9 +161,16 @@ def main(argv=None) -> int:
             points = [{"id": point_id, **{k: payload.get(k) for k in
                                          ("title", "content", "tunnel", "source", "source_url", "crawled_at")}}
                       for point_id, payload in sorted(live.indexed().items())]
-            Path(args.dump_index).write_text(json.dumps(points, indent=2, ensure_ascii=False) + "\n",
-                                             encoding="utf-8")
-            print(f"Index: {len(points)} points written to {args.dump_index}")
+            dump = Path(args.dump_index)
+            try:
+                dump.parent.mkdir(parents=True, exist_ok=True)       # out/ is not there on a fresh checkout
+                dump.write_text(json.dumps(points, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            except OSError as e:
+                # The index was read; it is the file that could not be written. Said as that, not as an index
+                # that could not be reached.
+                print(f"The index was read, but {dump} could not be written ({type(e).__name__}: {e}).")
+                return 2
+            print(f"Index: {len(points)} points written to {dump}")
     except engine.EngineUnavailable as e:
         print(f"The engine could not run: {e}")
         return 2
@@ -177,10 +192,7 @@ def main(argv=None) -> int:
         current = result["numbers"] = report.baseline_of(result)
         if args.baseline and Path(args.baseline).exists():
             lines, worse = report.compare(json.loads(Path(args.baseline).read_text(encoding="utf-8")), current,
-                                          slack=result["on_the_threshold"])
-            if result["on_the_threshold"]:
-                lines.append(f"{result['on_the_threshold']} score(s) sit within 0.002 of the threshold: a difference "
-                             "of that many deliveries is not counted as worse")
+                                          slack=result["may_flip"])
             result["baseline"] = {"file": args.baseline, "lines": lines, "worse": worse}
             code = 1 if worse else 0
         elif args.baseline:
