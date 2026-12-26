@@ -16,10 +16,11 @@
 --              "validate": 3, "deliver": 180},
 --    "model": {"calls": 2, "ms": 4300},
 --    "kb":    {"state": "ok", "threshold": 0.6, "used": 0, "ms": 240,
---              "top": [{"id": "<kb entry id>", "score": 0.52}]}}
+--              "top": [{"id": "<point id>", "score": 0.52, "title": "FAQ: Service fee?", "source": "jivo_faq"}]}}
 -- kb.state: ok | failed | off | not_worth | skipped_intent; kb.ms: the search's own time (it runs beside other
--- steps, so ms.kb_search is only the wait left). No name, e-mail, phone or word a client wrote: step names,
--- milliseconds, ids of KB entries and scores.
+-- steps, so ms.kb_search is only the wait left). kb.top: the best candidates, with the title and the source the
+-- index holds for each (the index has more than public.kb_entries: FAQ answers and pages of the site that scripts
+-- wrote straight into it, so an id alone cannot be looked up). No name, e-mail, phone or word a client wrote.
 --
 -- No row is rewritten (a nullable column without a default is metadata only); lock_timeout: gives up after 5 s
 -- instead of queueing every reply's insert behind a long transaction that holds the table.

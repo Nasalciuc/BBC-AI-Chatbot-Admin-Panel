@@ -151,6 +151,27 @@ class TestWhatTheSearchSaw:
         turn_trace.kb_searched(0.6, [(12345, 0.9), ("z" * 200, 0.9)])
         assert [c["id"] for c in turn_trace.snapshot()["kb"]["top"]] == ["12345", "z" * 64]
 
+    def test_a_candidate_says_what_it_is_when_the_index_said_so(self, turn):
+        """The index holds FAQ answers and pages of the site that scripts wrote straight into it: no table can be
+        asked about their ids, so the trace keeps the title and the source beside the score."""
+        turn_trace.kb_searched(0.6, [
+            {"id": "e1", "score": 0.81, "title": "FAQ: Business class vs first class", "source": "jivo_faq"},
+            {"id": "e2", "score": 0.64, "title": "How Pricing Works", "source": None},
+            {"id": "e3", "score": 0.61, "title": "t" * 300, "source": "website_crawl" * 9},
+            {"id": "e4", "score": 0.2},
+        ])
+        top = turn_trace.snapshot()["kb"]["top"]
+        assert top[0] == {"id": "e1", "score": 0.81, "title": "FAQ: Business class vs first class",
+                          "source": "jivo_faq"}
+        assert top[1] == {"id": "e2", "score": 0.64, "title": "How Pricing Works"}       # the database's: no source
+        assert len(top[2]["title"]) == 80 and len(top[2]["source"]) == 24
+        assert top[3] == {"id": "e4", "score": 0.2}
+        assert turn_trace.snapshot()["kb"]["used"] == 3
+
+    def test_a_candidate_that_cannot_be_read_is_left_out(self, turn):
+        turn_trace.kb_searched(0.6, [{"id": "e1"}, ("e2",), None, {"id": "e3", "score": "high"}, ("e4", 0.7)])
+        assert turn_trace.snapshot()["kb"]["top"] == [{"id": "e4", "score": 0.7}]
+
 
 class TestTheChatsId:
     def test_only_a_uuid_is_a_chats_id(self):
@@ -308,7 +329,27 @@ class TestTheSearchKeepsWhatItSaw:
         assert isinstance(took, int) and 0 <= took < 5000              # the search's own time, in whole ms
         assert kb == {
             "state": "ok", "threshold": qdrant.SCORE_THRESHOLD, "used": 2,
-            "top": [{"id": "e1", "score": 0.72}, {"id": "e2", "score": 0.6}, {"id": "e3", "score": 0.41}]}
+            "top": [{"id": "e1", "score": 0.72, "title": "T-e1"}, {"id": "e2", "score": 0.6, "title": "T-e2"},
+                    {"id": "e3", "score": 0.41, "title": "T-e3"}]}
+
+    def test_a_point_a_script_wrote_into_the_index_is_named_by_its_source(self, qdrant_state, turn):
+        request = httpx.Request("POST", "https://q.invalid/collections/kb_entries/points/query")
+        body = {"result": {"points": [
+            {"id": "c1", "score": 0.66, "payload": {"title": "Flights to Amman", "content": "A page of the site.",
+                                                    "tunnel": "sales", "source": "website_crawl"}},
+            {"id": "f1", "score": 0.52, "payload": {"title": "FAQ: Service fee?", "content": "No.",
+                                                    "source": "jivo_faq"}},
+            {"id": "x1", "score": 0.3, "payload": None},
+        ]}}
+        client = MagicMock()
+        client.post.return_value = httpx.Response(200, json=body, request=request)
+        with patch.object(qdrant, "_get_client", return_value=client):
+            found = qdrant._search_sync("amman jordan", tunnel="sales")
+        assert [r["id"] for r in found] == ["c1"]
+        assert turn_trace.snapshot()["kb"]["top"] == [
+            {"id": "c1", "score": 0.66, "title": "Flights to Amman", "source": "website_crawl"},
+            {"id": "f1", "score": 0.52, "title": "FAQ: Service fee?", "source": "jivo_faq"},
+            {"id": "x1", "score": 0.3}]
 
     def test_nothing_above_the_threshold_is_an_empty_answer_with_the_near_misses_kept(self, qdrant_state, turn):
         client = MagicMock()
@@ -317,7 +358,7 @@ class TestTheSearchKeepsWhatItSaw:
             assert qdrant._search_sync("payment plan?", tunnel="sales") == []
         kb = turn_trace.snapshot()["kb"]
         assert kb["state"] == "ok" and kb["used"] == 0
-        assert kb["top"] == [{"id": "e7", "score": 0.58}, {"id": "e9", "score": 0.33}]
+        assert kb["top"] == [{"id": "e7", "score": 0.58, "title": "T-e7"}, {"id": "e9", "score": 0.33, "title": "T-e9"}]
 
     def test_the_threshold_is_the_one_production_has_had(self):
         assert qdrant.SCORE_THRESHOLD == 0.60
@@ -355,7 +396,8 @@ class TestTheSearchKeepsWhatItSaw:
             with patch.object(qdrant, "_get_client", return_value=client):
                 found = await qdrant.search_kb("do you match prices from other agencies", tunnel="sales")
             assert [r["id"] for r in found] == ["e1"]
-            assert turn_trace.snapshot()["kb"]["top"] == [{"id": "e1", "score": 0.9}]     # written from the thread
+            # written from the worker thread the search ran in
+            assert turn_trace.snapshot()["kb"]["top"] == [{"id": "e1", "score": 0.9, "title": "T-e1"}]
         finally:
             turn_trace.end(token)
 

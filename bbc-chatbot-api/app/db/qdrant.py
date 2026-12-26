@@ -340,13 +340,16 @@ def _search_sync(query_text: str, tunnel: str = "sales", limit: int = 3) -> list
         data = resp.json()
 
         results = []
-        seen: list[tuple] = []
+        seen: list[dict] = []
         for point in data.get("result", {}).get("points", []):
             score = point.get("score", 0.0)
-            seen.append((point.get("id"), score))
+            payload = point.get("payload") or {}
+            # Every candidate, with what it is: the index also holds FAQ answers and pages of the site that scripts
+            # wrote straight into it (payload.source), which no table can be asked about by id.
+            seen.append({"id": point.get("id"), "score": score, "title": payload.get("title"),
+                         "source": payload.get("source")})
             if score < SCORE_THRESHOLD:
                 continue
-            payload = point.get("payload", {})
             results.append({
                 "id": point.get("id"),
                 "title": payload.get("title", ""),
