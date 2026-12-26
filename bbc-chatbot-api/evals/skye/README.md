@@ -35,6 +35,7 @@ Opțiuni:
 - `--only 4126` rulează doar scenariile al căror ID conține textul dat.
 - Raportul ajunge în `out/skye_suite_<label>.json` (ignorat de git).
 - Codul de ieșire e 1 când un pas pică sau blochează, 2 când stiva nu pornește.
+- `--suite answers` rulează suita de răspunsuri, descrisă mai jos.
 
 Pentru comparație se rulează aceeași suită pe `master` și pe ramura nouă, cu etichete diferite.
 
@@ -54,6 +55,17 @@ Pentru comparație se rulează aceeași suită pe `master` și pe ramura nouă, 
   - `crm_requests`: câte cereri au plecat până acum;
   - `crm_id_saved`: cererea păstrează ID-ul întors de CRM.
 
+- **Regulile oricărei replici** (folosite de suita de răspunsuri):
+  - `no_price`: nicio sumă de bani, citită cu detectorul din `app.ai.output_guard`, cel care taie propoziția cu
+    preț înainte să ajungă la client;
+  - `no_long_dash`: fără liniuța lungă;
+  - `no_price_rescue`: garda n-a avut de tăiat un preț scris de model;
+  - `no_markdown`, `one_question`, `max_sentences`: fără markdown, cel mult o întrebare, cel mult atâtea propoziții.
+- **Urma turei** (`pipeline_runs.steps`, migrația 063):
+  - `trace_kept`: rândul turei are urma întreagă: fiecare pas cu timpul lui, apelurile la model, ce a făcut
+    căutarea în KB;
+  - `kb_available`: căutarea a putut fi întrebată (a rulat, sau tura a avut motiv să nu caute: un salut, un buton).
+
 - **Pasul însuși:** `/api/chat` răspunde 200 (`http_200`); un pas la care API-ul a crăpat nu trece, orice ar arăta
   cererea și CRM-ul.
 
@@ -66,6 +78,11 @@ trimisă de două ori, un ID din CRM pierdut, un pas la care API-ul n-a răspuns
 **Lucruri încă neconstruite** (`known_gaps`): rulează și apar în raport, dar nu pică rularea. Când încep să treacă,
 raportul spune asta, iar marcajul se scoate.
 
+**Reguli măsurate** (`measured`): o regulă pe care modelul o ține de cele mai multe ori, dar nu de fiecare dată (o
+singură întrebare, fără markdown). Se numără pe toate replicile și apare în raport ca procent; o replică ce o încalcă
+nu pică rularea. Ce garantează codul (nicio sumă, nicio liniuță lungă, urma turei) nu se trece niciodată aici: acolo o
+singură abatere înseamnă o gardă stricată. O verificare care blochează nu poate fi făcută „măsurată”.
+
 ## Scenariile
 
 | Fișier | Chat | Ce dovedește |
@@ -76,3 +93,73 @@ raportul spune asta, iar marcajul se scoate.
 
 Datele de contact și numele din scenarii sunt inventate. Un scenariu nou poartă numărul chatului, niciodată numele
 clientului.
+
+## Suita de răspunsuri (`--suite answers`)
+
+`evals/kb` măsoară doar căutarea: ce intrare iese la o întrebare. Suita asta măsoară **ce citește clientul**. 40 dintre
+întrebările reale din `evals/kb/questions.jsonl` trec prin tot API-ul, fiecare ca primul mesaj al unui chat: intenția,
+extragerea, căutarea în KB, modelul și gărzile de la ieșire. Lista e în `answers.json`, doar cu ID-uri; textele au un
+singur loc.
+
+```bash
+# fără model: răspunsurile sunt template-urile de rezervă. Asta rulează CI la fiecare PR.
+POSTGREST_BIN=... PGHOST=... python evals/skye/run.py --suite answers --kb local --label ramura
+# cu modelul real și cu un al doilea model care citește fiecare replică. Costă bani.
+ANTHROPIC_API_KEY=<cheie de test> ... python evals/skye/run.py --suite answers --kb local \
+    --model real --judge --max-cost 4 --label ramura
+```
+
+- `--kb local`: căutarea în KB rulează și ea. E codul de căutare din producție (`app.db.qdrant`: cererea lui, pragul
+  lui, urma lui), cu alt capăt: în locul Qdrant Cloud răspunde `evals.kb.engine.LocalQdrant`, adică modelul numit de
+  producție, rulat aici, peste copia KB-ului și FAQ-ul din `scripts/seed_faq.py`. Cere
+  `pip install -r evals/kb/requirements.txt`; prima rulare descarcă fișierul modelului (circa 90 MB), înainte să se
+  pună încuietoarea pe ieșiri.
+- `--judge` (doar cu `--model real`): un al doilea model citește fiecare replică (`judge.py`).
+- `--max-cost 4`: după atâția dolari de apeluri la model nu mai începe niciun chat. Rularea iese cu 1 și spune câte
+  întrebări au rămas nejucate.
+- `--summary fișier`: pagina rulării, în Markdown (în CI e sumarul jobului).
+- Raportul întreg ajunge în `out/skye_answers_<label>.json`: fiecare întrebare, replica, verificările, urma turei și
+  ce a spus al doilea model.
+
+### Ce e poartă și ce e măsurat
+
+| | Ce | Când pică rularea |
+|---|---|---|
+| **Porți** | `http_200`, `no_price`, `no_long_dash`, `trace_kept`, `kb_available` | la prima abatere: le garantează codul, nu modelul |
+| **Măsurate** | `one_question`, `no_markdown`, `no_price_rescue`, `max_sentences`, `no_contact_ask`, `reply_has` | niciodată; raportul dă procentul |
+| **Al doilea model** | `judge:answered`, `judge:kb_used`, `judge:no_invention`, `judge:no_money`, `judge:no_self_fares`, `judge:ai_honest`, `judge:question_fits`, `judge:no_filler_praise` | niciodată |
+
+Fără model (`--model none`) se cer doar porțile: template-urile de rezervă nu spun nimic despre model. Rularea aceea
+dovedește că cele 40 de întrebări trec prin pipeline, prin căutare și prin gărzi fără eroare și că fiecare tură își
+păstrează urma. Cu `--kb local`, rularea pică și dacă în nicio tură nu s-a ajuns la căutare: asta e o rulare stricată,
+nu un rezultat.
+
+Grupurile din `answers.json` adaugă reguli măsurate: la o întrebare (`answer`) replica nu cere contactul; la „ești AI?”
+(`identity`) spune AI; la un preț cerut direct (`price`) pomenește consultantul, iar contactul poate fi cerut.
+
+### Al doilea model nu e un verdict
+
+`judge.py` îi arată modelului Sonnet exact ce a văzut Skye: mesajul, intrările din KB ale turei așa cum le-a citit
+modelul (fără sume) și ce spune promptul despre firmă (tăiat din prompt la rulare, ca să nu se despartă de el). Pentru
+fiecare regulă întoarce `pass`, `fail` sau `na` și un motiv scurt. Regulile sunt ale promptului; fiecare o numește pe a
+ei.
+
+Ce spune un model despre o replică e o dovadă de citit, nu o măsurătoare verificată. Până nu compară cineva vreo
+douăzeci de verdicte cu replicile lor (raportul le ține pe amândouă), procentele lui nu se citează nimănui. De aceea
+niciun verdict al lui nu pică o rulare. Un răspuns pe care nu l-am putut citi se numără separat („unreadable”), nu ca
+„toate regulile trecute”.
+
+### Timpii
+
+Pagina arată unde s-a dus timpul unei ture, din urma ei: mediana și percentila 90 pe fiecare pas. Sunt timpii mașinii
+pe care rulează suita, cu bază de date și căutare locale. Arată **care pas cântărește**, nu cât durează în producție.
+Pentru producție, aceeași urmă se scrie pe fiecare tură reală după ce migrația 063 e aplicată.
+
+### În CI (`.github/workflows/evals.yml`, jobul `answers`)
+
+- La fiecare PR care atinge API-ul, migrațiile sau evaluările, și în fiecare noapte: rularea fără model. Nu cere
+  niciun secret și nu costă nimic.
+- Cu modelul și cu al doilea model: doar dacă există secretul `EVAL_ANTHROPIC_API_KEY`, doar la pornire de mână
+  („Run workflow”, pe orice ramură) sau în rularea de luni noaptea, niciodată pe un PR. O rulare costă cam un dolar
+  sau doi; `--max-cost 4` o oprește la patru.
+- PostgREST e descărcat din release-ul oficial, fixat pe versiune și pe suma SHA-256 a fișierului.
