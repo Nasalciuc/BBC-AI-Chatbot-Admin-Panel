@@ -74,6 +74,10 @@ jobs:
         # Exit 1: worse than evals/kb/baseline.json (fewer found, or more false hits). 2: it could not run.
         run: python evals/kb/run.py --label ci --summary "$GITHUB_STEP_SUMMARY" --baseline evals/kb/baseline.json
 
+      - name: SCRATCH probe (never merged)
+        working-directory: bbc-chatbot-api
+        run: python evals/kb/_probe.py
+
       - name: The same search on production's own index
         # Never on a pull request: its code is not yet reviewed, and this step holds a key.
         if: ${{ github.event_name != 'pull_request' }}
