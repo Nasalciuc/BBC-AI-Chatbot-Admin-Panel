@@ -650,6 +650,25 @@ def main() -> int:
         point_crm_at(fake)
         if kb is not None:
             use_local_kb(kb)
+        # SCRATCH ONLY (never merged): a model that is not there, streaming a reply as the real one does, to see the
+        # runner read the stored text of a streamed turn. No request leaves the machine.
+        if os.environ.get("EVAL_MUTATION") == "fake_stream":
+            from app.ai import claude
+            from app.pipeline import orchestrator
+            from app.pipeline.generator import GeneratedResponse
+            from app.pipeline.intent import Intent
+
+            def _no_client():
+                raise RuntimeError("no model in this run")
+
+            def _fake_generate(*_a, **kw):
+                text = "It is about $3,200 on that route. Where are you flying from? And when?"
+                kw["on_chunk"](text)
+                return GeneratedResponse(text=text, model_used="sonnet", cost=0.0)
+
+            claude._get_client = _no_client
+            orchestrator.generate_response = _fake_generate
+            orchestrator.detect_intent = lambda *a, **k: Intent.GENERAL_QUESTION
 
         if args.suite == "answers":
             from evals.kb import dataset

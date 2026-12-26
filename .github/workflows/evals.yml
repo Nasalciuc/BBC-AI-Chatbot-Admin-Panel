@@ -202,6 +202,21 @@ jobs:
           python evals/skye/run.py --suite answers --kb local --model real --judge --max-cost 4 \
             --label model --summary "$GITHUB_STEP_SUMMARY"
 
+      - name: SCRATCH ONLY (never merged) a streamed reply is read from the stored message
+        working-directory: bbc-chatbot-api
+        env:
+          EVAL_MUTATION: fake_stream
+          ANTHROPIC_API_KEY: not-a-key
+        run: |
+          set +e
+          python evals/skye/run.py --suite answers --kb local --model real --max-cost 1 --label fake-stream \
+            > /tmp/fake-stream.log 2>&1
+          echo "== exit $?"
+          awk '/## Answers evaluation: fake-stream/{f=1} f{print} /Report: /{f=0}' /tmp/fake-stream.log | cut -c1-220 | head -70
+          grep -c "Traceback" /tmp/fake-stream.log
+          grep -n "Traceback" -A12 /tmp/fake-stream.log | head -40
+          exit 0
+
       - name: Keep the reports
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
