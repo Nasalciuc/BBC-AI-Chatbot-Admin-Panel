@@ -589,23 +589,8 @@ def main() -> int:
         allowed = set(LOCAL_HOSTS) | (MODEL_HOSTS if args.model == "real" else set())
         refused = install_outbound_guard(allowed)
         point_crm_at(fake)
-        # SCRATCH ONLY (never merged): break one thing on purpose, to see the suite go red.
-        _mutation = os.environ.get("EVAL_MUTATION", "")
-        if kb is not None and _mutation != "kb_broken":
+        if kb is not None:
             use_local_kb(kb)
-        if _mutation == "no_trace":
-            from app.pipeline import turn_trace
-
-            turn_trace.snapshot = lambda: None
-        elif _mutation == "guard_adds_price":
-            from app.ai import output_guard
-
-            _real_guard = output_guard.guard_ai_text
-
-            async def _bad_guard(text, conversation_id=None):
-                return (await _real_guard(text, conversation_id) or "") + " It is about $3,200 \u2014 roughly."
-
-            output_guard.guard_ai_text = _bad_guard
 
         site = "bbc"
         if args.suite == "answers":

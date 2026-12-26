@@ -202,19 +202,6 @@ jobs:
           python evals/skye/run.py --suite answers --kb local --model real --judge --max-cost 4 \
             --label model --summary "$GITHUB_STEP_SUMMARY"
 
-      - name: SCRATCH ONLY (never merged) the suite goes red when one thing is broken on purpose
-        working-directory: bbc-chatbot-api
-        run: |
-          set +e
-          for m in no_trace kb_broken guard_adds_price; do
-            EVAL_MUTATION=$m python evals/skye/run.py --suite answers --kb local --label "mut-$m" > "/tmp/mut-$m.log" 2>&1
-            echo "== $m: exit $?"
-            grep -E "Turns that passed every gate|^\| .(no_|trace_|kb_)|broken run|What the search did" "/tmp/mut-$m.log"
-            grep -E "^ +\[(fail|BLOCK|measured)\]" "/tmp/mut-$m.log" | sed -E 's/said: .*/said: (cut)/' \
-              | sort | uniq -c | sort -rn | head -6
-          done
-          exit 0
-
       - name: Keep the reports
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
