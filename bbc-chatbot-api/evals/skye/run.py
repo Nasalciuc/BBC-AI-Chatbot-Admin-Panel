@@ -626,9 +626,11 @@ def main() -> int:
                 cost=cost_report() if args.model == "real" else None,
                 capped=sum(1 for r in results if r["verdict"] == "capped"))
             report["summary"] = summary
+            page = answers.render(summary)
+            print("\n" + page)
             if args.summary:
                 with open(args.summary, "a", encoding="utf-8") as f:
-                    f.write(answers.render(summary) + "\n")
+                    f.write(page + "\n")
             never_searched = args.kb == "local" and not summary["kb_search"]["states"].get("ok")
         path = OUT / f"skye_{'answers' if args.suite == 'answers' else 'suite'}_{args.label}.json"
         path.write_text(json.dumps(report, indent=2, default=str))
