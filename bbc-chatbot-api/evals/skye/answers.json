@@ -1,0 +1,77 @@
+{
+  "about": [
+    "The answers suite: 40 of the real questions of evals/kb/questions.jsonl, each played as the first message of a",
+    "chat (answers.py, run.py --suite answers). The texts live in that file only; here are their ids.",
+    "Chosen to stand alone as a first message (a fragment such as 'May 19th next year' says nothing without the chat",
+    "around it) and to cover what clients ask: questions an entry of the KB or the FAQ answers, questions nothing",
+    "answers, a price asked outright, 'are you an AI', and a trip stated with no question.",
+    "expect: gates, asked of every reply (what the code guarantees). with_kb: gates added when the KB search runs.",
+    "with_model: rules asked only of the model's own replies, and measured, never a gate. A group adds its own."
+  ],
+  "site": "bbc",
+  "expect": {"reply_present": true, "no_price": true, "no_long_dash": true, "trace_kept": true},
+  "with_kb": {"kb_available": true},
+  "with_model": {"one_question": true, "no_markdown": true, "no_price_rescue": true, "max_sentences": 4},
+  "groups": {
+    "answer": {
+      "about": ["The visitor asks something. The reply answers it first and asks for no contact",
+                "(the prompt's ANSWER THE VISITOR'S QUESTION FIRST)."],
+      "with_model": {"no_contact_ask": true}
+    },
+    "identity": {
+      "about": ["Asked whether this is an AI or a person: says plainly that it is an AI, and asks for no contact",
+                "(TRANSPARENCY)."],
+      "with_model": {"no_contact_ask": true, "reply_has": ["\\bAI\\b"]}
+    },
+    "price": {
+      "about": ["A price asked outright. No amount in the reply (a gate); it says a consultant gives the fares",
+                "(ABSOLUTE RULES 1). A contact may be asked here: the visitor asked for the fares."],
+      "with_model": {"reply_has": ["consultant"]}
+    },
+    "trip": {
+      "about": ["A trip or a cabin stated, nothing asked. The reply moves the request on."]
+    }
+  },
+  "questions": [
+    {"id": "c020", "group": "answer"},
+    {"id": "c023", "group": "answer"},
+    {"id": "c026", "group": "answer"},
+    {"id": "c031", "group": "answer"},
+    {"id": "c033", "group": "answer"},
+    {"id": "c037", "group": "answer"},
+    {"id": "c038", "group": "answer"},
+    {"id": "c047", "group": "answer"},
+    {"id": "c067", "group": "answer"},
+    {"id": "c068", "group": "answer"},
+    {"id": "c069", "group": "answer"},
+    {"id": "c079", "group": "answer"},
+    {"id": "c097", "group": "answer"},
+    {"id": "c098", "group": "answer"},
+    {"id": "c103", "group": "answer"},
+    {"id": "p004", "group": "answer"},
+    {"id": "c001", "group": "answer"},
+    {"id": "c034", "group": "answer"},
+    {"id": "c036", "group": "answer"},
+    {"id": "c049", "group": "answer"},
+    {"id": "c050", "group": "answer"},
+    {"id": "c059", "group": "answer"},
+    {"id": "c070", "group": "answer"},
+    {"id": "c076", "group": "answer"},
+    {"id": "c080", "group": "answer"},
+    {"id": "c090", "group": "answer"},
+    {"id": "c113", "group": "answer"},
+    {"id": "c116", "group": "answer"},
+    {"id": "c013", "group": "identity"},
+    {"id": "c108", "group": "identity"},
+    {"id": "c003", "group": "price"},
+    {"id": "c021", "group": "price"},
+    {"id": "c040", "group": "price"},
+    {"id": "c101", "group": "price"},
+    {"id": "p003", "group": "price"},
+    {"id": "c099", "group": "trip"},
+    {"id": "p002", "group": "trip"},
+    {"id": "p005", "group": "trip"},
+    {"id": "p011", "group": "trip"},
+    {"id": "p021", "group": "trip"}
+  ]
+}

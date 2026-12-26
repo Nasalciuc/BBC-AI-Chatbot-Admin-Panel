@@ -7,10 +7,12 @@ Qdrant embeds text server-side — zero client-side embedding.
 import asyncio
 import logging
 import re
+import time
 from typing import Optional
 
 import httpx
 
+from app.pipeline import turn_trace
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -19,6 +21,15 @@ _TIMEOUT = 5.0
 _VECTOR_SIZE = 384
 _DISTANCE = "Cosine"
 _EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+# Minimum cosine similarity: below this a KB entry does not reach the reply. A named number, so the offline
+# evaluation (evals/kb) measures the search with the threshold production uses, not with a copy of it.
+SCORE_THRESHOLD = 0.60
+
+
+def embedded_text(title: str, content: str) -> str:
+    """The text of a KB entry as Qdrant embeds it. One place: the upsert, the bulk sync and the offline evaluation
+    (evals/kb) must embed the same words, or the evaluation measures another search than the one clients get."""
+    return f"{title} — {content}"
 
 _http_client: Optional[httpx.Client] = None
 
@@ -140,7 +151,7 @@ def _upsert_sync(entry_id: str, title: str, content: str,
     if not client:
         return False
     try:
-        text = f"{title} — {content}"
+        text = embedded_text(title, content)
         body = {
             "points": [
                 {
@@ -220,7 +231,7 @@ def _sync_all_sync(entries: list[dict]) -> dict:
             {
                 "id": e["id"],
                 "vector": {
-                    "text": f"{e.get('title', '')} — {e.get('content', '')}",
+                    "text": embedded_text(e.get('title', ''), e.get('content', '')),
                     "model": _EMBEDDING_MODEL,
                 },
                 "payload": {
@@ -292,38 +303,53 @@ def _why_refused(client: httpx.Client, body: dict) -> str:
         return f"probe failed ({type(e).__name__})"
 
 
+def query_body(query_text: str, tunnel: Optional[str], limit: int) -> dict:
+    """The search request Qdrant gets: it embeds the text itself, and returns the best `limit` entries with their
+    scores. One place, so production's search and the evaluation's live engine (evals/kb) send the same request.
+
+    No score_threshold: the candidates come back whatever their score, and the caller makes the cut. What reaches a
+    reply is the same (the top `limit`, those at or above SCORE_THRESHOLD); what the turn's trace gains is how close
+    the others came (pipeline_runs.steps)."""
+    body: dict = {
+        "query": {
+            "text": query_text,
+            "model": _EMBEDDING_MODEL,
+        },
+        "limit": limit,
+        "with_payload": True,
+    }
+    if tunnel:
+        body["filter"] = {
+            "must": [{"key": "tunnel", "match": {"value": tunnel}}]
+        }
+    return body
+
+
 def _search_sync(query_text: str, tunnel: str = "sales", limit: int = 3) -> list[dict]:
     """Search KB entries by text similarity. Qdrant embeds the query server-side."""
     client = _get_client()
     if not client:
+        turn_trace.kb_state("off")
         return []
     QDRANT_HEALTH["searches"] += 1
+    started = time.perf_counter()
+    body = query_body(query_text, tunnel, limit)      # before the try: the failure branch below reads it
     try:
-        _SCORE_THRESHOLD = 0.60  # Minimum cosine similarity — below this, KB entry is irrelevant
-
-        body: dict = {
-            "query": {
-                "text": query_text,
-                "model": _EMBEDDING_MODEL,
-            },
-            "limit": limit,
-            "with_payload": True,
-            "score_threshold": _SCORE_THRESHOLD,
-        }
-        if tunnel:
-            body["filter"] = {
-                "must": [{"key": "tunnel", "match": {"value": tunnel}}]
-            }
         resp = client.post(_collection_url("/points/query"), json=body)
         resp.raise_for_status()
         data = resp.json()
 
         results = []
+        seen: list[dict] = []
         for point in data.get("result", {}).get("points", []):
             score = point.get("score", 0.0)
-            if score < _SCORE_THRESHOLD:  # Python safety net
+            payload = point.get("payload") or {}
+            # Every candidate, with what it is: the index also holds FAQ answers and pages of the site that scripts
+            # wrote straight into it (payload.source), which no table can be asked about by id.
+            seen.append({"id": point.get("id"), "score": score, "title": payload.get("title"),
+                         "source": payload.get("source")})
+            if score < SCORE_THRESHOLD:
                 continue
-            payload = point.get("payload", {})
             results.append({
                 "id": point.get("id"),
                 "title": payload.get("title", ""),
@@ -332,7 +358,9 @@ def _search_sync(query_text: str, tunnel: str = "sales", limit: int = 3) -> list
             })
         # The visitor's words stay out of the log (they can hold a name or a
         # phone number): how long the question was, not what it said.
-        logger.info(f"[qdrant] query of {len(query_text)} chars \u2192 {len(results)} results above threshold {_SCORE_THRESHOLD}")
+        turn_trace.kb_searched(SCORE_THRESHOLD, seen, took_ms=(time.perf_counter() - started) * 1000)
+        logger.info(f"[qdrant] query of {len(query_text)} chars \u2192 {len(results)} results above threshold "
+                    f"{SCORE_THRESHOLD}")
         return results
     except Exception as e:
         # FOLLOW-UP: /points/query returns 400 in production, and the turn
@@ -361,6 +389,7 @@ def _search_sync(query_text: str, tunnel: str = "sales", limit: int = 3) -> list
         # is read can quote the answer). And what it means for the turn: no
         # KB entry, not "keyword search instead".
         logger.warning(f"Qdrant search failed ({type(e).__name__}, status {_status}): no KB entries for this turn")
+        turn_trace.kb_state("failed", took_ms=(time.perf_counter() - started) * 1000)
         return []
 
 
@@ -403,6 +432,7 @@ def worth_searching(query_text: str) -> bool:
 
 async def search_kb(query_text: str, tunnel: str = "sales", limit: int = 3) -> list[dict]:
     if not worth_searching(query_text):
+        turn_trace.kb_state("not_worth")
         return []
     return await asyncio.to_thread(_search_sync, query_text, tunnel, limit)
 

@@ -1,0 +1,3 @@
+# What the KB search evaluation needs beyond the API's own requirements (evals/kb/run.py, the default engine).
+# Never installed in the image Railway builds: the API does not import it.
+fastembed==0.10.0

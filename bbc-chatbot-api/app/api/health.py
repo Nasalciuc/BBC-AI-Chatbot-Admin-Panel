@@ -140,6 +140,7 @@ async def health_detail(full: bool = False) -> dict:
     # Tasks: promises caught, call-backs, moves on Not ready, and failures
     # (schema_missing until migration 051 runs).
     from app.db.supabase import TASKS_HEALTH
+    from app.db.supabase import pipeline_run_status
     # KB search by meaning: failed = turns that got no KB entry at all (no
     # keyword search runs behind it); last_error = the kind of the latest
     # failure, refused_because = the reason Qdrant gives.
@@ -325,6 +326,7 @@ async def health_detail(full: bool = False) -> dict:
             "sse": {"subscribers": _sse.subscriber_count()},
             "presence_gate": dict(PRESENCE_GATE_HEALTH),
             "phantom_turns": dict(PIPELINE_HEALTH),
+            "reply_trace": pipeline_run_status(),
             "owner_dashboard": dict(OWNER_DASHBOARD_HEALTH),
             "leads_universe": dict(LEADS_UNIVERSE_HEALTH),
             "to_read": dict(TO_READ_HEALTH),
@@ -439,6 +441,7 @@ async def health_detail(full: bool = False) -> dict:
         "sse": {"subscribers": _sse.subscriber_count()},
         "presence_gate": dict(PRESENCE_GATE_HEALTH),
         "phantom_turns": dict(PIPELINE_HEALTH),
+        "reply_trace": pipeline_run_status(),
         "owner_dashboard": dict(OWNER_DASHBOARD_HEALTH),
         "leads_universe": dict(LEADS_UNIVERSE_HEALTH),
         "to_read": dict(TO_READ_HEALTH),
