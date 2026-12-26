@@ -1,0 +1,99 @@
+# The evaluations. A test says the code does what it was written to do; an evaluation says how well the thing works
+# on what clients really send. Nothing here deploys, and the pull-request run needs no secret.
+#
+# kb-search (bbc-chatbot-api/evals/kb): what clients ask, what the knowledge base holds, and what the search puts
+# between them, at production's setting and at every other threshold. The page is the run's summary.
+
+name: evals
+
+on:
+  pull_request:
+    paths:
+      - 'bbc-chatbot-api/evals/**'
+      - 'bbc-chatbot-api/app/db/qdrant.py'
+      - 'bbc-chatbot-api/app/pipeline/**'
+      - 'bbc-chatbot-api/app/ai/**'
+      - 'bbc-chatbot-api/requirements.txt'
+      - 'bbc-chatbot-api/constraints.txt'
+      - '.github/workflows/evals.yml'
+  # Nightly, on master: the live index is asked then (when its read-only key is among the secrets), which is the
+  # one thing here that changes without a commit: an entry edited in the admin panel.
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch: {}
+
+concurrency:
+  group: evals-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kb-search:
+    name: kb-search
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Where fastembed keeps the model file (about 90 MB), so the cache step below can keep it between runs.
+      FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.kb-eval-model
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # pip install runs third-party scripts: no token left in .git/config for them.
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'          # what Railway runs
+          cache: pip
+          cache-dependency-path: |
+            bbc-chatbot-api/requirements.txt
+            bbc-chatbot-api/constraints.txt
+            bbc-chatbot-api/evals/kb/requirements.txt
+
+      - name: Install
+        working-directory: bbc-chatbot-api
+        # The API's own tree under the same constraints as the Dockerfile (the evaluation imports the search's
+        # constants from it), and the one package the evaluation adds.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r evals/kb/requirements.txt -c constraints.txt
+
+      - name: The model file, kept between runs
+        uses: actions/cache@v4
+        with:
+          path: .kb-eval-model
+          key: kb-eval-model-${{ hashFiles('bbc-chatbot-api/evals/kb/requirements.txt') }}
+
+      - name: The search, with production's model run here
+        working-directory: bbc-chatbot-api
+        # Exit 1: worse than evals/kb/baseline.json (fewer found, or more false hits). 2: it could not run.
+        run: python evals/kb/run.py --label ci --summary "$GITHUB_STEP_SUMMARY" --baseline evals/kb/baseline.json
+
+      - name: The same search on production's own index
+        # Never on a pull request: its code is not yet reviewed, and this step holds a key.
+        if: ${{ github.event_name != 'pull_request' }}
+        working-directory: bbc-chatbot-api
+        env:
+          QDRANT_URL: ${{ secrets.QDRANT_URL }}
+          QDRANT_API_KEY: ${{ secrets.QDRANT_API_KEY }}
+        run: |
+          if [ -z "$QDRANT_URL" ] || [ -z "$QDRANT_API_KEY" ]; then
+            {
+              echo "QDRANT_URL and QDRANT_API_KEY are not among the repository's secrets:"
+              echo "the live index was not asked."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python evals/kb/run.py --engine qdrant --label live \
+            --summary "$GITHUB_STEP_SUMMARY" --compare out/kb_eval_ci.json
+
+      - name: Keep the reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: kb-eval
+          path: bbc-chatbot-api/out/kb_eval_*.json
+          if-no-files-found: ignore
+          retention-days: 30
