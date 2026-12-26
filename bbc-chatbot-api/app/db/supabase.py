@@ -3569,13 +3569,69 @@ async def consume_valid_invite_token(token: str, purpose: str = "set_password") 
 # PIPELINE RUNS — recording
 # ════════════════════════════════════════════════════════════════
 
+# pipeline_runs.steps (migration 063): the turn's trace. A database without the column gets the row it always got.
+#   written          rows stored (with or without the trace)
+#   failed           rows that could not be stored at all
+#   steps_refused    times the database said it has no `steps` column (the row was then stored without it)
+#   steps_left_out   rows stored without the trace while the column is known to be missing
+PIPELINE_RUN_HEALTH: dict = {"written": 0, "failed": 0, "steps_refused": 0, "steps_left_out": 0}
+_pipeline_steps_refused_at: Optional[float] = None
+
+
+def _pipeline_steps_usable() -> bool:
+    """Optimistic: True unless the database refused the column less than OPTIONAL_COLUMNS_RETRY_SECONDS ago. Applying
+    the migration heals without a redeploy: the next row after the wait carries the trace again."""
+    at = _pipeline_steps_refused_at
+    return at is None or time.time() - at >= OPTIONAL_COLUMNS_RETRY_SECONDS
+
+
+def pipeline_run_status() -> dict:
+    """For /health/detail: the counters, and what the database last said about the column (nothing yet is "ok")."""
+    return {**PIPELINE_RUN_HEALTH,
+            "steps_column": "ok" if _pipeline_steps_refused_at is None else "missing (migration 063)"}
+
+
 async def create_pipeline_run(payload: dict) -> Optional[dict]:
-    """Insert a pipeline run record. Non-fatal — never blocks the pipeline."""
-    try:
+    """Insert a pipeline run record. Non-fatal — never blocks the pipeline. Returns the stored row; None when it
+    could not be stored (PIPELINE_RUN_HEALTH["failed"] counts those, "written" the ones that were).
+
+    `steps` is sent while the column is there or untested. The database refusing it (PGRST204 from PostgREST, 42703
+    from Postgres: nothing was written) stores the same row without it, once, and leaves the column out for a minute.
+    """
+    global _pipeline_steps_refused_at
+    row = dict(payload)
+    if "steps" in row and not _pipeline_steps_usable():
+        row.pop("steps")
+        PIPELINE_RUN_HEALTH["steps_left_out"] += 1
+
+    async def _insert(values: dict) -> Optional[dict]:
+        global _pipeline_steps_refused_at
         db_client = get_client()
-        res = await _run_sync(lambda: db_client.table("pipeline_runs").insert(payload).execute(), idempotent=False, label="pipeline")
+        res = await _run_sync(lambda: db_client.table("pipeline_runs").insert(values).execute(),
+                              idempotent=False, label="pipeline")
+        PIPELINE_RUN_HEALTH["written"] += 1
+        if "steps" in values:
+            _pipeline_steps_refused_at = None      # the column took a trace: it is there (again)
         return res.data[0] if res.data else None
+
+    try:
+        return await _insert(row)
     except Exception as e:
+        if "steps" not in row or _error_code(e) not in ("PGRST204", "42703") or "steps" not in str(e):
+            PIPELINE_RUN_HEALTH["failed"] += 1
+            logger.warning(f"create_pipeline_run error (non-fatal): {e}")
+            return None
+        if _pipeline_steps_refused_at is None:
+            logger.error("pipeline_runs.steps is missing — apply migrations/063_pipeline_runs_steps.sql. Rows are "
+                         f"stored WITHOUT the turn's trace, and the column is tried again every "
+                         f"{OPTIONAL_COLUMNS_RETRY_SECONDS}s.")
+        _pipeline_steps_refused_at = time.time()
+        PIPELINE_RUN_HEALTH["steps_refused"] += 1
+        row.pop("steps")
+    try:
+        return await _insert(row)
+    except Exception as e:
+        PIPELINE_RUN_HEALTH["failed"] += 1
         logger.warning(f"create_pipeline_run error (non-fatal): {e}")
         return None
 

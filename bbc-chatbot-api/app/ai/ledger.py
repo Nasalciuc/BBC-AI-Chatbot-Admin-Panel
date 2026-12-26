@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 from app.ai.prices import cost_from_usage, rates_for
 from app.flags import flag
+from app.pipeline import turn_trace
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -237,6 +238,13 @@ def record_ai_call(
         cache_write, cache_read, _, _ = _breakdown(usage)
     if cost is None:
         cost = cost_from_usage(model, usage) if usage is not None else 0.0
+
+    # A call made while a chat's turn runs belongs to that turn: it is counted on the turn's trace (how many calls one
+    # reply took, pipeline_runs.steps), and it carries the chat's id when the caller named none. The reply's own calls
+    # (task sales_reply) never named one, so until 26 Dec 2026 no ai_calls row could be tied to a chat.
+    turn_trace.model_call(latency_ms)
+    if conversation_id is None:
+        conversation_id = turn_trace.conversation_id()
 
     # Track spend even when the ai_calls write is disabled: the budget guard
     # must still see today's cost. A task outside the chat's budget is tracked apart.

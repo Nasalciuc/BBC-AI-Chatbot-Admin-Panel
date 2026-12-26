@@ -1,6 +1,7 @@
 """8-step pipeline orchestrator — THE BRAIN of the chatbot."""
 
 import asyncio
+import contextvars
 import functools
 import logging
 from datetime import datetime, timezone
@@ -34,7 +35,7 @@ from app.pipeline.contact_capture import (
 from app.pipeline.entity_extractor import (
     asks_what_a_cabin_is, mentions_date, mentions_trip_type, speaks_of_leaving, turns_down_calls,
 )
-from app.pipeline import page_place, slots
+from app.pipeline import page_place, slots, turn_trace
 from app.realtime.manager import manager
 from app.flags import flag
 
@@ -418,6 +419,9 @@ async def process_message(
     # Set after the AI message row is confirmed in DB; failure handlers
     # persist a fallback ONLY if this is still False (no duplicate post-save).
     _persist_state = {"ai_persisted": False}
+    # The turn's trace (step times, model calls, what the KB search saw): the pipeline's steps, the AI ledger and the
+    # KB search add to it, and the turn's pipeline_runs row keeps it. Ended below whatever the turn does.
+    _trace_token = turn_trace.begin(conversation_id)
     try:
         # PR-5: flow control may run through the LangGraph engine. The graph's
         # single node calls this same _pipeline, so behaviour is identical; the
@@ -473,6 +477,8 @@ async def process_message(
             type="template_fallback",
             model_used="template",
         )
+    finally:
+        turn_trace.end(_trace_token)
 
 
 async def reprocess_last_user_message(conversation_id: str) -> None:
@@ -626,6 +632,7 @@ async def _pipeline(
         raise RuntimeError("Failed to create conversation")
 
     cid = conv["id"]
+    turn_trace.set_conversation(cid)
     logger.info(f"[{cid}] Pipeline start | tunnel={tunnel}")
     # A chat with no form behind it (card, note, corner button) collects the
     # contact IN the conversation: the row holds it, the request never does.
@@ -738,6 +745,7 @@ async def _pipeline(
         )
 
     logger.info(f"[{cid}] [PERF] setup: {(time.perf_counter() - pipeline_start) * 1000:.0f}ms")
+    turn_trace.mark("setup", pipeline_start)
     t_section = time.perf_counter()
 
     # ── STEP 2: AGENT CHECK (V3 placeholder) ─────────────────
@@ -749,8 +757,11 @@ async def _pipeline(
     # one slow classify never freezes /health or another turn. Not to_thread —
     # test_pipeline_fallback_persistence patches orchestrator.asyncio.to_thread
     # for generation, and that mock would come back here as the intent.
+    # In a copy of the turn's context (run_in_executor alone does not carry it, to_thread does): the classifier's
+    # model call is then counted on the turn's trace and its ai_calls row carries the chat's id.
     intent = await asyncio.get_running_loop().run_in_executor(
         None,
+        contextvars.copy_context().run,
         functools.partial(detect_intent, message, metadata, user_msg_count=_user_msg_count),
     )
     logger.info(f"[{cid}] Intent: {intent.value}")
@@ -1399,6 +1410,7 @@ async def _pipeline(
                 logger.warning(f"[{cid}] Failed to set needs_agent status: {e}")
 
     logger.info(f"[{cid}] [PERF] intent: {(time.perf_counter() - t_section) * 1000:.0f}ms")
+    turn_trace.mark("intent", t_section)
     t_section = time.perf_counter()
 
     # ── STEP 4: ENTITY EXTRACTION ────────────────────────────
@@ -1736,6 +1748,8 @@ async def _pipeline(
     # ── KB search started in parallel (independent of entities/lead) ──
     _kb_task = None
     _skip_kb = intent in (Intent.GREETING, Intent.CLOSING, Intent.TALK_TO_AGENT)
+    if _skip_kb:
+        turn_trace.kb_state("skipped_intent")
     if not _skip_kb:
 
         async def _fetch_kb():
@@ -1754,9 +1768,12 @@ async def _pipeline(
                             )
                             for r in raw
                         ]
+                else:
+                    turn_trace.kb_state("off")
                 return []
             except Exception as e:
                 logger.warning(f"[{cid}] KB parallel search failed: {e}")
+                turn_trace.kb_state("failed")
                 return []
 
         _kb_task = asyncio.create_task(_fetch_kb())
@@ -1820,12 +1837,14 @@ async def _pipeline(
             logger.debug(f"[{cid}] outcomes resolve skipped: {type(_e).__name__}")
 
     logger.info(f"[{cid}] [PERF] extraction: {(time.perf_counter() - t_section) * 1000:.0f}ms")
+    turn_trace.mark("extraction", t_section)
     t_section = time.perf_counter()
 
     # ── STEP 4.5: CRM — deferred to Step 6.2 (single submit point) ──
     # Removed pre-generate CRM to prevent race conditions and premature submit.
 
     logger.info(f"[{cid}] [PERF] crm: {(time.perf_counter() - t_section) * 1000:.0f}ms")
+    turn_trace.mark("crm", t_section)
     t_section = time.perf_counter()
 
     # ── STEP 5: KB results (started earlier in parallel) ──────
@@ -1852,6 +1871,7 @@ async def _pipeline(
     logger.info(f"[{cid}] KB: {len(kb_results)} results (source: {kb_source})")
 
     logger.info(f"[{cid}] [PERF] kb_search: {(time.perf_counter() - t_section) * 1000:.0f}ms")
+    turn_trace.mark("kb_search", t_section)
     t_section = time.perf_counter()
 
     # ── STEP 6: GENERATE RESPONSE ────────────────────────────
@@ -2304,6 +2324,7 @@ async def _pipeline(
             logger.error(f"CRM re-check error (non-blocking): {e}")
 
     logger.info(f"[{cid}] [PERF] generate: {(time.perf_counter() - t_section) * 1000:.0f}ms")
+    turn_trace.mark("generate", t_section)
     t_section = time.perf_counter()
 
     # ── STEP 7: VALIDATE OUTPUT ──────────────────────────────
@@ -2325,6 +2346,7 @@ async def _pipeline(
                 logger.info(f"[{cid}] Reply addressed the client by a name read from their e-mail — taken out")
 
     logger.info(f"[{cid}] [PERF] validate: {(time.perf_counter() - t_section) * 1000:.0f}ms")
+    turn_trace.mark("validate", t_section)
     t_section = time.perf_counter()
 
     # ── STEP 8: DELIVER ──────────────────────────────────────
@@ -2670,8 +2692,11 @@ async def _pipeline(
 
     # Record pipeline run (non-blocking, non-fatal)
     latency_ms = int((time.perf_counter() - pipeline_start) * 1000)
+    # "deliver" ends here for the trace: the row is written now, and what follows (the summary) is not the reply's.
+    turn_trace.mark("deliver", t_section)
+    _steps = turn_trace.snapshot()
     if ai_msg_id:
-        _fire_and_forget(db.create_pipeline_run({
+        _run_row = {
             "message_id": ai_msg_id,
             "conversation_id": cid,
             "step_name": "orchestrator_v1",
@@ -2685,7 +2710,12 @@ async def _pipeline(
             "had_fallback": gen.model_used == "template" and intent not in (
                 Intent.GREETING, Intent.CLOSING, Intent.TALK_TO_AGENT
             ),
-        }))
+        }
+        if _steps is not None:
+            # Where the turn's time went, how many model calls it took and what the KB search saw (migration 063;
+            # a database without the column gets the row it always got: db.create_pipeline_run).
+            _run_row["steps"] = _steps
+        _fire_and_forget(db.create_pipeline_run(_run_row))
 
     # ── Auto-summarize every 5 messages (after latency measurement) ──
     # The chat's own message count (read when the turn started) and the messages this turn saved: len(history) is
