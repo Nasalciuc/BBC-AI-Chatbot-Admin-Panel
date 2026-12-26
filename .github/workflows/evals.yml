@@ -1,8 +1,16 @@
 # The evaluations. A test says the code does what it was written to do; an evaluation says how well the thing works
-# on what clients really send. Nothing here deploys, and the pull-request run needs no secret.
+# on what clients really send. Nothing here deploys, and the pull-request run needs no secret and calls no model.
 #
 # kb-search (bbc-chatbot-api/evals/kb): what clients ask, what the knowledge base holds, and what the search puts
 # between them, at production's setting and at every other threshold. The page is the run's summary.
+#
+# answers (bbc-chatbot-api/evals/skye, --suite answers): 40 of those real questions, each played as the first message
+# of a chat through the whole API, in this job's own Postgres, with the KB search answered here.
+#   - On every run, without a model: the replies are Skye's fallback templates. It says the pipeline, the search and
+#     the guards work on these questions (no error, no amount of money, no long dash, a trace on every turn).
+#   - With the model and a second model that reads each reply: only when the secret EVAL_ANTHROPIC_API_KEY exists,
+#     only when started by hand (Run workflow, on any branch) or on Monday's nightly run, never on a pull request.
+#     It costs money (about a dollar or two a run; --max-cost stops it at four), which is why it is not on every run.
 
 name: evals
 
@@ -10,9 +18,12 @@ on:
   pull_request:
     paths:
       - 'bbc-chatbot-api/evals/**'
-      - 'bbc-chatbot-api/app/db/qdrant.py'
-      - 'bbc-chatbot-api/app/pipeline/**'
-      - 'bbc-chatbot-api/app/ai/**'
+      # The answers job plays whole turns through the API: any of its code can break one, and so can the schema.
+      - 'bbc-chatbot-api/app/**'
+      - 'bbc-chatbot-api/config/**'
+      - 'bbc-chatbot-api/migrations/**'
+      - 'bbc-chatbot-api/ci/bootstrap_supabase.sql'
+      - 'bbc-chatbot-api/scripts/seed_faq.py'
       - 'bbc-chatbot-api/requirements.txt'
       - 'bbc-chatbot-api/constraints.txt'
       - '.github/workflows/evals.yml'
@@ -24,7 +35,9 @@ on:
 
 concurrency:
   group: evals-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push to a pull request replaces the run before it. A nightly or hand-started run is left to finish:
+  # stopping one halfway would have spent the model's money for no report.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -95,5 +108,102 @@ jobs:
         with:
           name: kb-eval
           path: bbc-chatbot-api/out/kb_eval_*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  answers:
+    name: answers
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-only-not-a-secret
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGPORT: '5432'
+      PGUSER: postgres
+      PGPASSWORD: ci-only-not-a-secret
+      FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.kb-eval-model
+      # PostgREST stands in front of the job's Postgres as it does at Supabase (evals/skye/run.py). The official
+      # release, pinned by version and by the checksum of its file: a file that is not this one is not run.
+      POSTGREST_VERSION: v16.5
+      POSTGREST_SHA256: 5099e7ada38f9f6846cd87c14c5f158b7c165f1e9959665ad412e61f4dceba95
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: |
+            bbc-chatbot-api/requirements.txt
+            bbc-chatbot-api/constraints.txt
+            bbc-chatbot-api/evals/kb/requirements.txt
+
+      - name: Install
+        working-directory: bbc-chatbot-api
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r evals/kb/requirements.txt -c constraints.txt
+
+      - name: PostgREST, the pinned release
+        run: |
+          file="postgrest-${POSTGREST_VERSION}-linux-static-x86-64.tar.xz"
+          curl --proto '=https' --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/$file" \
+            "https://github.com/PostgREST/postgrest/releases/download/${POSTGREST_VERSION}/$file"
+          echo "${POSTGREST_SHA256}  $RUNNER_TEMP/$file" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/postgrest"
+          tar -xJf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/postgrest"
+          "$RUNNER_TEMP/postgrest/postgrest" --version
+          echo "POSTGREST_BIN=$RUNNER_TEMP/postgrest/postgrest" >> "$GITHUB_ENV"
+
+      - name: The model file of the KB search, kept between runs
+        uses: actions/cache@v4
+        with:
+          path: .kb-eval-model
+          key: kb-eval-model-${{ hashFiles('bbc-chatbot-api/evals/kb/requirements.txt') }}
+
+      - name: Real questions through the whole pipeline, no model
+        working-directory: bbc-chatbot-api
+        # Exit 1: a turn failed a gate (an error, an amount of money or a long dash in a reply, a turn without its
+        # trace, a search that could not be asked). 2: the stack could not start.
+        run: python evals/skye/run.py --suite answers --kb local --label ci --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: The same questions with the model, and a second model reading the replies
+        # Never on a pull request: this step holds a key and spends money.
+        if: ${{ github.event_name != 'pull_request' }}
+        working-directory: bbc-chatbot-api
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.EVAL_ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            {
+              echo "EVAL_ANTHROPIC_API_KEY is not among the repository's secrets:"
+              echo "the model was not called, and nothing was spent."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$(date -u +%u)" != "1" ]; then
+            echo "The run with the model is weekly (Monday's nightly run) or started by hand: not today." \
+              >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python evals/skye/run.py --suite answers --kb local --model real --judge --max-cost 4 \
+            --label model --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: answers-eval
+          path: bbc-chatbot-api/out/skye_answers_*.json
           if-no-files-found: ignore
           retention-days: 30
