@@ -103,7 +103,8 @@ legătură.
 ## Ce nu măsoară
 
 - **Răspunsul lui Skye.** Aici se vede doar ce intrări ajung în fața modelului. Ce spune modelul cu ele se vede în
-  `evals/skye`.
+  `evals/skye`: suita de răspunsuri (`run.py --suite answers`) joacă 40 dintre întrebările de aici prin tot API-ul,
+  cu aceeași căutare, și citește replica.
 - **Mesajele care nu sunt întrebări.** Eșantionul `chat` are doar mesaje cu formă de întrebare; `prod_hit` arată
   restul doar acolo unde producția a livrat ceva.
 - **Dacă o intrare spune adevărul.** O intrare veche, găsită perfect, e tot veche. Pagina arată vârsta intrărilor,

@@ -682,6 +682,35 @@ class TestTheStandInForTheQdrantAddress:
         body = {**qdrant.query_body("refund", None, 64), "score_threshold": 0.99}
         assert self._stand_in().post("/x/points/query", json=body).json() == {"result": {"points": []}}
 
+    def test_a_point_a_script_wrote_says_so_as_it_does_in_productions_index(self, monkeypatch):
+        """The trace of a turn names each candidate's source (pipeline_runs.steps): the stand-in gives the payload
+        the real index gives, so a FAQ answer is told apart from a database entry in the suite too."""
+        faq = Entry(_id(9), "sales", "FAQ: Do you price match?", "Send us the quote you found.", origin="seed_faq")
+        stand_in = engine.LocalQdrant([BOOK, faq], WordsEmbedder())
+        points = stand_in.post("/x/points/query", json=qdrant.query_body("price match quote", None, 8)).json()
+        by_id = {p["id"]: p["payload"] for p in points["result"]["points"]}
+        assert by_id[faq.id]["source"] == "jivo_faq" and "source" not in by_id[BOOK.id]
+        # The word is the script's own, not one made up here.
+        assert '"source": "jivo_faq"' in dataset.SEED_FAQ.read_text(encoding="utf-8")
+        assert set(engine.PAYLOAD_SOURCE) <= set(dataset.ORIGINS) and "kb" not in engine.PAYLOAD_SOURCE
+
+        monkeypatch.setattr(qdrant, "_get_client", lambda: stand_in)
+        monkeypatch.setattr(qdrant, "SCORE_THRESHOLD", 0.0)
+        before = dict(qdrant.QDRANT_HEALTH)
+        token = qdrant.turn_trace.begin()
+        try:
+            qdrant._search_sync("price match quote", tunnel="sales", limit=3)
+            top = qdrant.turn_trace.snapshot()["kb"]["top"]
+        finally:
+            qdrant.turn_trace.end(token)
+            qdrant.QDRANT_HEALTH.clear()
+            qdrant.QDRANT_HEALTH.update(before)
+        assert {c["id"]: c.get("source") for c in top} == {faq.id: "jivo_faq", BOOK.id: None}
+
+    def test_an_entry_is_found_again_by_the_id_the_search_returned(self):
+        stand_in = self._stand_in()
+        assert stand_in.entry(BOOK.id) is BOOK and stand_in.entry("no-such-id") is None
+
     def test_any_other_request_is_answered_with_nothing(self):
         stand_in = self._stand_in()
         for answer in (stand_in.post("/collections/kb/index", json={"field_name": "tunnel"}),
