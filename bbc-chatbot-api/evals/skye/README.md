@@ -34,7 +34,8 @@ ANTHROPIC_API_KEY=<cheie de test> ... python evals/skye/run.py --model real --ru
 Opțiuni:
 - `--only 4126` rulează doar scenariile al căror ID conține textul dat.
 - Raportul ajunge în `out/skye_suite_<label>.json` (ignorat de git).
-- Codul de ieșire e 1 când un pas pică sau blochează, 2 când stiva nu pornește.
+- Codul de ieșire e 1 când un pas pică sau blochează, 2 când stiva nu pornește (lipsește `psql` sau PostgREST), un
+  fișier al rulării e greșit sau raportul nu se poate scrie.
 - `--suite answers` rulează suita de răspunsuri, descrisă mai jos.
 
 Pentru comparație se rulează aceeași suită pe `master` și pe ramura nouă, cu etichete diferite.
@@ -149,7 +150,9 @@ insistă pe un preț. Contorul numără tăieri, nu propoziții: o replică trim
 **Replica trimisă pe stream.** Când modelul scrie replica, ea pleacă pe stream, iar `/api/chat` răspunde cu
 `message` gol și `streaming: true`. Suita citește atunci mesajul AI salvat în tura aceea, adică textul pe care îl
 vede până la urmă clientul. Dacă nu-l găsește, pasul blochează (`reply_read`): altfel toate regulile ar trece pe un
-text gol. `reply_present` pică orice tură care răspunde fără text.
+text gol. `reply_present` pică orice tură care răspunde fără text, în orice suită și fără să fie cerută: un pas care
+verifică doar ce NU spune replica ar trece pe o replică goală. O tură care trebuie să tacă spune
+`"reply_present": false`.
 
 Grupurile din `answers.json` adaugă reguli măsurate: la o întrebare (`answer`) replica nu cere contactul; la „ești AI?”
 (`identity`) spune AI; la un preț cerut direct (`price`) pomenește consultantul, iar contactul poate fi cerut.

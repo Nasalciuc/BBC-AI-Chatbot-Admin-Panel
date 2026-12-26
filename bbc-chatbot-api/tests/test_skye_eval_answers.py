@@ -766,6 +766,99 @@ class TestTheRunner:
         (step,) = asyncio.run(run.play(Client(), scenario))["steps"]
         assert step["reply"] == "Hello." and step["verdict"] == "pass" and reads == ["cid-10"]   # once, before
 
+    def test_an_empty_reply_fails_a_step_that_never_asked_whether_there_was_one(self, monkeypatch):
+        """The scenarios of the older suite ask only what the reply must not say: on an empty reply every such
+        check passes. The runner asks for a reply in every step, in every suite (CodeRabbit #343)."""
+        run = _runner()
+
+        class Client:
+            async def post(self, path, json=None, headers=None):
+                if path == "/api/chat/init":
+                    return SimpleNamespace(status_code=200, raise_for_status=lambda: None,
+                                           json=lambda: {"conversation_id": "cid-11"})
+                return SimpleNamespace(status_code=200, json=lambda: {"message": "  ", "type": "ai"})
+
+        monkeypatch.setattr(run, "_lead_of", lambda _cid: {})
+        monkeypatch.setattr(run, "_phone_known", lambda _cid: False)
+
+        def played(expect):
+            scenario = {"id": "4217", "steps": [{"say": "why so high?", "settle_s": 0, "expect": expect}]}
+            (step,) = asyncio.run(run.play(Client(), scenario))["steps"]
+            return step
+
+        step = played({"no_saving_claim": True, "no_contact_ask": True})
+        assert step["verdict"] == "fail"
+        assert [(c["check"], c["passed"]) for c in step["checks"]] == [
+            ("reply_present", False), ("no_contact_ask", True), ("no_saving_claim", True)]
+        # Asked for by the step itself: said once.
+        step = played({"reply_present": True, "no_saving_claim": True})
+        assert [c["check"] for c in step["checks"]].count("reply_present") == 1 and step["verdict"] == "fail"
+        # A turn that is meant to stay silent says so.
+        step = played({"reply_present": False, "no_saving_claim": True})
+        assert step["verdict"] == "pass" and [c["check"] for c in step["checks"]] == ["no_saving_claim"]
+
+    @pytest.mark.parametrize("error, says", [
+        (FileNotFoundError("psql"), "The stack could not start: FileNotFoundError: psql"),
+        (RuntimeError("PostgREST did not start"), "The stack could not start: PostgREST did not start"),
+    ])
+    def test_a_stack_whose_tools_are_missing_is_exit_2_never_the_1_of_a_failed_turn(
+            self, monkeypatch, capsys, error, says):
+        """Exit 1 means a step failed. psql not installed is an OSError, which the runner let through as a
+        traceback: the same exit code, another meaning."""
+        run = _runner()
+
+        def broken():
+            raise error
+
+        monkeypatch.setenv("POSTGREST_BIN", "/bin/true")
+        monkeypatch.setattr(sys, "argv", ["run.py", "--suite", "answers"])
+        monkeypatch.setattr(run, "build_database", broken)
+        assert run.main() == 2
+        assert says in capsys.readouterr().out
+
+    def _stubbed_main(self, monkeypatch, tmp_path, results, argv=()):
+        """main() with the stack stood in for: no database, no server, no chat. What is left is what main itself
+        does with a finished run: the files it writes and the exit code."""
+        run = _runner()
+
+        async def played(scenarios, runs, options):
+            return results() if callable(results) else results
+
+        monkeypatch.setattr(run.os, "environ", dict(os.environ, POSTGREST_BIN="/bin/true"))   # main sets the API's
+        monkeypatch.setattr(sys, "argv", ["run.py", *argv])
+        monkeypatch.setattr(run, "build_database", lambda: None)
+        monkeypatch.setattr(run, "start_postgrest", lambda binary, tmp: (None, 0))
+        monkeypatch.setattr(run, "_serve", lambda handler: (None, 0))
+        monkeypatch.setattr(run, "install_outbound_guard", lambda allowed: [])
+        monkeypatch.setattr(run, "point_crm_at", lambda fake: None)
+        monkeypatch.setattr(run, "_load", lambda only: [{"id": "4217", "steps": []}])
+        monkeypatch.setattr(run, "_run_all", played)
+        monkeypatch.setattr(run, "OUT", tmp_path / "out")
+        return run
+
+    def test_a_report_that_cannot_be_written_is_exit_2_with_the_results_already_printed(
+            self, monkeypatch, capsys, tmp_path):
+        passed = [{"id": "4217", "source": "", "run": 1, "verdict": "pass", "steps": []}]
+        run = self._stubbed_main(monkeypatch, tmp_path, passed)
+        assert run.main() == 0 and (tmp_path / "out" / "skye_suite_local.json").exists()
+        capsys.readouterr()
+        in_the_way = tmp_path / "a-file"
+        in_the_way.write_text("x", encoding="utf-8")
+        monkeypatch.setattr(run, "OUT", in_the_way / "out")
+        assert run.main() == 2
+        said = capsys.readouterr().out
+        assert "4217" in said and "could not be written (NotADirectoryError" in said
+
+    def test_an_error_out_of_a_turn_is_not_passed_off_as_the_runs_surroundings(self, monkeypatch, tmp_path):
+        """What the exit-2 handling must not swallow: an OSError that comes out of the API while a chat is
+        played is a finding, and keeps its traceback."""
+        def raised():
+            raise ConnectionResetError("out of the API under test")
+
+        run = self._stubbed_main(monkeypatch, tmp_path, raised)
+        with pytest.raises(ConnectionResetError):
+            run.main()
+
     def test_a_chat_is_read_against_what_its_own_site_says_of_itself(self, monkeypatch):
         """A scenario on BCT judged with BBC's facts would be told that Premium Economy is quoted on request
         (CodeRabbit #343): the prompt is the one of the scenario's site."""

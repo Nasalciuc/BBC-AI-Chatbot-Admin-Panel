@@ -28,7 +28,8 @@ Usage (from bbc-chatbot-api/):
       python evals/skye/run.py [--model none|real] [--runs 3] [--only 4126] [--label master]
       python evals/skye/run.py --suite answers --kb local [--model real --judge --max-cost 4] [--summary FILE]
 Writes out/skye_suite_<label>.json (gitignored) and prints a table; exits 1 when a step fails or blocks (a known gap
-and a measured rule do not count), 2 when the stack cannot start.
+and a measured rule do not count), 2 when the stack cannot start, a file of the run is wrong or the report cannot
+be written.
 """
 
 from __future__ import annotations
@@ -467,6 +468,11 @@ async def play(client, scenario: dict, options: Optional[Options] = None) -> dic
         elif streamed and not reply:
             outcomes.insert(0, Outcome("reply_read", False, "the reply was streamed and its stored text could not "
                                        "be read: the checks on the reply looked at nothing", blocking=True))
+        elif (not reply.strip() and expect.get("reply_present") is not False
+              and not any(o.check == "reply_present" for o in outcomes)):
+            # Asked for or not, in every suite: a step whose checks are all of the "the reply does not say X"
+            # kind passes on an empty reply. A turn that is meant to stay silent says "reply_present": false.
+            outcomes.insert(0, Outcome("reply_present", False, "the turn answered with no text"))
         if options.model == "real" and step.get("measure_model"):
             # A reply a template wrote (the model failed, or the turn never asked it) says nothing of the model:
             # counted beside the rules the model is measured on, so a run of fallbacks cannot pass for a result.
@@ -622,8 +628,13 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="skye-eval-"))
     postgrest = None
     try:
-        build_database()
-        postgrest, pg_port = start_postgrest(binary, tmp)
+        try:
+            build_database()
+            postgrest, pg_port = start_postgrest(binary, tmp)
+        except OSError as e:
+            # psql or the PostgREST binary is not there to run: the stack that cannot start, said the same way
+            # and with the same exit code (2), not a traceback whose exit code reads as "a turn failed".
+            raise RuntimeError(f"{type(e).__name__}: {e}") from e
         _Proxy.upstream = pg_port
         proxy, proxy_port = _serve(_Proxy)
         crm_server, crm_port = _serve(FakeCRM)
@@ -680,11 +691,11 @@ def main() -> int:
         results = asyncio.run(_run_all(scenarios, args.runs, options))
         _print(results, refused)
 
-        OUT.mkdir(exist_ok=True)
         report = {"label": args.label, "suite": args.suite, "model": args.model, "kb": args.kb, "judge": args.judge,
                   "runs": args.runs, "at": datetime.now(timezone.utc).isoformat(),
                   "refused_hosts": sorted(set(refused)), "results": results}
         broken: list[str] = []
+        page = None
         if args.suite == "answers":
             summary = answers.summarize(
                 results, label=args.label, model=args.model, kb=args.kb, judge=args.judge,
@@ -693,13 +704,22 @@ def main() -> int:
             report["summary"] = summary
             page = answers.render(summary)
             print("\n" + page)
-            if args.summary:
-                with open(args.summary, "a", encoding="utf-8") as f:
-                    f.write(page + "\n")
             # A run that measured nothing is broken, not green (the page says so too).
             broken = answers.broken_run(summary)
         path = OUT / f"skye_{'answers' if args.suite == 'answers' else 'suite'}_{args.label}.json"
-        path.write_text(json.dumps(report, indent=2, default=str))
+        try:
+            OUT.mkdir(exist_ok=True)
+            if page is not None and args.summary:
+                with open(args.summary, "a", encoding="utf-8") as f:
+                    f.write(page + "\n")
+            path.write_text(json.dumps(report, indent=2, default=str))
+        except OSError as e:
+            # The results are printed above; it is the files that could not be kept. The run's surroundings:
+            # exit 2, never the 1 that means a turn failed.
+            print(f"The report or the summary could not be written ({type(e).__name__}: {e}).")
+            if args.model == "real":
+                print(f"Model calls cost ${spent():.4f}.")
+            return 2
         print(f"\nReport: {path}")
         if args.model == "real":
             print(f"Model calls cost ${spent():.4f}.")
