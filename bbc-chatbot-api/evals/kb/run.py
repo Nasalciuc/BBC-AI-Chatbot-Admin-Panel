@@ -105,6 +105,8 @@ def build(snapshot: dataset.Snapshot, questions: list[dataset.Question], thresho
         evaluated["outcomes"] = [asdict(o) for o in evaluated["outcomes"]]
         result[name] = evaluated
     result["sweep"] = metrics.sweep(questions, rankings, snapshot, thresholds, production.limit)
+    result["on_the_threshold"] = metrics.on_the_threshold(questions, rankings, snapshot, production.threshold,
+                                                          production.limit)
     result["scores"] = _score_table(rankings)
     return result
 
@@ -174,7 +176,11 @@ def main(argv=None) -> int:
         # lines, whoever writes it.
         current = result["numbers"] = report.baseline_of(result)
         if args.baseline and Path(args.baseline).exists():
-            lines, worse = report.compare(json.loads(Path(args.baseline).read_text(encoding="utf-8")), current)
+            lines, worse = report.compare(json.loads(Path(args.baseline).read_text(encoding="utf-8")), current,
+                                          slack=result["on_the_threshold"])
+            if result["on_the_threshold"]:
+                lines.append(f"{result['on_the_threshold']} score(s) sit within 0.002 of the threshold: a difference "
+                             "of that many deliveries is not counted as worse")
             result["baseline"] = {"file": args.baseline, "lines": lines, "worse": worse}
             code = 1 if worse else 0
         elif args.baseline:

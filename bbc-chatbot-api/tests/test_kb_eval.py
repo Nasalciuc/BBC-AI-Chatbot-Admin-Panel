@@ -682,6 +682,35 @@ class TestTheStandInForTheQdrantAddress:
         body = {**qdrant.query_body("refund", None, 64), "score_threshold": 0.99}
         assert self._stand_in().post("/x/points/query", json=body).json() == {"result": {"points": []}}
 
+    def test_a_point_a_script_wrote_says_so_as_it_does_in_productions_index(self, monkeypatch):
+        """The trace of a turn names each candidate's source (pipeline_runs.steps): the stand-in gives the payload
+        the real index gives, so a FAQ answer is told apart from a database entry in the suite too."""
+        faq = Entry(_id(9), "sales", "FAQ: Do you price match?", "Send us the quote you found.", origin="seed_faq")
+        stand_in = engine.LocalQdrant([BOOK, faq], WordsEmbedder())
+        points = stand_in.post("/x/points/query", json=qdrant.query_body("price match quote", None, 8)).json()
+        by_id = {p["id"]: p["payload"] for p in points["result"]["points"]}
+        assert by_id[faq.id]["source"] == "jivo_faq" and "source" not in by_id[BOOK.id]
+        # The word is the script's own, not one made up here.
+        assert '"source": "jivo_faq"' in dataset.SEED_FAQ.read_text(encoding="utf-8")
+        assert set(engine.PAYLOAD_SOURCE) <= set(dataset.ORIGINS) and "kb" not in engine.PAYLOAD_SOURCE
+
+        monkeypatch.setattr(qdrant, "_get_client", lambda: stand_in)
+        monkeypatch.setattr(qdrant, "SCORE_THRESHOLD", 0.0)
+        before = dict(qdrant.QDRANT_HEALTH)
+        token = qdrant.turn_trace.begin()
+        try:
+            qdrant._search_sync("price match quote", tunnel="sales", limit=3)
+            top = qdrant.turn_trace.snapshot()["kb"]["top"]
+        finally:
+            qdrant.turn_trace.end(token)
+            qdrant.QDRANT_HEALTH.clear()
+            qdrant.QDRANT_HEALTH.update(before)
+        assert {c["id"]: c.get("source") for c in top} == {faq.id: "jivo_faq", BOOK.id: None}
+
+    def test_an_entry_is_found_again_by_the_id_the_search_returned(self):
+        stand_in = self._stand_in()
+        assert stand_in.entry(BOOK.id) is BOOK and stand_in.entry("no-such-id") is None
+
     def test_any_other_request_is_answered_with_nothing(self):
         stand_in = self._stand_in()
         for answer in (stand_in.post("/collections/kb/index", json={"field_name": "tunnel"}),
@@ -795,6 +824,25 @@ class TestTheBaseline:
         base = report.baseline_of(self._report(5, 2))
         lines, worse = report.compare(base, report.baseline_of(self._report(6, 1)))
         assert len(lines) == 12 and worse == []
+
+    def test_a_difference_no_larger_than_the_scores_on_the_threshold_is_not_worse(self):
+        """A score of 0.5999 on one processor can be 0.6001 on another: that many deliveries may move."""
+        base = report.baseline_of(self._report(5, 2))
+        lines, worse = report.compare(base, report.baseline_of(self._report(4, 3)), slack=1)
+        assert len(lines) == 12 and worse == []
+        lines, worse = report.compare(base, report.baseline_of(self._report(3, 4)), slack=1)
+        assert len(worse) == 12
+
+    def test_scores_on_the_threshold_are_counted_once_a_candidate(self):
+        questions = [_q("c1", "what are the fares"), _q("c2", "refund", tunnel="support")]
+        rankings = {"c1": _ranking(pricing=0.5995, book=0.6015, london=0.61, refund=0.6, bags=0.1),
+                    "c2": _ranking(refund=0.599, bags=0.3, pricing=0.9, book=0.9, london=0.9)}
+        # c1, its own tunnel: book and pricing (london is clear of the threshold). c1, every entry: book again
+        # (counted once) and refund, which takes pricing's place among the best three. c2: refund in its own
+        # tunnel; with every entry searched three others are ahead of it, so it cannot reach a reply.
+        assert metrics.on_the_threshold(questions, rankings, SNAP, 0.6) == 4
+        assert metrics.on_the_threshold(questions, rankings, SNAP, 0.6, margin=0.0001) == 1      # refund, at 0.6
+        assert metrics.on_the_threshold(questions, rankings, SNAP, 0.8) == 0
 
     def test_another_engine_or_another_threshold_is_said(self):
         base = report.baseline_of(self._report(5, 2))

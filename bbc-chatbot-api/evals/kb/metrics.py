@@ -123,6 +123,22 @@ def sweep(questions: list[Question], rankings: dict[str, list[tuple[str, float]]
     return rows
 
 
+def on_the_threshold(questions: list[Question], rankings: dict[str, list[tuple[str, float]]], snapshot: Snapshot,
+                     threshold: float, limit: int = PRODUCTION_LIMIT, margin: float = 0.002) -> int:
+    """How many candidates that can reach a reply score within `margin` of the threshold, in either search (the
+    chat's tunnel, every entry). Such a score can fall on the other side on another machine (the model's arithmetic
+    differs in the last digits from one processor to the next), so a later run may differ from the baseline by this
+    many deliveries without anything having changed."""
+    by_id = snapshot.by_id()
+    close = set()
+    for q in questions:
+        for filter_tunnel in (True, False):
+            pool = [(i, score) for i, score in rankings[q.id]
+                    if i in by_id and (not filter_tunnel or by_id[i].tunnel == q.tunnel)][:limit]
+            close.update((q.id, i) for i, score in pool if abs(score - threshold) <= margin)
+    return len(close)
+
+
 def noisy_entries(outcomes: list[Outcome]) -> list[dict]:
     """Entries delivered to questions they do not answer, most often first."""
     times = Counter(d["title"] for o in outcomes for d in o.delivered if d["role"] == "wrong")

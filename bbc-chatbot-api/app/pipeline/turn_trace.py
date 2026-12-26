@@ -8,7 +8,10 @@ turn's pipeline_runs row (`steps`, migration 063).
 
 It lives in a context variable, so the pipeline's steps, the AI ledger and the KB search each add their part without
 an object being handed through the pipeline: a task or a thread started during the turn carries the same trace.
-Nothing a client wrote goes in: step names, milliseconds, the ids of KB entries and their scores.
+Nothing a client wrote goes in: step names, milliseconds, and for each KB candidate its id, its score, its title and
+where it came from. The title and the source are there because the index holds more than the database's entries
+(FAQ answers and pages of the site that scripts wrote straight into it, 26 Dec 2026): an id alone does not say what
+the model was handed, and those have no row to look the id up in.
 
 Every function here is a no-op outside a turn (a job, a test that calls one step), and none raises: a trace is a
 measurement, never a reason for a reply to fail.
@@ -30,6 +33,8 @@ KB_STATES = ("ok", "failed", "off", "not_worth", "skipped_intent")
 TOP_MAX = 5            # candidates kept per search
 _STEPS_MAX = 16        # distinct step names kept (a bound, not a list: a new step needs no change here)
 _STEP_NAME_MAX = 24
+_TITLE_MAX = 80        # a candidate's title, cut
+_SOURCE_MAX = 24       # a candidate's source ("website_crawl", "jivo_faq"; the database's entries have none)
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
@@ -79,14 +84,26 @@ class TurnTrace:
         with self._lock:
             self._kb = kb
 
-    def set_kb_search(self, threshold: float, candidates: Iterable[tuple[Any, Any]],
-                      took_ms: Optional[float] = None) -> None:
+    def set_kb_search(self, threshold: float, candidates: Iterable[Any], took_ms: Optional[float] = None) -> None:
+        """`candidates`: best first, each an (id, score) pair or a dict with id and score and, when the index gave
+        them, title and source."""
         top = []
-        for entry_id, score in candidates:
+        for candidate in candidates:
             try:
-                top.append({"id": str(entry_id)[:64], "score": round(float(score), 4)})
-            except (TypeError, ValueError):  # noqa: silent — a score that is not a number is left out, never raised
+                if isinstance(candidate, dict):
+                    entry_id, score = candidate.get("id"), candidate.get("score")
+                    title, source = candidate.get("title"), candidate.get("source")
+                else:
+                    entry_id, score = candidate[0], candidate[1]
+                    title = source = None
+                row = {"id": str(entry_id)[:64], "score": round(float(score), 4)}
+            except (TypeError, ValueError, IndexError, KeyError):  # noqa: silent — an unreadable candidate is left out
                 continue
+            if title:
+                row["title"] = str(title)[:_TITLE_MAX]
+            if source:
+                row["source"] = str(source)[:_SOURCE_MAX]
+            top.append(row)
             if len(top) >= TOP_MAX:
                 break
         kb: dict[str, Any] = {"state": "ok", "threshold": float(threshold), "top": top,
@@ -162,9 +179,10 @@ def kb_state(state: str, took_ms: Optional[float] = None) -> None:
         trace.set_kb_state(state, took_ms)
 
 
-def kb_searched(threshold: float, candidates: Iterable[tuple[Any, Any]], took_ms: Optional[float] = None) -> None:
-    """The search ran: its best candidates with their scores, those under the threshold too, and how long the
-    search itself took (the pipeline's "kb_search" step is only the wait left after the steps it ran beside)."""
+def kb_searched(threshold: float, candidates: Iterable[Any], took_ms: Optional[float] = None) -> None:
+    """The search ran: its best candidates with their scores (and titles and sources, when given), those under the
+    threshold too, and how long the search itself took (the pipeline's "kb_search" step is only the wait left
+    after the steps it ran beside)."""
     trace = _current.get()
     if trace is not None:
         trace.set_kb_search(threshold, candidates, took_ms)

@@ -24,6 +24,9 @@ from evals.kb.dataset import Entry
 
 MODEL = qdrant._EMBEDDING_MODEL
 Ranking = list[tuple[str, float]]            # (entry id, similarity), best first
+# What a point's payload says of where it came from, by the entry's origin (dataset.ORIGINS). The database's
+# entries carry no source (app.db.qdrant._upsert_sync); scripts/seed_faq.py writes "jivo_faq".
+PAYLOAD_SOURCE = {"seed_faq": "jivo_faq"}
 
 
 class EngineUnavailable(RuntimeError):
@@ -125,6 +128,7 @@ class LocalQdrant:
 
     def __init__(self, entries: Sequence[Entry], embedder: Embedder) -> None:
         self._entries = list(entries)
+        self._by_id = {e.id: e for e in self._entries}
         self._embedder = embedder
         self._vectors = entry_vectors(self._entries, embedder)
         self.searches = 0
@@ -141,14 +145,23 @@ class LocalQdrant:
         ranked = _ranked([(e.id, _dot(query, v)) for e, v in zip(self._entries, self._vectors)
                           if tunnel is None or e.tunnel == tunnel])
         floor = body.get("score_threshold")
-        by_id = {e.id: e for e in self._entries}
-        points = [{"id": entry_id, "score": score,
-                   "payload": {"title": by_id[entry_id].title, "content": by_id[entry_id].content,
-                               "tunnel": by_id[entry_id].tunnel, "category_id": None}}
+        points = [{"id": entry_id, "score": score, "payload": self._payload(self._by_id[entry_id])}
                   for entry_id, score in ranked[:int(body.get("limit", 10))]
                   if floor is None or score >= floor]
         self.searches += 1
         return _Answer({"result": {"points": points}})
+
+    @staticmethod
+    def _payload(entry: Entry) -> dict:
+        """The payload production's index holds for this entry: a point a script wrote says so, as it does there."""
+        payload = {"title": entry.title, "content": entry.content, "tunnel": entry.tunnel, "category_id": None}
+        if entry.origin in PAYLOAD_SOURCE:
+            payload["source"] = PAYLOAD_SOURCE[entry.origin]
+        return payload
+
+    def entry(self, entry_id: str) -> Optional[Entry]:
+        """The entry behind an id the search returned (the answers suite shows a judge what the model was shown)."""
+        return self._by_id.get(str(entry_id))
 
     def put(self, *_args, **_kwargs) -> _Answer:
         return _Answer({"result": {}})
