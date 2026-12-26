@@ -342,6 +342,27 @@ async def _run_after(conversation_id: str, known: int) -> Optional[dict]:
         await asyncio.sleep(0.2)
 
 
+def _ai_messages(conversation_id: str) -> list[dict]:
+    return db_rows(f"SELECT id, content FROM messages WHERE conversation_id = '{conversation_id}' AND role = 'ai' "
+                   "ORDER BY created_at")
+
+
+async def _stored_reply(conversation_id: str, seen: set) -> str:
+    """What the AI stored in this turn, the rows not `seen` before it: the text the client ends up reading.
+
+    A reply the model streams travels on the stream, and the HTTP answer's `message` is empty (`streaming` is
+    true). The stream's end replaces the chunks with the stored row (app.pipeline.orchestrator), so the row is the
+    reply. Waited for like the run row; "" when none came."""
+    end = time.monotonic() + _RUN_WAIT_S
+    while True:
+        new = [row for row in _ai_messages(conversation_id) if row.get("id") not in seen]
+        if new:
+            return "\n".join(str(row.get("content") or "") for row in new).strip()
+        if time.monotonic() >= end:
+            return ""
+        await asyncio.sleep(0.2)
+
+
 def _kb_lines(run: Optional[dict], kb) -> list[str]:
     """The KNOWLEDGE BASE lines the model read in this turn, for the judge: the entries the search delivered, each
     as the prompt shows it."""
@@ -411,6 +432,7 @@ async def play(client, scenario: dict, options: Optional[Options] = None) -> dic
         wants_run = bool(expect.get("trace_kept") or expect.get("kb_available") or options.judge_systems)
         runs_before = len(_runs_of(cid)) if wants_run else 0
         dropped_before = _prices_removed()
+        ai_before = {row.get("id") for row in _ai_messages(cid)}
         body = {"message": step["say"], "conversation_id": cid, "visitor_id": visitor_id,
                 "tunnel": init["tunnel"], "metadata": init.get("metadata") or {}}
         if step.get("button"):
@@ -420,6 +442,11 @@ async def play(client, scenario: dict, options: Optional[Options] = None) -> dic
         answer = resp.json() if resp.status_code == 200 else {}
         reply = answer.get("message", "") if resp.status_code == 200 else f"(HTTP {resp.status_code})"
         await asyncio.sleep(float(step.get("settle_s", 0.3)))     # the turn's background writes
+        streamed = resp.status_code == 200 and bool(answer.get("streaming"))
+        if streamed:
+            # The model's reply went out on the stream and `message` is empty: checked as it stands, every rule
+            # would pass on nothing (CodeRabbit #343). The stored row is what the client ends up reading.
+            reply = await _stored_reply(cid, ai_before)
         run = await _run_after(cid, runs_before) if wants_run and resp.status_code == 200 else None
         lead = _lead_of(cid)
         sent = FakeCRM.received[baseline:]
@@ -437,6 +464,9 @@ async def play(client, scenario: dict, options: Optional[Options] = None) -> dic
         if resp.status_code != 200:
             # A turn the API failed is a failed step, whatever the lead and the CRM still show.
             outcomes.insert(0, Outcome("http_200", False, f"/api/chat answered HTTP {resp.status_code}", blocking=True))
+        elif streamed and not reply:
+            outcomes.insert(0, Outcome("reply_read", False, "the reply was streamed and its stored text could not "
+                                       "be read: the checks on the reply looked at nothing", blocking=True))
         if options.model == "real" and step.get("measure_model"):
             # A reply a template wrote (the model failed, or the turn never asked it) says nothing of the model:
             # counted beside the rules the model is measured on, so a run of fallbacks cannot pass for a result.

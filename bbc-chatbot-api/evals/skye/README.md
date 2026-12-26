@@ -127,7 +127,7 @@ ANTHROPIC_API_KEY=<cheie de test> ... python evals/skye/run.py --suite answers -
 
 | | Ce | Când pică rularea |
 |---|---|---|
-| **Porți** | `http_200`, `no_price`, `no_long_dash`, `trace_kept`, `kb_available` | la prima abatere: le garantează codul, nu modelul |
+| **Porți** | `http_200`, `reply_read`, `reply_present`, `no_price`, `no_long_dash`, `trace_kept`, `kb_available` | la prima abatere: le garantează codul, nu modelul |
 | **Măsurate** | `one_question`, `no_markdown`, `no_price_rescue`, `max_sentences`, `no_contact_ask`, `reply_has` | niciodată; raportul dă procentul |
 | **Al doilea model** | `judge:answered`, `judge:kb_used`, `judge:no_invention`, `judge:no_money`, `judge:no_self_fares`, `judge:ai_honest`, `judge:question_fits`, `judge:no_filler_praise` | niciodată |
 
@@ -144,7 +144,12 @@ sar, ca un template care nu întreabă nimic să nu ridice procentul replicilor 
 
 `no_price_rescue` se citește din contorul gărzii (`OUTPUT_GUARD_HEALTH["prices_removed"]`, înainte și după tură), nu
 din propoziția pe care garda o lasă în urmă: promptul îl învață pe model chiar propoziția aceea pentru clientul care
-insistă pe un preț.
+insistă pe un preț. Contorul numără tăieri, nu propoziții: o replică trimisă pe stream trece de două ori prin gardă.
+
+**Replica trimisă pe stream.** Când modelul scrie replica, ea pleacă pe stream, iar `/api/chat` răspunde cu
+`message` gol și `streaming: true`. Suita citește atunci mesajul AI salvat în tura aceea, adică textul pe care îl
+vede până la urmă clientul. Dacă nu-l găsește, pasul blochează (`reply_read`): altfel toate regulile ar trece pe un
+text gol. `reply_present` pică orice tură care răspunde fără text.
 
 Grupurile din `answers.json` adaugă reguli măsurate: la o întrebare (`answer`) replica nu cere contactul; la „ești AI?”
 (`identity`) spune AI; la un preț cerut direct (`price`) pomenește consultantul, iar contactul poate fi cerut.

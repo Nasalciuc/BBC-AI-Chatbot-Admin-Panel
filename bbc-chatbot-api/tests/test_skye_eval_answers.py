@@ -103,6 +103,13 @@ class TestTheRepositorysFile:
         assert all(s["init"] == {"metadata": {"site": "bbc"}} for s in made)
 
 
+def test_an_answers_file_that_is_not_an_object_is_said_in_words(tmp_path):
+    path = tmp_path / "answers.json"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="answers.json: not a JSON object"):
+        answers.load(path)
+
+
 class TestWhatIsWrongWithAFile:
     def _doc(self, **changes):
         return {**json.loads(json.dumps(DOC)), **changes}
@@ -466,6 +473,12 @@ def the_apps_overrides_put_back():
 
 
 class TestTheRunner:
+    @pytest.fixture(autouse=True)
+    def no_database(self, monkeypatch):
+        """play() reads the chat's AI messages before each turn (and after a streamed one): none here, unless a
+        test says otherwise."""
+        monkeypatch.setattr(_runner(), "_ai_messages", lambda _cid: [])
+
     def test_the_judge_is_shown_the_entries_the_search_delivered_as_the_model_read_them(self):
         run = _runner()
         entry = SimpleNamespace(title="Earning Miles", content="You earn miles. Upgrades from $250.")
@@ -662,7 +675,7 @@ class TestTheRunner:
         scenario = {"id": "x", "steps": [{"say": "how much", "settle_s": 0, "expect": {"no_price_rescue": True}}]}
         (step,) = asyncio.run(run.play(Client(), scenario))["steps"]
         (check,) = step["checks"]
-        assert not check["passed"] and "dropped 2 sentence(s)" in check["detail"]
+        assert not check["passed"] and "(2 removal(s) counted)" in check["detail"]
 
     def test_the_runner_reads_the_count_the_guard_keeps(self):
         run = _runner()
@@ -674,6 +687,84 @@ class TestTheRunner:
             assert run._prices_removed() == before + 1
         finally:
             output_guard.OUTPUT_GUARD_HEALTH["prices_removed"] = before
+
+    def test_a_streamed_reply_is_read_from_the_stored_message_not_from_the_empty_http_answer(self, monkeypatch):
+        """The model's reply goes out on the stream: /api/chat answers message="" with streaming=true. Checked as
+        it stands, every rule passes on nothing and the judge is never asked (CodeRabbit #343). What the client
+        ends up reading is the stored row."""
+        run = _runner()
+        stored = [{"id": "m-greeting", "content": "Hi, I'm Skye."}]          # there before the turn
+        asked = []
+
+        class Client:
+            async def post(self, path, json=None, headers=None):
+                if path == "/api/chat/init":
+                    return SimpleNamespace(status_code=200, raise_for_status=lambda: None,
+                                           json=lambda: {"conversation_id": "cid-8"})
+                stored.append({"id": "m-reply", "content": "It is about $900. Where to? And when?"})
+                return SimpleNamespace(status_code=200,
+                                       json=lambda: {"message": "", "streaming": True, "type": "ai"})
+
+        def reader(question, reply, entries, *, system):
+            asked.append(reply)
+            return judge.Judgement()
+
+        monkeypatch.setattr(run, "_ai_messages", lambda _cid: list(stored))
+        monkeypatch.setattr(run, "_runs_of", lambda _cid: [_run_row()])
+        monkeypatch.setattr(run, "_lead_of", lambda _cid: {})
+        monkeypatch.setattr(run, "_phone_known", lambda _cid: False)
+        monkeypatch.setattr(run, "_RUN_WAIT_S", 0.0)
+        monkeypatch.setattr(run.second_model, "judge", reader)
+        scenario = answers.scenarios({**DOC, "expect": {"reply_present": True, "no_price": True}}, QUESTIONS,
+                                     model="real", kb="none", only="c1")[0]
+        scenario["steps"][0]["settle_s"] = 0
+        options = run.Options(model="real", judge_systems={"bbc": "RULES"})
+        (step,) = asyncio.run(run.play(Client(), scenario, options))["steps"]
+        by = {c["check"]: c for c in step["checks"]}
+        assert step["reply"] == "It is about $900. Where to? And when?"      # the turn's own row, not the greeting
+        assert by["reply_present"]["passed"]
+        assert not by["no_price"]["passed"] and step["verdict"] == "fail"    # the gate saw the stored text
+        assert not by["one_question"]["passed"] and by["one_question"]["advisory"]
+        assert asked == ["It is about $900. Where to? And when?"]             # and so did the second model
+
+    def test_a_streamed_reply_whose_stored_text_cannot_be_found_blocks_the_step(self, monkeypatch):
+        run = _runner()
+
+        class Client:
+            async def post(self, path, json=None, headers=None):
+                if path == "/api/chat/init":
+                    return SimpleNamespace(status_code=200, raise_for_status=lambda: None,
+                                           json=lambda: {"conversation_id": "cid-9"})
+                return SimpleNamespace(status_code=200,
+                                       json=lambda: {"message": "", "streaming": True, "type": "ai"})
+
+        monkeypatch.setattr(run, "_runs_of", lambda _cid: [_run_row()])
+        monkeypatch.setattr(run, "_lead_of", lambda _cid: {})
+        monkeypatch.setattr(run, "_phone_known", lambda _cid: False)
+        monkeypatch.setattr(run, "_RUN_WAIT_S", 0.2)
+        scenario = {"id": "s", "steps": [{"say": "hi", "settle_s": 0, "expect": {"no_price": True}}]}
+        (step,) = asyncio.run(run.play(Client(), scenario))["steps"]
+        assert step["verdict"] == "block" and step["checks"][0]["check"] == "reply_read"
+        assert "looked at nothing" in step["checks"][0]["detail"]
+
+    def test_a_reply_that_is_not_streamed_is_the_http_answers_own_and_the_messages_are_not_read_again(
+            self, monkeypatch):
+        run = _runner()
+        reads = []
+
+        class Client:
+            async def post(self, path, json=None, headers=None):
+                if path == "/api/chat/init":
+                    return SimpleNamespace(status_code=200, raise_for_status=lambda: None,
+                                           json=lambda: {"conversation_id": "cid-10"})
+                return SimpleNamespace(status_code=200, json=lambda: {"message": "Hello.", "streaming": False})
+
+        monkeypatch.setattr(run, "_ai_messages", lambda cid: reads.append(cid) or [])
+        monkeypatch.setattr(run, "_lead_of", lambda _cid: {})
+        monkeypatch.setattr(run, "_phone_known", lambda _cid: False)
+        scenario = {"id": "s", "steps": [{"say": "hi", "settle_s": 0, "expect": {"reply_present": True}}]}
+        (step,) = asyncio.run(run.play(Client(), scenario))["steps"]
+        assert step["reply"] == "Hello." and step["verdict"] == "pass" and reads == ["cid-10"]   # once, before
 
     def test_a_chat_is_read_against_what_its_own_site_says_of_itself(self, monkeypatch):
         """A scenario on BCT judged with BBC's facts would be told that Premium Economy is quoted on request
