@@ -120,9 +120,12 @@ def main(argv=None) -> int:
     ap.add_argument("--baseline", default=None, help="a baseline file: exit 1 when this run is worse than it")
     ap.add_argument("--write-baseline", default=None, help="write this run's numbers as the new baseline")
     ap.add_argument("--compare", default=None, help="another run's JSON: how far apart the two sets of scores are")
+    ap.add_argument("--dump-index", default=None,
+                    help="with --engine qdrant: write every point the index holds (id and words) to this file")
     args = ap.parse_args(argv)
 
-    snapshot, questions = dataset.load_snapshot(), dataset.load_questions()
+    # Everything known to be in production's index: the database's entries and the FAQ a script seeded beside them.
+    snapshot, questions = dataset.load_corpus(), dataset.load_questions()
     wrong = dataset.problems(snapshot, questions)
     if wrong:
         print("The evaluation's own files break a rule (evals/kb/dataset.py): nothing run.")
@@ -142,6 +145,15 @@ def main(argv=None) -> int:
         elif args.engine == "qdrant":
             live = engine.QdrantEngine()
         result = build(snapshot, questions, thresholds, embedder=embedder, live=live, label=args.label)
+        if live is not None and args.dump_index:
+            # What the index really holds, the points no file here knows included (the site's pages a script
+            # crawled). Company text only: knowledge-base entries, FAQ answers and our own web pages.
+            points = [{"id": point_id, **{k: payload.get(k) for k in
+                                         ("title", "content", "tunnel", "source", "source_url", "crawled_at")}}
+                      for point_id, payload in sorted(live.indexed().items())]
+            Path(args.dump_index).write_text(json.dumps(points, indent=2, ensure_ascii=False) + "\n",
+                                             encoding="utf-8")
+            print(f"Index: {len(points)} points written to {args.dump_index}")
     except engine.EngineUnavailable as e:
         print(f"The engine could not run: {e}")
         return 2

@@ -99,6 +99,63 @@ def near_duplicates(entries: Sequence[Entry], vectors: list[list[float]], at_lea
     return sorted(pairs, key=lambda p: -p["similarity"])
 
 
+class _Answer:
+    """What the stand-in gives back: the two things the search code reads of an HTTP answer."""
+
+    status_code = 200
+
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class LocalQdrant:
+    """Stands where the Qdrant address would be, for a run that must not leave the machine (Skye's conversation
+    suite): it answers production's own search request (/points/query) from the snapshot, with the model run here.
+
+    Production's search code runs unchanged on top of it (app.db.qdrant._search_sync: its request, its threshold,
+    its trace and its counters); only the far end is replaced, where Qdrant would embed the text and rank the
+    entries. Any other request (the index check at start-up) is answered with nothing, as an empty collection would.
+    """
+
+    def __init__(self, entries: Sequence[Entry], embedder: Embedder) -> None:
+        self._entries = list(entries)
+        self._embedder = embedder
+        self._vectors = entry_vectors(self._entries, embedder)
+        self.searches = 0
+
+    def post(self, url: str, json: Optional[dict] = None, **_kwargs) -> _Answer:
+        if not str(url).endswith("/points/query"):
+            return _Answer({"result": {}})
+        body = json or {}
+        tunnel = None
+        for condition in (body.get("filter") or {}).get("must") or []:
+            if condition.get("key") == "tunnel":
+                tunnel = (condition.get("match") or {}).get("value")
+        query = _unit(self._embedder.embed([str((body.get("query") or {}).get("text", ""))])[0])
+        ranked = _ranked([(e.id, _dot(query, v)) for e, v in zip(self._entries, self._vectors)
+                          if tunnel is None or e.tunnel == tunnel])
+        floor = body.get("score_threshold")
+        by_id = {e.id: e for e in self._entries}
+        points = [{"id": entry_id, "score": score,
+                   "payload": {"title": by_id[entry_id].title, "content": by_id[entry_id].content,
+                               "tunnel": by_id[entry_id].tunnel, "category_id": None}}
+                  for entry_id, score in ranked[:int(body.get("limit", 10))]
+                  if floor is None or score >= floor]
+        self.searches += 1
+        return _Answer({"result": {"points": points}})
+
+    def put(self, *_args, **_kwargs) -> _Answer:
+        return _Answer({"result": {}})
+
+    get = delete = put
+
+
 class QdrantEngine:
     """Production's index, read-only. `client` is an httpx.Client on the Qdrant address (the API's own, by default)."""
 

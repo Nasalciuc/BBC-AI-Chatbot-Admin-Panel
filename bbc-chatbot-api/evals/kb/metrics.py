@@ -29,6 +29,9 @@ UNANSWERABLE = ("clean", "false_hit")
 COUNTS = ("questions", "answerable", *ANSWERABLE, "unanswerable", *UNANSWERABLE,
           "delivered", "delivered_expected", "delivered_allowed", "delivered_wrong")
 PRODUCTION_LIMIT = 3            # app.pipeline.orchestrator: qdrant_search_kb(message, tunnel=tunnel, limit=3)
+# Production delivered an entry and this engine's best score is this far under the threshold or further: no entry
+# known here is anywhere near the message, so the index holds one that is in no file.
+FAR_UNDER = 0.10
 
 
 @dataclass(frozen=True)
@@ -127,10 +130,12 @@ def noisy_entries(outcomes: list[Outcome]) -> list[dict]:
 
 
 def agreement(questions: list[Question], outcomes: list[Outcome], rankings: dict[str, list[tuple[str, float]]],
-              snapshot: Snapshot, limit: int = PRODUCTION_LIMIT) -> dict:
+              snapshot: Snapshot, limit: int = PRODUCTION_LIMIT, threshold: Optional[float] = None) -> dict:
     """Does this engine search as production does? For the client's words production's own count is known for
     (Question.prod_delivered), the number of entries the engine delivers at production's setting, beside it.
-    `same_count`: exactly as many. `same_side`: both delivered something, or both nothing."""
+    `same_count`: exactly as many. `same_side`: both delivered something, or both nothing. `nothing_near`: production
+    delivered an entry and no entry known here is anywhere near the message."""
+    threshold = qdrant.SCORE_THRESHOLD if threshold is None else threshold
     by_id = snapshot.by_id()
     by_question = {o.question: o for o in outcomes}
     rows = []
@@ -145,39 +150,53 @@ def agreement(questions: list[Question], outcomes: list[Outcome], rankings: dict
         "same_count": sum(1 for r in rows if r["production"] == r["engine"]),
         "same_side": sum(1 for r in rows if (r["production"] > 0) == (r["engine"] > 0)),
         "different": [r for r in rows if r["production"] != r["engine"]],
+        # Production delivered something, this engine nothing, and nothing known is even near the message.
+        "nothing_near": [r["question"] for r in rows
+                         if r["production"] > 0 and r["engine"] == 0
+                         and (not r["best"] or r["best"][0] < threshold - FAR_UNDER)],
     }
 
 
 def content_report(snapshot: Snapshot, questions: list[Question]) -> dict:
     """What clients ask against what the KB holds. No search is involved: this part is true whatever the engine."""
     by_title = snapshot.by_title()
+    kb = [e for e in snapshot.entries if e.origin == "kb"]
     chat = [q for q in questions if q.source == "chat"]
     answerable = [q for q in chat if q.expect]
-    hidden = [q for q in answerable if all(by_title[t].tunnel != q.tunnel for t in q.expect)]
+    # Where the entries that answer a question are: an entry of the database in the chat's own tunnel; only an
+    # entry a script wrote into the index; or only entries of another tunnel, which the search never looks at.
+    where = Counter()
+    for q in answerable:
+        reachable = [by_title[t] for t in q.expect if by_title[t].tunnel == q.tunnel]
+        where["another_tunnel" if not reachable
+              else "database" if any(e.origin == "kb" for e in reachable) else "index_only"] += 1
     topics = Counter(q.topic for q in chat if not q.expect)
     asked = Counter(t for q in questions if q.source in REAL_SOURCES for t in q.expect)
-    edits = sorted(e.updated for e in snapshot.entries if e.updated)
+    edits = sorted(e.updated for e in kb if e.updated)
     newest = edits[-1] if edits else ""
     age = (dt.date.fromisoformat(snapshot.taken_at) - dt.date.fromisoformat(newest)).days if newest else None
     return {
         "snapshot": snapshot.taken_at,
-        "entries": {"all": len(snapshot.entries),
-                    **{tunnel: n for tunnel, n in sorted(Counter(e.tunnel for e in snapshot.entries).items())}},
+        # The database's entries (what the admin panel shows), and what else is known to be in the index.
+        "entries": {"all": len(kb), **{tunnel: n for tunnel, n in sorted(Counter(e.tunnel for e in kb).items())}},
+        "index_only": dict(sorted(Counter(e.origin for e in snapshot.entries if e.origin != "kb").items())),
         "chat_tunnels": dict(sorted(Counter(q.tunnel for q in chat).items())),
         "chat_questions": len(chat),
         "chat_with_an_entry": len(answerable),
-        "chat_with_an_entry_only_in_another_tunnel": len(hidden),
+        "chat_answered_by_the_database": where["database"],
+        "chat_answered_only_by_index_only": where["index_only"],
+        "chat_with_an_entry_only_in_another_tunnel": where["another_tunnel"],
         "topics_without_an_entry": [{"topic": t, "questions": n}
                                     for t, n in sorted(topics.items(), key=lambda p: (-p[1], p[0]))],
         "entries_real_questions_ask_for": [{"title": t, "questions": n}
                                            for t, n in sorted(asked.items(), key=lambda p: (-p[1], p[0]))],
-        "entries_no_real_question_asks_for": sorted(e.title for e in snapshot.entries if e.title not in asked),
+        "entries_no_real_question_asks_for": sorted(e.title for e in kb if e.title not in asked),
         "newest_edit": newest,
         "days_since_newest_edit": age,
-        "test_entries": sorted(e.title for e in snapshot.entries if e.title.upper().startswith("TEST")),
+        "test_entries": sorted(e.title for e in kb if e.title.upper().startswith("TEST")),
         # The reply path takes every amount out of an entry before the model reads it (only a consultant says a
         # fare): these are the entries it changes, so the ones a client is answered from with a hole in them.
         "entries_stating_an_amount": sorted(
-            e.title for e in snapshot.entries
+            e.title for e in kb
             if output_guard.strip_amounts(e.title) != e.title or output_guard.strip_amounts(e.content) != e.content),
     }
