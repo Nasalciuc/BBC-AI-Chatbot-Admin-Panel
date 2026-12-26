@@ -140,6 +140,18 @@ def main(argv=None) -> int:
                     help="with --engine qdrant: write every point the index holds (id and words) to this file")
     args = ap.parse_args(argv)
 
+    # An option that asks for what this run cannot give is refused before anything runs, not skipped in silence:
+    # a comparison that compares nothing and ends with 0 is the mistyped baseline again (CodeRabbit #343).
+    unsearched = [name for name, value in (("--baseline", args.baseline), ("--write-baseline", args.write_baseline),
+                                           ("--compare", args.compare)) if value]
+    if args.engine == "none" and unsearched:
+        print(f"{', '.join(unsearched)}: without a search (--engine none) there are no numbers to compare or "
+              "write. Nothing run.")
+        return 2
+    if args.dump_index and args.engine != "qdrant":
+        print("--dump-index writes what production's index holds: it needs --engine qdrant. Nothing run.")
+        return 2
+
     # Everything known to be in production's index: the database's entries and the FAQ a script seeded beside them.
     try:
         snapshot, questions = dataset.load_corpus(), dataset.load_questions()
@@ -155,7 +167,7 @@ def main(argv=None) -> int:
         if baseline is not None and report.baseline_problems(baseline):
             raise ValueError(f"{args.baseline} is not a baseline: " + "; ".join(report.baseline_problems(baseline)[:3]))
         other = _json_file(args.compare) if args.compare else None
-    except _INPUT_ERRORS as e:
+    except _INPUT_ERRORS as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
         # A file missing, not JSON, of another shape or without a field it must have: the evaluation's own input
         # is wrong. Exit 2, as for a rule broken; 1 is kept for a run worse than the baseline.
         print(f"The evaluation's own files could not be read ({type(e).__name__}: {e}): nothing run.")
@@ -168,7 +180,7 @@ def main(argv=None) -> int:
         return 2
     try:
         thresholds = _thresholds(args.thresholds, metrics.production_setting().threshold)
-    except ValueError as e:
+    except ValueError as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
         print(f"--thresholds: {e}")
         return 2
 
@@ -189,13 +201,13 @@ def main(argv=None) -> int:
             try:
                 dump.parent.mkdir(parents=True, exist_ok=True)       # out/ is not there on a fresh checkout
                 dump.write_text(json.dumps(points, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            except OSError as e:
+            except OSError as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
                 # The index was read; it is the file that could not be written. Said as that, not as an index
                 # that could not be reached.
                 print(f"The index was read, but {dump} could not be written ({type(e).__name__}: {e}).")
                 return 2
             print(f"Index: {len(points)} points written to {dump}")
-    except engine.EngineUnavailable as e:
+    except engine.EngineUnavailable as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
         print(f"The engine could not run: {e}")
         return 2
     except Exception as e:  # the live index refused or could not be reached: said, never a half report
@@ -219,7 +231,7 @@ def main(argv=None) -> int:
                 lines, worse = report.compare(baseline, current, slack=result["may_flip"])
                 result["baseline"] = {"file": args.baseline, "lines": lines, "worse": worse}
                 code = 1 if worse else 0
-    except _INPUT_ERRORS as e:
+    except _INPUT_ERRORS as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
         # An object, but not a baseline's or a report's inside: still this run's input being wrong, exit 2.
         print(f"--baseline or --compare holds something else than a run's numbers ({type(e).__name__}: {e}): "
               "nothing reported.")
@@ -231,7 +243,7 @@ def main(argv=None) -> int:
         if args.write_baseline:
             try:
                 Path(args.write_baseline).write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
-            except OSError as e:
+            except OSError as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
                 print(f"The baseline could not be written to {args.write_baseline} ({type(e).__name__}: {e}).")
                 return 2
 
@@ -250,7 +262,7 @@ def main(argv=None) -> int:
         if args.summary:
             with open(args.summary, "a", encoding="utf-8") as f:
                 f.write(page)
-    except OSError as e:
+    except OSError as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
         # The page is printed above; it is the files that could not be kept. Not the 1 of a worse run.
         print(f"The report or the summary could not be written ({type(e).__name__}: {e}).")
         return 2

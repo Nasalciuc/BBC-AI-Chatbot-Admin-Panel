@@ -1000,6 +1000,24 @@ class TestTheCommand:
         assert "## KB search evaluation" in capsys.readouterr().out
         assert "## KB search evaluation" in summary.read_text(encoding="utf-8")
 
+    @pytest.mark.parametrize("options, named", [
+        (["--engine", "none", "--baseline", "evals/kb/baseline.json"], "--baseline"),
+        (["--engine", "none", "--write-baseline", "new.json"], "--write-baseline"),
+        (["--engine", "none", "--compare", "other.json", "--baseline", "b.json"], "--baseline, --compare"),
+        (["--dump-index", "index.json"], "--dump-index"),
+        (["--engine", "none", "--dump-index", "index.json"], "--dump-index"),
+    ])
+    def test_an_option_the_run_cannot_honour_is_refused_not_skipped(self, out, capsys, monkeypatch, tmp_path,
+                                                                     options, named):
+        """A comparison asked of a run that searches nothing compared nothing and ended with 0: the gate off,
+        and no word of it. The same for an index dump asked of a run that never reads the index."""
+        monkeypatch.chdir(tmp_path)                       # whatever would be written would land here
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: pytest.fail("the run went on"))
+        assert run.main(options) == 2
+        said = capsys.readouterr().out
+        assert said.startswith(named + ":") or said.startswith(named + " ")
+        assert "Nothing run." in said and not out.exists() and list(tmp_path.iterdir()) == []
+
     def test_a_file_that_breaks_a_rule_stops_the_run(self, out, capsys, monkeypatch):
         monkeypatch.setattr(dataset, "load_questions", lambda: [_q("c001", "mail me at dana@example.org")])
         assert run.main(["--engine", "none"]) == 2
