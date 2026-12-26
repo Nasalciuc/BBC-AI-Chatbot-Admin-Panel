@@ -303,6 +303,28 @@ def _why_refused(client: httpx.Client, body: dict) -> str:
         return f"probe failed ({type(e).__name__})"
 
 
+def query_body(query_text: str, tunnel: Optional[str], limit: int) -> dict:
+    """The search request Qdrant gets: it embeds the text itself, and returns the best `limit` entries with their
+    scores. One place, so production's search and the evaluation's live engine (evals/kb) send the same request.
+
+    No score_threshold: the candidates come back whatever their score, and the caller makes the cut. What reaches a
+    reply is the same (the top `limit`, those at or above SCORE_THRESHOLD); what the turn's trace gains is how close
+    the others came (pipeline_runs.steps)."""
+    body: dict = {
+        "query": {
+            "text": query_text,
+            "model": _EMBEDDING_MODEL,
+        },
+        "limit": limit,
+        "with_payload": True,
+    }
+    if tunnel:
+        body["filter"] = {
+            "must": [{"key": "tunnel", "match": {"value": tunnel}}]
+        }
+    return body
+
+
 def _search_sync(query_text: str, tunnel: str = "sales", limit: int = 3) -> list[dict]:
     """Search KB entries by text similarity. Qdrant embeds the query server-side."""
     client = _get_client()
@@ -311,22 +333,8 @@ def _search_sync(query_text: str, tunnel: str = "sales", limit: int = 3) -> list
         return []
     QDRANT_HEALTH["searches"] += 1
     started = time.perf_counter()
+    body = query_body(query_text, tunnel, limit)      # before the try: the failure branch below reads it
     try:
-        # No score_threshold in the request: the best candidates come back with their scores whatever they are, and
-        # the cut is made below. What reaches the reply is the same (the top `limit`, those at or above the
-        # threshold); what is new is that a turn's trace keeps how close the others came (pipeline_runs.steps).
-        body: dict = {
-            "query": {
-                "text": query_text,
-                "model": _EMBEDDING_MODEL,
-            },
-            "limit": limit,
-            "with_payload": True,
-        }
-        if tunnel:
-            body["filter"] = {
-                "must": [{"key": "tunnel", "match": {"value": tunnel}}]
-            }
         resp = client.post(_collection_url("/points/query"), json=body)
         resp.raise_for_status()
         data = resp.json()

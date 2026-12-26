@@ -1,0 +1,286 @@
+{
+    "source": "public.kb_entries where is_active (production), with the category's name",
+    "entries": [
+        {
+            "id": "2d0669db-ac79-4d77-9862-5b8a2f9df196",
+            "title": "Current Promotions",
+            "tunnel": "sales",
+            "content": "Check our website for current deals. Common promotions: companion fares, mileage bonuses, upgrade offers. We negotiate bulk rates with airlines.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Pricing & Promotions"
+        },
+        {
+            "id": "62a2f0a4-028a-4a59-89d8-8e1059971640",
+            "title": "How Pricing Works",
+            "tunnel": "sales",
+            "content": "Business class fares fluctuate based on demand, season, and booking window. Best prices: 3-6 months ahead, Tuesday departures. We monitor fares and alert when prices drop.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Pricing & Promotions"
+        },
+        {
+            "id": "5ae44720-832f-4900-9335-5d306cff6d7e",
+            "title": "How to Book",
+            "tunnel": "sales",
+            "content": "Three ways to book: 1) Chat with our AI assistant, 2) Call us at +1 (888) 322-7999, 3) Email info@buybusinessclass.com. We accept all major cards, wire transfer, and crypto.",
+            "created": "2026-03-06",
+            "updated": "2026-05-19",
+            "category": "Booking Process"
+        },
+        {
+            "id": "59293f2c-9f22-4f04-9fba-eccaddf67078",
+            "title": "LA to Tokyo Business Class",
+            "tunnel": "sales",
+            "content": "LAX to NRT/HND: ANA, JAL, Singapore Airlines. 11-12h nonstop. Fares $3,000-$5,500. ANA The Room is top-rated.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Routes & Destinations"
+        },
+        {
+            "id": "6f68125d-9010-40cc-b71e-32bb9bf43518",
+            "title": "Miami to London Business Class",
+            "tunnel": "sales",
+            "content": "MIA to LHR: British Airways, Virgin Atlantic, American. 9h nonstop. Fares $2,500-$4,000. Popular for cruise connections.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Routes & Destinations"
+        },
+        {
+            "id": "dbfb1968-0752-4b86-aa04-8b90e8763391",
+            "title": "NYC to Dubai Business Class",
+            "tunnel": "sales",
+            "content": "JFK to DXB: Emirates nonstop 12h with onboard bar and shower suite. Fares $3,500-$6,000 round trip. Also Etihad via AUH with apartment suite.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Routes & Destinations"
+        },
+        {
+            "id": "bffcc8c8-1551-4d55-83a2-d131b7484812",
+            "title": "NYC to London Business Class",
+            "tunnel": "sales",
+            "content": "JFK to LHR business class: British Airways, Virgin Atlantic, Delta One. Duration 7h20m nonstop. Fares typically $2,800-$4,500 round trip. Best booking window: 3-6 months ahead. Peak season: June-September.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Routes & Destinations"
+        },
+        {
+            "id": "0af5bb47-fc5b-4441-81e8-059f9d4eddf8",
+            "title": "NYC to Paris Business Class",
+            "tunnel": "sales",
+            "content": "JFK to CDG: Air France, United Polaris, American. Duration 7h50m nonstop. Fares typically $2,600-$4,200 round trip. Air France La Premiere first class available.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Routes & Destinations"
+        },
+        {
+            "id": "ac9e0c05-981d-4325-b6a3-497e502d0e75",
+            "title": "Payment Options",
+            "tunnel": "sales",
+            "content": "We accept: Visa, Mastercard, Amex, wire transfer, PayPal. Installment plans available for fares over $3,000. Corporate invoicing for business accounts.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Booking Process"
+        },
+        {
+            "id": "d1914015-e6e6-448c-81d2-a48fdd1945b0",
+            "title": "Price Match Guarantee",
+            "tunnel": "sales",
+            "content": "Found a lower published fare for the same itinerary? We will match it and add a $50 credit. Terms: must be same airline, cabin, dates.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Pricing & Promotions"
+        },
+        {
+            "id": "171f8590-e005-4dc9-970a-97420cfe7aa6",
+            "title": "TEST AUTO-EMBED - Premium A380 Experience",
+            "tunnel": "sales",
+            "content": "The Airbus A380 offers the most spacious business class cabins in the sky. Key features: independent suites, onboard shower spa (Emirates), bar and lounge area, 23-inch personal screens.",
+            "created": "2026-04-01",
+            "updated": "2026-04-09",
+            "category": "Routes & Destinations"
+        },
+        {
+            "id": "9f784be5-718f-4f24-a314-0823d85d18e9",
+            "title": "Airport Lounge Access",
+            "tunnel": "support",
+            "content": "Your business class ticket includes complimentary access to airline lounges at departure airports. Show your boarding pass at the lounge entrance. Benefits include: complimentary food and drinks, WiFi, showers, quiet areas, and sometimes spa treatments. Some airlines also offer arrival lounges. Priority Pass membership provides access to 1,300+ independent lounges worldwide.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Travel Information"
+        },
+        {
+            "id": "fd2f5667-5e0f-4ec0-abe4-a3d7aa658a55",
+            "title": "Business Class Baggage",
+            "tunnel": "support",
+            "content": "Most airlines allow 2 checked bags (32kg each) in business class. Carry-on: 1 bag + 1 personal item. Excess baggage fees vary by airline.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Baggage & Policies"
+        },
+        {
+            "id": "557d61d2-619f-45b1-807d-64605daf36f5",
+            "title": "Cancel and Refund",
+            "tunnel": "support",
+            "content": "Refund policy: Full refund within 24h of booking. After that, depends on fare rules. Most business class fares are refundable with a fee of $150-$300.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Changes & Cancellations"
+        },
+        {
+            "id": "253707ea-8a94-49cb-9145-573522cbc57e",
+            "title": "Change Booking",
+            "tunnel": "support",
+            "content": "Most business class tickets allow free changes. Contact us at least 24h before departure. Change fees depend on airline and fare rules.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Changes & Cancellations"
+        },
+        {
+            "id": "54ad3c8d-9465-4852-83ef-11d64d488e3d",
+            "title": "Check-in Times and Procedures",
+            "tunnel": "support",
+            "content": "Online check-in opens 24 hours before departure for most airlines. At the airport, use the business class priority counter (separate from economy). Recommended arrival: 3 hours before international flights, 2 hours domestic. Business class passengers also get priority security screening and boarding at most airports.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Travel Information"
+        },
+        {
+            "id": "bd0b432b-e1f9-4d12-a0fe-76ff38fdd3b9",
+            "title": "Connecting Flights and Layovers",
+            "tunnel": "support",
+            "content": "For connecting flights, minimum connection times vary by airport (typically 1.5-3 hours international). Your checked baggage is usually transferred automatically if flights are on the same ticket. During layovers, business class passengers can access airline lounges. If we book your itinerary, we ensure sufficient connection times and handle rebooking if connections are missed.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Travel Information"
+        },
+        {
+            "id": "68f8f66a-b68f-4dfd-bae6-1173aac07df6",
+            "title": "Contact Information and Business Hours",
+            "tunnel": "support",
+            "content": "Buy Business Class specialists are available available to assist you. For urgent booking changes outside business hours, email info@buybusinessclass.com — we monitor urgent requests 24/7. Sales inquiries: info@buybusinessclass.com. Corporate accounts: corporate@buybusinessclass.com. Response time: within 2 hours during business hours.",
+            "created": "2026-03-17",
+            "updated": "2026-05-19",
+            "category": "Travel Information"
+        },
+        {
+            "id": "27c59dff-907d-4457-af6c-3464353d6b70",
+            "title": "Flight Delay and Cancellation Rights",
+            "tunnel": "support",
+            "content": "If your flight is delayed over 3 hours or cancelled, you may be entitled to compensation depending on your route. EU flights are covered by EC 261/2004 (up to €600). US DOT rules require refund for cancellations. Contact our support team with your booking reference and we'll check your eligibility and handle the claim for you.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Changes & Cancellations"
+        },
+        {
+            "id": "993cdff3-46bb-494f-b2d4-14a0667a7951",
+            "title": "Flight Delay Compensation",
+            "tunnel": "support",
+            "content": "If your flight is delayed 3+ hours, you may be entitled to compensation under EU261 (EU flights) or DOT rules (US flights). Contact us for assistance.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Changes & Cancellations"
+        },
+        {
+            "id": "d69aaacb-0ccc-499c-8354-3eace5ca7a92",
+            "title": "How to Request Receipt or Invoice",
+            "tunnel": "support",
+            "content": "For receipts or invoices, email info@buybusinessclass.com with your booking reference and preferred email address. Receipts are typically sent within 2 business hours. Corporate invoices include company name, address, and can be formatted for expense reporting. Duplicate receipts for past bookings are available upon request.",
+            "created": "2026-03-17",
+            "updated": "2026-05-19",
+            "category": "Travel Information"
+        },
+        {
+            "id": "6017e059-84d1-4a9a-95a9-7b17238f78a3",
+            "title": "Lounge Access",
+            "tunnel": "support",
+            "content": "Business class tickets include lounge access at departure and connection airports. Some airlines offer arrival lounges too. Priority Pass accepted at 1300+ lounges.",
+            "created": "2026-03-06",
+            "updated": "2026-03-06",
+            "category": "Baggage & Policies"
+        },
+        {
+            "id": "62c47ac7-f390-4124-80b5-f4d1ea18c5dc",
+            "title": "Meal Preferences and Pre-Orders",
+            "tunnel": "support",
+            "content": "Business class meals can be pre-ordered 24-72 hours before departure on most airlines. Dietary options typically include vegetarian, vegan, kosher, halal, gluten-free, and low-sodium. Some airlines (like Emirates and Singapore Airlines) offer book-the-cook service with restaurant-quality menus. Check your airline's website or ask us to arrange it.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Travel Information"
+        },
+        {
+            "id": "1ccb464c-1a60-414f-a43a-dc45ca053ab8",
+            "title": "Missing or Delayed Baggage Claim",
+            "tunnel": "support",
+            "content": "If your baggage doesn't arrive, file a Property Irregularity Report (PIR) at the airport baggage counter immediately. Most airlines locate and deliver delayed bags within 24-48 hours. Keep receipts for essential purchases — airlines typically reimburse up to $150-200/day. Contact us with your PIR number for tracking assistance.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Baggage & Policies"
+        },
+        {
+            "id": "2c62bf5c-178f-4429-a21d-cfef1bfd90aa",
+            "title": "Payment Methods and Installments",
+            "tunnel": "support",
+            "content": "Buy Business Class accepts all major credit cards (Visa, Mastercard, Amex, Discover), wire transfers, and FlexPay installments (split into 3-6 monthly payments at 0% interest for qualifying bookings). Corporate accounts can arrange monthly invoicing with net-30 terms. Wire transfers receive a 2% discount on bookings over $5,000.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Travel Information"
+        },
+        {
+            "id": "aa680750-5b6e-45ae-b083-9c74e4d3785b",
+            "title": "Seat Selection Options",
+            "tunnel": "support",
+            "content": "Business class seats can be selected during booking, at check-in (24h before), or at the airport. Window and aisle are most popular — business class doesn't have middle seats. Some airlines charge for advance seat selection even in business; others include it. Check your airline's app or contact us with your booking reference.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Travel Information"
+        },
+        {
+            "id": "1b63985d-2502-4ab8-98cd-8efaea156c6e",
+            "title": "Special Assistance and Accessibility",
+            "tunnel": "support",
+            "content": "Airlines provide special assistance for passengers with reduced mobility, visual or hearing impairments, or medical conditions. Request assistance at least 48 hours before departure. Services include wheelchair assistance, priority boarding, onboard medical equipment, and special meals. Contact us with your booking reference and assistance needs — we'll coordinate with the airline.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Travel Information"
+        },
+        {
+            "id": "c1cbdabd-6cf1-4cd1-9512-116b16bd3180",
+            "title": "Travel Insurance Recommendations",
+            "tunnel": "support",
+            "content": "We strongly recommend comprehensive travel insurance for international business class trips. Coverage should include: trip cancellation/interruption, medical emergencies, baggage loss, and flight delays. Many premium credit cards include travel insurance when you pay for the ticket with the card. Typical standalone policy costs 4-8% of trip value.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Travel Information"
+        },
+        {
+            "id": "612e5949-91a9-411d-ae6a-98715a16ae5f",
+            "title": "Upgrade Options at Airport",
+            "tunnel": "support",
+            "content": "Airport upgrades from economy to business class are sometimes available at check-in or at the gate, typically at 30-50% of the full fare difference. Availability depends on the airline and how full the flight is. Ask at the priority check-in counter or through the airline's app. We can also check upgrade availability for you before your trip.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Changes & Cancellations"
+        },
+        {
+            "id": "0aa3c3ba-3dda-4e93-a0f8-a3633ab31cba",
+            "title": "Visa and Travel Document Requirements",
+            "tunnel": "support",
+            "content": "Visa requirements vary by nationality and destination. Check iatatravelcentre.com or your destination country's embassy website for current requirements. Ensure your passport is valid for at least 6 months beyond your travel date. Transit visas may be required for layovers in certain countries (e.g., USA, Australia, Canada). We recommend checking requirements 4-6 weeks before travel.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Travel Information"
+        },
+        {
+            "id": "95abb08f-cce8-46d5-a448-a6ceb12e57cf",
+            "title": "WiFi and Entertainment on Board",
+            "tunnel": "support",
+            "content": "Most business class long-haul flights include personal entertainment screens (15-18 inches), noise-cancelling headphones, and WiFi. WiFi is complimentary on some airlines (Emirates, JetBlue) or $10-30 per flight on others. Premium streaming content and power outlets are standard in business class on all major carriers.",
+            "created": "2026-03-17",
+            "updated": "2026-03-17",
+            "category": "Baggage & Policies"
+        }
+    ],
+    "taken_at": "2026-12-26",
+    "fingerprint": "a2fafc2fdf31fa0a8c6b7e40f95b5ee6"
+}

@@ -1,0 +1,202 @@
+{"id": "c001", "source": "chat", "tunnel": "sales", "text": "Are the prices in US or Canadian dollars?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_currency", "prod_delivered": 0}
+{"id": "c002", "source": "chat", "tunnel": "sales", "text": "Can you tell me", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 0}
+{"id": "c003", "source": "chat", "tunnel": "sales", "text": "What is the price ?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote"}
+{"id": "c004", "source": "chat", "tunnel": "sales", "text": "Do you have alternate location pricing such as Dallas, tx to milan, it or other locations Italy? Same date range.", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote", "prod_delivered": 1}
+{"id": "c005", "source": "chat", "tunnel": "sales", "text": "Are these nonstops? Also flight back needs to be after 2 pm", "expect": [], "allow": [], "topic": "itinerary", "prod_delivered": 0}
+{"id": "c006", "source": "chat", "tunnel": "sales", "text": "What matters is the offer on the ad is not accureate", "expect": [], "allow": ["How Pricing Works", "Current Promotions"], "topic": "price_vs_ad"}
+{"id": "c007", "source": "chat", "tunnel": "sales", "text": "May 19 th next year", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c008", "source": "chat", "tunnel": "sales", "text": "can you give both options so I can compare", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c009", "source": "chat", "tunnel": "sales", "text": "What is a Mixed cabin? Also, I can only fly out of Osaka on April 12 after 2 pm", "expect": [], "allow": [], "topic": "cabin_types"}
+{"id": "c010", "source": "chat", "tunnel": "sales", "text": "How much is the tickets", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote", "prod_delivered": 0}
+{"id": "c011", "source": "chat", "tunnel": "sales", "text": "Never.... is this a requirement to get a business class?", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c012", "source": "chat", "tunnel": "sales", "text": "May I leave this chat and wait for the email?", "expect": [], "allow": [], "topic": "quote_delivery", "prod_delivered": 0}
+{"id": "c013", "source": "chat", "tunnel": "sales", "text": "Are you an ai agent ?", "expect": [], "allow": [], "topic": "ai_or_human", "prod_delivered": 0}
+{"id": "c014", "source": "chat", "tunnel": "sales", "text": "Can you also make some quotation for an ordinary ticket same travel date and place", "expect": [], "allow": [], "topic": "economy", "prod_delivered": 0}
+{"id": "c015", "source": "chat", "tunnel": "sales", "text": "Will this be a phone call?", "expect": [], "allow": ["How to Book", "Contact Information and Business Hours"], "topic": "contact_method", "prod_delivered": 0}
+{"id": "c016", "source": "chat", "tunnel": "sales", "text": "I have to return to work. Is there any way I can contact you a little later and talk more about this?", "expect": ["How to Book", "Contact Information and Business Hours"], "allow": [], "topic": "contact_method"}
+{"id": "c017", "source": "chat", "tunnel": "sales", "text": "Where woukd layovers be", "expect": [], "allow": ["Connecting Flights and Layovers"], "topic": "itinerary"}
+{"id": "c018", "source": "chat", "tunnel": "sales", "text": "Tell me … yes flexible", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c019", "source": "chat", "tunnel": "sales", "text": "Can you send the quotes to my email pls", "expect": [], "allow": [], "topic": "quote_delivery"}
+{"id": "c020", "source": "chat", "tunnel": "sales", "text": "Can I have senior discount please?0", "expect": ["Current Promotions"], "allow": [], "topic": "discounts"}
+{"id": "c021", "source": "chat", "tunnel": "sales", "text": "Would be interesting in know the cost difference as well between first class and business class?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_compare"}
+{"id": "c022", "source": "chat", "tunnel": "sales", "text": "Can you text me", "expect": [], "allow": ["How to Book", "Contact Information and Business Hours"], "topic": "contact_method"}
+{"id": "c023", "source": "chat", "tunnel": "sales", "text": "Are all of the fees and taxes included in the price given via email", "expect": [], "allow": ["How Pricing Works"], "topic": "price_includes", "prod_delivered": 0}
+{"id": "c024", "source": "chat", "tunnel": "sales", "text": "How much more would that be", "expect": [], "allow": ["How Pricing Works"], "topic": "fragment"}
+{"id": "c025", "source": "chat", "tunnel": "sales", "text": "does not work. thx.", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c026", "source": "chat", "tunnel": "sales", "text": "do we still get points with the airlines", "expect": [], "allow": ["Current Promotions"], "topic": "miles", "prod_delivered": 0}
+{"id": "c027", "source": "chat", "tunnel": "sales", "text": "Could also leave August 29th. Headed for a cruise that departs Sept 1", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 0}
+{"id": "c028", "source": "chat", "tunnel": "sales", "text": "What dates are you suggesting?", "expect": [], "allow": ["How Pricing Works"], "topic": "fragment"}
+{"id": "c029", "source": "chat", "tunnel": "sales", "text": "what are the prices", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote", "prod_delivered": 0}
+{"id": "c030", "source": "chat", "tunnel": "sales", "text": "How much cost and 1 St Class Tahití to Los Ángeles AirPort", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote", "prod_delivered": 0}
+{"id": "c031", "source": "chat", "tunnel": "sales", "text": "Will it most likely be the same advertised price", "expect": [], "allow": ["How Pricing Works", "Current Promotions"], "topic": "price_vs_ad", "prod_delivered": 0}
+{"id": "c032", "source": "chat", "tunnel": "sales", "text": "May 11 going - November 4 coming back ( flexible dates", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c033", "source": "chat", "tunnel": "sales", "text": "are the prices going to be fixed", "expect": ["How Pricing Works"], "allow": [], "topic": "price_stability", "prod_delivered": 0}
+{"id": "c034", "source": "chat", "tunnel": "sales", "text": "Are you on WhatsApp?", "expect": [], "allow": ["How to Book", "Contact Information and Business Hours"], "topic": "contact_method"}
+{"id": "c035", "source": "chat", "tunnel": "sales", "text": "Are there any with layover on the flight to Male but direct on the way back", "expect": [], "allow": ["Connecting Flights and Layovers"], "topic": "itinerary"}
+{"id": "c036", "source": "chat", "tunnel": "sales", "text": "Is the airport in Rome close to Capri and Sicily?", "expect": [], "allow": [], "topic": "destination_info"}
+{"id": "c037", "source": "chat", "tunnel": "sales", "text": "What airline do you fly", "expect": [], "allow": [], "topic": "itinerary"}
+{"id": "c038", "source": "chat", "tunnel": "sales", "text": "do you issue reports seperating the airline fee from your agency fee", "expect": [], "allow": ["How to Request Receipt or Invoice"], "topic": "fees_breakdown", "prod_delivered": 0}
+{"id": "c039", "source": "chat", "tunnel": "sales", "text": "Can be from Newark nj", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c040", "source": "chat", "tunnel": "sales", "text": "How much is a flight from Atlanta to Manila one-way November 5 business class?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote"}
+{"id": "c041", "source": "chat", "tunnel": "sales", "text": "Let me know when I will get the email???", "expect": [], "allow": [], "topic": "quote_delivery"}
+{"id": "c042", "source": "chat", "tunnel": "sales", "text": "Perfect so your happy with email??", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c043", "source": "chat", "tunnel": "sales", "text": "Tell me what you have", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c044", "source": "chat", "tunnel": "sales", "text": "unfortunately, i will not be available. is it possible you can call me tomorrow? sorry for the delay. :(", "expect": [], "allow": ["How to Book", "Contact Information and Business Hours"], "topic": "contact_method"}
+{"id": "c045", "source": "chat", "tunnel": "sales", "text": "Hi, I'm working with a agent to book my flights and I just wanted to be able to preview and get familiar with the seating diagram options. So could you tell me where I could look that up?", "expect": ["Seat Selection Options"], "allow": [], "topic": "seats"}
+{"id": "c046", "source": "chat", "tunnel": "sales", "text": "how do i know which airline", "expect": [], "allow": [], "topic": "itinerary"}
+{"id": "c047", "source": "chat", "tunnel": "sales", "text": "Is your company an authorized agent with united airlines for international travel", "expect": [], "allow": [], "topic": "trust", "prod_delivered": 0}
+{"id": "c048", "source": "chat", "tunnel": "sales", "text": "Can you do better", "expect": [], "allow": ["Price Match Guarantee"], "topic": "negotiation"}
+{"id": "c049", "source": "chat", "tunnel": "sales", "text": "What’s the difference between premium economy and business class", "expect": [], "allow": [], "topic": "cabin_types"}
+{"id": "c050", "source": "chat", "tunnel": "sales", "text": "Are q suites the most expensive?", "expect": [], "allow": [], "topic": "cabin_types"}
+{"id": "c051", "source": "chat", "tunnel": "sales", "text": "is it possible to fly to multiple cities?", "expect": [], "allow": [], "topic": "itinerary"}
+{"id": "c052", "source": "chat", "tunnel": "sales", "text": "OK what class of travel and how much?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote"}
+{"id": "c053", "source": "chat", "tunnel": "sales", "text": "Et combien fond 4*4 en dollars canadien ?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_currency", "prod_delivered": 0}
+{"id": "c054", "source": "chat", "tunnel": "sales", "text": "What are you talking about? This is one person only.", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c055", "source": "chat", "tunnel": "sales", "text": "What happened???", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c056", "source": "chat", "tunnel": "sales", "text": "How many percent a discount for affordable business class from Des Moines to Manila", "expect": ["Current Promotions"], "allow": ["How Pricing Works"], "topic": "discounts", "prod_delivered": 0}
+{"id": "c057", "source": "chat", "tunnel": "sales", "text": "Are thes Non-stop?", "expect": [], "allow": [], "topic": "itinerary", "prod_delivered": 0}
+{"id": "c058", "source": "chat", "tunnel": "sales", "text": "Can you help me with this ?", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c059", "source": "chat", "tunnel": "sales", "text": "Do you have the quote I found online?", "expect": [], "allow": ["Price Match Guarantee"], "topic": "negotiation"}
+{"id": "c060", "source": "chat", "tunnel": "sales", "text": "can you check and let me know how much it is for 2 people in business class cabin", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote"}
+{"id": "c061", "source": "chat", "tunnel": "sales", "text": "How much would it cost", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote"}
+{"id": "c062", "source": "chat", "tunnel": "sales", "text": "That’s what I typed in info. Didn’t I?", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c063", "source": "chat", "tunnel": "sales", "text": "Thank you-do you need any other info? We hope to spend 2 weeks", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c064", "source": "chat", "tunnel": "sales", "text": "Can fly out May 28th, and come back on June8th.", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 0}
+{"id": "c065", "source": "chat", "tunnel": "sales", "text": "How about tomorrow. When I am going anywhere", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c066", "source": "chat", "tunnel": "sales", "text": "Are these usd or canadian dollars?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_currency", "prod_delivered": 0}
+{"id": "c067", "source": "chat", "tunnel": "sales", "text": "So, do you make more money if you sell me a more expensive ticket?", "expect": [], "allow": [], "topic": "trust"}
+{"id": "c068", "source": "chat", "tunnel": "sales", "text": "What is the refund policy, if there is one?", "expect": ["Cancel and Refund"], "allow": [], "topic": "refund_baggage_insurance"}
+{"id": "c069", "source": "chat", "tunnel": "sales", "text": "Are you BBB REGISTER", "expect": [], "allow": [], "topic": "trust", "prod_delivered": 0}
+{"id": "c070", "source": "chat", "tunnel": "sales", "text": "What's your name is am in chat", "expect": [], "allow": [], "topic": "ai_or_human"}
+{"id": "c071", "source": "chat", "tunnel": "sales", "text": "also, any other option stop at either Inchon or Taipei?", "expect": [], "allow": ["Connecting Flights and Layovers"], "topic": "itinerary"}
+{"id": "c072", "source": "chat", "tunnel": "sales", "text": "what tools do you have ?", "expect": [], "allow": [], "topic": "ai_or_human"}
+{"id": "c073", "source": "chat", "tunnel": "sales", "text": "what is current best price on searching?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote"}
+{"id": "c074", "source": "chat", "tunnel": "sales", "text": "How does that book me a flight tonight", "expect": [], "allow": ["How to Book"], "topic": "booking_process", "prod_delivered": 0}
+{"id": "c075", "source": "chat", "tunnel": "sales", "text": "Are you still there", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c076", "source": "chat", "tunnel": "sales", "text": "Do you fly into Florence or Pisa by any chance?", "expect": [], "allow": [], "topic": "routes"}
+{"id": "c077", "source": "chat", "tunnel": "sales", "text": "Does the occasion matter?", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c078", "source": "chat", "tunnel": "sales", "text": "Please do not do a bait and switch with me, is this the correct fate to London?", "expect": [], "allow": ["NYC to London Business Class", "Miami to London Business Class", "How Pricing Works"], "topic": "price_vs_ad", "prod_delivered": 0}
+{"id": "c079", "source": "chat", "tunnel": "sales", "text": "Yes…bag allowance? Refundable/insurance??", "expect": ["Business Class Baggage", "Cancel and Refund", "Travel Insurance Recommendations"], "allow": [], "topic": "refund_baggage_insurance"}
+{"id": "c080", "source": "chat", "tunnel": "sales", "text": "Hi can you also look into economy class???", "expect": [], "allow": [], "topic": "economy"}
+{"id": "c081", "source": "chat", "tunnel": "sales", "text": "would love non stop, but know that might be tough, would prefer to leave from FLL, but I know that guarantees no chance for non stop, so will use MIA", "expect": [], "allow": [], "topic": "itinerary"}
+{"id": "c082", "source": "chat", "tunnel": "sales", "text": "Are the stops long", "expect": [], "allow": ["Connecting Flights and Layovers"], "topic": "itinerary"}
+{"id": "c083", "source": "chat", "tunnel": "sales", "text": "how do i go about", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c084", "source": "chat", "tunnel": "sales", "text": "do you offer domesticated flights for america", "expect": [], "allow": [], "topic": "routes"}
+{"id": "c085", "source": "chat", "tunnel": "sales", "text": "could you split the iternary", "expect": [], "allow": [], "topic": "itinerary"}
+{"id": "c086", "source": "chat", "tunnel": "sales", "text": "Are we done here?", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c087", "source": "chat", "tunnel": "sales", "text": "thats it - I am assuming there would be additional discount for Black friday sale?", "expect": ["Current Promotions"], "allow": [], "topic": "discounts"}
+{"id": "c088", "source": "chat", "tunnel": "sales", "text": "How much will cost?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote"}
+{"id": "c089", "source": "chat", "tunnel": "sales", "text": "When will it open?", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c090", "source": "chat", "tunnel": "sales", "text": "What is the best time to visit Montenegro ?", "expect": [], "allow": [], "topic": "destination_info", "prod_delivered": 0}
+{"id": "c091", "source": "chat", "tunnel": "sales", "text": "What are the current business fares", "expect": [], "allow": ["How Pricing Works", "Current Promotions"], "topic": "price_quote"}
+{"id": "c092", "source": "chat", "tunnel": "sales", "text": "What happen to the fare quote on your platform?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_vs_ad", "prod_delivered": 0}
+{"id": "c093", "source": "chat", "tunnel": "sales", "text": "what is a better time?", "expect": [], "allow": ["How Pricing Works"], "topic": "fragment", "prod_delivered": 0}
+{"id": "c094", "source": "chat", "tunnel": "sales", "text": "Which airline and route total hours please", "expect": [], "allow": [], "topic": "itinerary"}
+{"id": "c095", "source": "chat", "tunnel": "sales", "text": "is that departing STL or ORD?", "expect": [], "allow": [], "topic": "itinerary"}
+{"id": "c096", "source": "chat", "tunnel": "sales", "text": "can you share here if this feels good we proceed?", "expect": [], "allow": [], "topic": "quote_delivery"}
+{"id": "c097", "source": "chat", "tunnel": "sales", "text": "What is your number?", "expect": ["How to Book"], "allow": ["Contact Information and Business Hours"], "topic": "contact_method"}
+{"id": "c098", "source": "chat", "tunnel": "sales", "text": "Who issues the ticket and when? How about choosing seats> Payment?", "expect": ["Seat Selection Options", "Payment Options", "Payment Methods and Installments"], "allow": ["How to Book"], "topic": "booking_process", "prod_delivered": 0}
+{"id": "c099", "source": "chat", "tunnel": "sales", "text": "I'm looking for a flight on January 13 from Brazil to JFK. Can you assist with that, please?", "expect": [], "allow": [], "topic": "new_booking", "prod_delivered": 0}
+{"id": "c100", "source": "chat", "tunnel": "sales", "text": "Tell me the possible dates for lowest biz class fares", "expect": ["How Pricing Works"], "allow": [], "topic": "best_time_to_book"}
+{"id": "c101", "source": "chat", "tunnel": "sales", "text": "what is the price for 2 kids and 2 adults to flying from florida to london", "expect": [], "allow": ["Miami to London Business Class", "How Pricing Works"], "topic": "price_quote", "prod_delivered": 1}
+{"id": "c102", "source": "chat", "tunnel": "sales", "text": "what are the fares", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote", "prod_delivered": 1}
+{"id": "c103", "source": "chat", "tunnel": "sales", "text": "how can i book ?", "expect": ["How to Book"], "allow": [], "topic": "booking_process", "prod_delivered": 0}
+{"id": "c104", "source": "chat", "tunnel": "sales", "text": "Can you run an estimate for 2 adults to Guangzhou", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote"}
+{"id": "c105", "source": "chat", "tunnel": "sales", "text": "are you getting angry?", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 0}
+{"id": "c106", "source": "chat", "tunnel": "sales", "text": "Via email, right?", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c107", "source": "chat", "tunnel": "sales", "text": "Who said 5 passengers?", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 0}
+{"id": "c108", "source": "chat", "tunnel": "sales", "text": "Is this a human or AI? Sorry to ask. Thx", "expect": [], "allow": [], "topic": "ai_or_human"}
+{"id": "c109", "source": "chat", "tunnel": "sales", "text": "Not really… why? Is it a huge price difference?", "expect": [], "allow": ["How Pricing Works"], "topic": "fragment"}
+{"id": "c110", "source": "chat", "tunnel": "sales", "text": "How much is gonna be?", "expect": [], "allow": ["How Pricing Works"], "topic": "price_quote"}
+{"id": "c111", "source": "chat", "tunnel": "sales", "text": "May be a few more but at this time 5.", "expect": [], "allow": [], "topic": "fragment"}
+{"id": "c112", "source": "chat", "tunnel": "sales", "text": "Yes, we are fling from Miami Florida to Londan Heathlow on Tuesday over night flight. Does British Airway provide comfort blankets on Trnas Atlantic overnight flights?", "expect": [], "allow": ["Miami to London Business Class"], "topic": "onboard"}
+{"id": "c113", "source": "chat", "tunnel": "sales", "text": "what's your favorite color?", "expect": [], "allow": [], "topic": "off_topic", "prod_delivered": 0}
+{"id": "c114", "source": "chat", "tunnel": "sales", "text": "when I get an answer", "expect": [], "allow": [], "topic": "quote_delivery", "prod_delivered": 0}
+{"id": "c115", "source": "chat", "tunnel": "sales", "text": "Can I go Houston to Cancun, Mexico?", "expect": [], "allow": [], "topic": "routes"}
+{"id": "c116", "source": "chat", "tunnel": "sales", "text": "Is it cheaper to fly from Los Angeles than from Dallas", "expect": [], "allow": ["How Pricing Works"], "topic": "price_compare"}
+{"id": "p001", "source": "prod_hit", "tunnel": "sales", "text": "any non stop flights", "expect": [], "allow": [], "topic": "itinerary", "prod_delivered": 1}
+{"id": "p002", "source": "prod_hit", "tunnel": "sales", "text": "amman jordan", "expect": [], "allow": [], "topic": "routes", "prod_delivered": 1}
+{"id": "p003", "source": "prod_hit", "tunnel": "sales", "text": "before giving a phone number tell me the price so I can compare to other sites and from other airlines then if it's with in reason, I give you more details", "expect": [], "allow": ["How Pricing Works", "Price Match Guarantee"], "topic": "price_quote", "prod_delivered": 1}
+{"id": "p004", "source": "prod_hit", "tunnel": "sales", "text": "what is business vs first class?", "expect": [], "allow": [], "topic": "cabin_types", "prod_delivered": 2}
+{"id": "p005", "source": "prod_hit", "tunnel": "sales", "text": "Business class", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 2, "note": "sent in several chats: 2 entries delivered each time"}
+{"id": "p006", "source": "prod_hit", "tunnel": "sales", "text": "needs to be business class", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 1}
+{"id": "p007", "source": "prod_hit", "tunnel": "sales", "text": "London to Miami", "expect": ["Miami to London Business Class"], "allow": [], "topic": "routes", "prod_delivered": 1}
+{"id": "p008", "source": "prod_hit", "tunnel": "sales", "text": "Please look for both business class and economy class.", "expect": [], "allow": [], "topic": "economy", "prod_delivered": 1}
+{"id": "p009", "source": "prod_hit", "tunnel": "sales", "text": "looking for cheapest business airfare. No mixed class", "expect": [], "allow": ["How Pricing Works", "Current Promotions"], "topic": "price_quote", "prod_delivered": 3}
+{"id": "p010", "source": "prod_hit", "tunnel": "sales", "text": "Yes or first class but I find business class to be sufficient most of the time", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 2}
+{"id": "p011", "source": "prod_hit", "tunnel": "sales", "text": "JFK to paris", "expect": ["NYC to Paris Business Class"], "allow": [], "topic": "routes", "prod_delivered": 1}
+{"id": "p012", "source": "prod_hit", "tunnel": "sales", "text": "This is buy business class, right", "expect": [], "allow": [], "topic": "trust", "prod_delivered": 1}
+{"id": "p013", "source": "prod_hit", "tunnel": "sales", "text": "nyc to london", "expect": ["NYC to London Business Class"], "allow": [], "topic": "routes", "prod_delivered": 1}
+{"id": "p014", "source": "prod_hit", "tunnel": "sales", "text": "no, just business class fare is fine", "expect": [], "allow": ["How Pricing Works"], "topic": "fragment", "prod_delivered": 3}
+{"id": "p015", "source": "prod_hit", "tunnel": "sales", "text": "Any airlines- business class and economy with extra leg room", "expect": [], "allow": [], "topic": "itinerary", "prod_delivered": 3}
+{"id": "p016", "source": "prod_hit", "tunnel": "sales", "text": "I took japan airline last time", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 1}
+{"id": "p017", "source": "prod_hit", "tunnel": "sales", "text": "See Salzburg", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 1}
+{"id": "p018", "source": "prod_hit", "tunnel": "sales", "text": "Also is there direct flight same options to Naples ?", "expect": [], "allow": [], "topic": "itinerary", "prod_delivered": 1}
+{"id": "p019", "source": "prod_hit", "tunnel": "sales", "text": "thanks. just need reasonable business class seats", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 1}
+{"id": "p020", "source": "prod_hit", "tunnel": "sales", "text": "Still shopping around. Once found the best discounted deals either business class or economic and the airlines itenary then provide details", "expect": [], "allow": ["Current Promotions", "How Pricing Works", "Price Match Guarantee"], "topic": "negotiation", "prod_delivered": 3}
+{"id": "p021", "source": "prod_hit", "tunnel": "sales", "text": "Lax Tokyo", "expect": ["LA to Tokyo Business Class"], "allow": [], "topic": "routes", "prod_delivered": 1}
+{"id": "p022", "source": "prod_hit", "tunnel": "sales", "text": "I am actually flying to Vail but I thought fares may be more economical to lax given our exchange rate looking rfor the best deals", "expect": [], "allow": ["How Pricing Works", "Current Promotions"], "topic": "price_compare", "prod_delivered": 1}
+{"id": "p023", "source": "prod_hit", "tunnel": "sales", "text": "I am only interested in 2 round trip business class tickets on any airline any time of the year if my dates are costing more", "expect": [], "allow": ["How Pricing Works"], "topic": "best_time_to_book", "prod_delivered": 3}
+{"id": "p024", "source": "prod_hit", "tunnel": "sales", "text": "BUSINESS CLASS.", "expect": [], "allow": [], "topic": "fragment", "prod_delivered": 1, "note": "the same two words with a full stop: 1 entry delivered, not 2"}
+{"id": "w001", "source": "written", "tunnel": "sales", "text": "Do you have any deals or promotions right now?", "expect": ["Current Promotions"], "allow": [], "topic": "entry"}
+{"id": "w002", "source": "written", "tunnel": "sales", "text": "are there any special offers on business class at the moment", "expect": ["Current Promotions"], "allow": [], "topic": "entry"}
+{"id": "w003", "source": "written", "tunnel": "sales", "text": "Why do business class prices change so much?", "expect": ["How Pricing Works"], "allow": [], "topic": "entry"}
+{"id": "w004", "source": "written", "tunnel": "sales", "text": "when is the best time to book to get a lower fare", "expect": ["How Pricing Works"], "allow": [], "topic": "entry"}
+{"id": "w005", "source": "written", "tunnel": "sales", "text": "How do I book a ticket with you?", "expect": ["How to Book"], "allow": [], "topic": "entry"}
+{"id": "w006", "source": "written", "tunnel": "sales", "text": "what are the ways to make a reservation, can I do it by phone", "expect": ["How to Book"], "allow": ["Contact Information and Business Hours"], "topic": "entry"}
+{"id": "w007", "source": "written", "tunnel": "sales", "text": "business class from Los Angeles to Tokyo, which airlines fly it", "expect": ["LA to Tokyo Business Class"], "allow": [], "topic": "entry"}
+{"id": "w008", "source": "written", "tunnel": "sales", "text": "LAX to Narita how long is the flight", "expect": ["LA to Tokyo Business Class"], "allow": [], "topic": "entry"}
+{"id": "w009", "source": "written", "tunnel": "sales", "text": "which airlines fly Miami to London in business", "expect": ["Miami to London Business Class"], "allow": [], "topic": "entry"}
+{"id": "w010", "source": "written", "tunnel": "sales", "text": "MIA to Heathrow nonstop business class", "expect": ["Miami to London Business Class"], "allow": [], "topic": "entry"}
+{"id": "w011", "source": "written", "tunnel": "sales", "text": "New York to Dubai business class options", "expect": ["NYC to Dubai Business Class"], "allow": [], "topic": "entry"}
+{"id": "w012", "source": "written", "tunnel": "sales", "text": "does Emirates fly nonstop from JFK to Dubai", "expect": ["NYC to Dubai Business Class"], "allow": ["TEST AUTO-EMBED - Premium A380 Experience"], "topic": "entry"}
+{"id": "w013", "source": "written", "tunnel": "sales", "text": "business class from New York to London", "expect": ["NYC to London Business Class"], "allow": [], "topic": "entry"}
+{"id": "w014", "source": "written", "tunnel": "sales", "text": "JFK to Heathrow which airlines and how long", "expect": ["NYC to London Business Class"], "allow": [], "topic": "entry"}
+{"id": "w015", "source": "written", "tunnel": "sales", "text": "New York to Paris in business class, who flies it", "expect": ["NYC to Paris Business Class"], "allow": [], "topic": "entry"}
+{"id": "w016", "source": "written", "tunnel": "sales", "text": "JFK to CDG flight time", "expect": ["NYC to Paris Business Class"], "allow": [], "topic": "entry"}
+{"id": "w017", "source": "written", "tunnel": "sales", "text": "What payment methods do you accept?", "expect": ["Payment Options", "Payment Methods and Installments"], "allow": ["How to Book"], "topic": "entry"}
+{"id": "w018", "source": "written", "tunnel": "sales", "text": "can I pay with PayPal or a wire transfer", "expect": ["Payment Options", "Payment Methods and Installments"], "allow": ["How to Book"], "topic": "entry"}
+{"id": "w019", "source": "written", "tunnel": "sales", "text": "Do you match a lower price if I find one elsewhere?", "expect": ["Price Match Guarantee"], "allow": [], "topic": "entry"}
+{"id": "w020", "source": "written", "tunnel": "sales", "text": "I found the same flight cheaper on another site, will you beat it", "expect": ["Price Match Guarantee"], "allow": [], "topic": "entry"}
+{"id": "w021", "source": "written", "tunnel": "sales", "text": "What is business class like on the Airbus A380?", "expect": ["TEST AUTO-EMBED - Premium A380 Experience"], "allow": [], "topic": "entry"}
+{"id": "w022", "source": "written", "tunnel": "sales", "text": "which plane has the shower and the bar on board", "expect": ["TEST AUTO-EMBED - Premium A380 Experience"], "allow": ["NYC to Dubai Business Class"], "topic": "entry"}
+{"id": "w023", "source": "written", "tunnel": "sales", "text": "Is lounge access included with my business class ticket?", "expect": ["Airport Lounge Access", "Lounge Access"], "allow": [], "topic": "entry"}
+{"id": "w024", "source": "written", "tunnel": "sales", "text": "can I use the airport lounge before my flight", "expect": ["Airport Lounge Access", "Lounge Access"], "allow": [], "topic": "entry"}
+{"id": "w025", "source": "written", "tunnel": "sales", "text": "does Priority Pass work with your tickets", "expect": ["Airport Lounge Access", "Lounge Access"], "allow": [], "topic": "entry"}
+{"id": "w026", "source": "written", "tunnel": "sales", "text": "are there lounges when I arrive or only at departure", "expect": ["Airport Lounge Access", "Lounge Access"], "allow": ["Connecting Flights and Layovers"], "topic": "entry"}
+{"id": "w027", "source": "written", "tunnel": "sales", "text": "How many bags can I check in business class?", "expect": ["Business Class Baggage"], "allow": [], "topic": "entry"}
+{"id": "w028", "source": "written", "tunnel": "sales", "text": "what is the luggage allowance and the weight limit", "expect": ["Business Class Baggage"], "allow": [], "topic": "entry"}
+{"id": "w029", "source": "written", "tunnel": "sales", "text": "What is your cancellation and refund policy?", "expect": ["Cancel and Refund"], "allow": [], "topic": "entry"}
+{"id": "w030", "source": "written", "tunnel": "sales", "text": "if I cancel my ticket do I get my money back", "expect": ["Cancel and Refund"], "allow": [], "topic": "entry"}
+{"id": "w031", "source": "written", "tunnel": "sales", "text": "Can I change the date of my flight after booking?", "expect": ["Change Booking"], "allow": [], "topic": "entry"}
+{"id": "w032", "source": "written", "tunnel": "sales", "text": "how much does it cost to change my ticket", "expect": ["Change Booking"], "allow": [], "topic": "entry"}
+{"id": "w033", "source": "written", "tunnel": "sales", "text": "When does online check-in open?", "expect": ["Check-in Times and Procedures"], "allow": [], "topic": "entry"}
+{"id": "w034", "source": "written", "tunnel": "sales", "text": "how early should I get to the airport for an international flight", "expect": ["Check-in Times and Procedures"], "allow": [], "topic": "entry"}
+{"id": "w035", "source": "written", "tunnel": "sales", "text": "Will my bags be transferred automatically on a connecting flight?", "expect": ["Connecting Flights and Layovers"], "allow": [], "topic": "entry"}
+{"id": "w036", "source": "written", "tunnel": "sales", "text": "what happens if I miss my connection", "expect": ["Connecting Flights and Layovers"], "allow": [], "topic": "entry"}
+{"id": "w037", "source": "written", "tunnel": "sales", "text": "What are your business hours?", "expect": ["Contact Information and Business Hours"], "allow": [], "topic": "entry"}
+{"id": "w038", "source": "written", "tunnel": "sales", "text": "how can I reach you outside working hours for an urgent change", "expect": ["Contact Information and Business Hours"], "allow": ["Change Booking"], "topic": "entry"}
+{"id": "w039", "source": "written", "tunnel": "sales", "text": "My flight was delayed 4 hours, am I entitled to compensation?", "expect": ["Flight Delay and Cancellation Rights", "Flight Delay Compensation"], "allow": [], "topic": "entry"}
+{"id": "w040", "source": "written", "tunnel": "sales", "text": "the airline cancelled my flight, what are my rights", "expect": ["Flight Delay and Cancellation Rights", "Flight Delay Compensation"], "allow": ["Cancel and Refund"], "topic": "entry"}
+{"id": "w041", "source": "written", "tunnel": "sales", "text": "does EU261 apply to my delayed flight", "expect": ["Flight Delay and Cancellation Rights", "Flight Delay Compensation"], "allow": [], "topic": "entry"}
+{"id": "w042", "source": "written", "tunnel": "sales", "text": "can you help me claim compensation for a long delay", "expect": ["Flight Delay and Cancellation Rights", "Flight Delay Compensation"], "allow": [], "topic": "entry"}
+{"id": "w043", "source": "written", "tunnel": "sales", "text": "How can I get a receipt for my booking?", "expect": ["How to Request Receipt or Invoice"], "allow": [], "topic": "entry"}
+{"id": "w044", "source": "written", "tunnel": "sales", "text": "I need an invoice with my company name for expenses", "expect": ["How to Request Receipt or Invoice"], "allow": ["Payment Options", "Payment Methods and Installments"], "topic": "entry"}
+{"id": "w045", "source": "written", "tunnel": "sales", "text": "Can I pre-order a vegetarian meal?", "expect": ["Meal Preferences and Pre-Orders"], "allow": [], "topic": "entry"}
+{"id": "w046", "source": "written", "tunnel": "sales", "text": "do you arrange kosher or halal meals on the flight", "expect": ["Meal Preferences and Pre-Orders"], "allow": [], "topic": "entry"}
+{"id": "w047", "source": "written", "tunnel": "sales", "text": "My luggage did not arrive, what should I do?", "expect": ["Missing or Delayed Baggage Claim"], "allow": [], "topic": "entry"}
+{"id": "w048", "source": "written", "tunnel": "sales", "text": "the airline lost my bag, how do I claim", "expect": ["Missing or Delayed Baggage Claim"], "allow": [], "topic": "entry"}
+{"id": "w049", "source": "written", "tunnel": "sales", "text": "Can I pay in monthly installments?", "expect": ["Payment Methods and Installments", "Payment Options"], "allow": [], "topic": "entry"}
+{"id": "w050", "source": "written", "tunnel": "sales", "text": "is there a discount if I pay by wire transfer", "expect": ["Payment Methods and Installments"], "allow": ["Payment Options"], "topic": "entry"}
+{"id": "w051", "source": "written", "tunnel": "sales", "text": "Can I choose my seat in advance?", "expect": ["Seat Selection Options"], "allow": [], "topic": "entry"}
+{"id": "w052", "source": "written", "tunnel": "sales", "text": "do I have to pay to pick a window seat", "expect": ["Seat Selection Options"], "allow": [], "topic": "entry"}
+{"id": "w053", "source": "written", "tunnel": "sales", "text": "I need wheelchair assistance at the airport, can you arrange it?", "expect": ["Special Assistance and Accessibility"], "allow": [], "topic": "entry"}
+{"id": "w054", "source": "written", "tunnel": "sales", "text": "how do I request help for a passenger with reduced mobility", "expect": ["Special Assistance and Accessibility"], "allow": [], "topic": "entry"}
+{"id": "w055", "source": "written", "tunnel": "sales", "text": "Do you recommend travel insurance?", "expect": ["Travel Insurance Recommendations"], "allow": [], "topic": "entry"}
+{"id": "w056", "source": "written", "tunnel": "sales", "text": "what should travel insurance cover for an international trip", "expect": ["Travel Insurance Recommendations"], "allow": [], "topic": "entry"}
+{"id": "w057", "source": "written", "tunnel": "sales", "text": "Can I upgrade from economy to business at the airport?", "expect": ["Upgrade Options at Airport"], "allow": [], "topic": "entry"}
+{"id": "w058", "source": "written", "tunnel": "sales", "text": "how much is an upgrade at check-in", "expect": ["Upgrade Options at Airport"], "allow": [], "topic": "entry"}
+{"id": "w059", "source": "written", "tunnel": "sales", "text": "Do I need a visa for a layover?", "expect": ["Visa and Travel Document Requirements"], "allow": ["Connecting Flights and Layovers"], "topic": "entry"}
+{"id": "w060", "source": "written", "tunnel": "sales", "text": "how long must my passport be valid to travel", "expect": ["Visa and Travel Document Requirements"], "allow": [], "topic": "entry"}
+{"id": "w061", "source": "written", "tunnel": "sales", "text": "Is there WiFi on the flight?", "expect": ["WiFi and Entertainment on Board"], "allow": [], "topic": "entry"}
+{"id": "w062", "source": "written", "tunnel": "sales", "text": "is the internet free in business class", "expect": ["WiFi and Entertainment on Board"], "allow": [], "topic": "entry"}

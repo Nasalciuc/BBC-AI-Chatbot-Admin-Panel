@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""The KB search evaluation (26 Dec 2026): what clients ask, what the knowledge base holds, and what the search puts
+between them, at production's setting and at every other threshold.
+
+It reads two files kept beside it (dataset.py says what is in them): the KB as production had it, and questions with
+the entries that answer each. It never writes to a database and, with the default engine, never calls one.
+
+Usage (from bbc-chatbot-api/):
+  python evals/kb/run.py                       # the production model on this machine (pip install -r
+                                               # evals/kb/requirements.txt; the first run downloads the model)
+  python evals/kb/run.py --engine none         # what is asked against what the KB holds: no model needed
+  QDRANT_URL=... QDRANT_API_KEY=... python evals/kb/run.py --engine qdrant --label live     # production's index
+  python evals/kb/run.py --compare out/kb_eval_live.json      # how far the two engines' scores are from each other
+
+Prints the page (Markdown), writes out/kb_eval_<label>.json (gitignored). Exit code: 0; 1 when --baseline is given
+and this run is worse than it; 2 when it could not run (a file breaks a rule, the engine is not available).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+API = HERE.parent.parent
+sys.path.insert(0, str(API))
+
+# The search's own constants are imported from the API (app.db.qdrant), whose settings want these three names set.
+# Nothing here uses them: no database and no model provider is called.
+for _name, _value in (("SUPABASE_URL", "https://eval.invalid"), ("SUPABASE_KEY", "eval-not-a-key"),
+                      ("ANTHROPIC_API_KEY", "")):
+    os.environ.setdefault(_name, _value)
+
+from evals.kb import dataset, engine, metrics, report  # noqa: E402
+
+OUT = API / "out"
+THRESHOLDS = [round(0.30 + 0.05 * i, 2) for i in range(11)]          # 0.30 … 0.80
+
+
+def _thresholds(text: str, production: float) -> list[float]:
+    values = sorted({round(float(part), 4) for part in text.split(",") if part.strip()} | {round(production, 4)})
+    if not values or values[0] < 0 or values[-1] > 1:
+        raise ValueError("thresholds are cosine similarities between 0 and 1")
+    return values
+
+
+def _score_table(rankings: dict[str, list[tuple[str, float]]]) -> dict[str, dict[str, float]]:
+    return {qid: {entry_id: round(score, 5) for entry_id, score in ranking} for qid, ranking in rankings.items()}
+
+
+def _engines_apart(mine: dict, other: dict) -> dict:
+    """How far two runs' similarities are from each other, over the (question, entry) pairs both scored."""
+    gaps = [abs(score - other[qid][entry_id])
+            for qid, row in mine.items() if qid in other
+            for entry_id, score in row.items() if entry_id in other[qid] and score >= 0 and other[qid][entry_id] >= 0]
+    if not gaps:
+        return {"pairs": 0}
+    return {"pairs": len(gaps), "largest": round(max(gaps), 4), "mean": round(sum(gaps) / len(gaps), 4),
+            "over_0.02": sum(1 for g in gaps if g > 0.02)}
+
+
+def build(snapshot: dataset.Snapshot, questions: list[dataset.Question], thresholds: list[float],
+          embedder=None, live=None, label: str = "local") -> dict:
+    """The whole report as a dict. `embedder` runs the model here, `live` asks production's index; with neither,
+    only the part that needs no search."""
+    result: dict = {"label": label, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "engine": None, "content": metrics.content_report(snapshot, questions)}
+    entries = list(snapshot.entries)
+    texts = [q.text for q in questions]
+    if live is not None:
+        rankings = dict(zip((q.id for q in questions), live.rankings(entries, texts)))
+        result["engine"] = live.name
+        indexed = live.indexed()
+        ids = {e.id for e in entries}
+        # The index keeps each entry's words beside its vector (app.db.qdrant._upsert_sync): where they differ from
+        # the snapshot's, the entry was edited after the snapshot, or the index was never told.
+        differ = [e.title for e in entries if e.id in indexed and any(
+            indexed[e.id].get(key) != value
+            for key, value in (("title", e.title), ("content", e.content), ("tunnel", e.tunnel)))]
+        result["index"] = {"points": len(indexed), "entries": len(entries),
+                           "not_indexed": sorted(e.title for e in entries if e.id not in indexed),
+                           "not_in_snapshot": len([i for i in indexed if i not in ids]),
+                           "differ": sorted(differ)}
+    elif embedder is not None:
+        vectors = engine.entry_vectors(entries, embedder)
+        rankings = dict(zip((q.id for q in questions), engine.local_rankings(entries, texts, embedder, vectors)))
+        result["engine"] = embedder.name
+        result["duplicates"] = engine.near_duplicates(entries, vectors)
+    else:
+        return result
+    production = metrics.production_setting()
+    for name, setting in (("production", production),
+                          ("no_filter", metrics.Setting(False, production.threshold, production.limit))):
+        evaluated = metrics.evaluate(questions, rankings, snapshot, setting)
+        if name == "production":
+            result["noisy"] = metrics.noisy_entries(evaluated["outcomes"])
+            result["agreement"] = metrics.agreement(questions, evaluated["outcomes"], rankings, snapshot,
+                                                    production.limit)
+        evaluated["outcomes"] = [asdict(o) for o in evaluated["outcomes"]]
+        result[name] = evaluated
+    result["sweep"] = metrics.sweep(questions, rankings, snapshot, thresholds, production.limit)
+    result["scores"] = _score_table(rankings)
+    return result
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--engine", choices=("local", "qdrant", "none"), default="local")
+    ap.add_argument("--label", default="local")
+    ap.add_argument("--thresholds", default=",".join(f"{t:.2f}" for t in THRESHOLDS))
+    ap.add_argument("--cache", default=os.environ.get("FASTEMBED_CACHE_PATH"), help="where the model file is kept")
+    ap.add_argument("--offline", action="store_true", help="never download the model: use the cache or stop")
+    ap.add_argument("--summary", default=None, help="append the page to this file (CI: $GITHUB_STEP_SUMMARY)")
+    ap.add_argument("--baseline", default=None, help="a baseline file: exit 1 when this run is worse than it")
+    ap.add_argument("--write-baseline", default=None, help="write this run's numbers as the new baseline")
+    ap.add_argument("--compare", default=None, help="another run's JSON: how far apart the two sets of scores are")
+    args = ap.parse_args(argv)
+
+    snapshot, questions = dataset.load_snapshot(), dataset.load_questions()
+    wrong = dataset.problems(snapshot, questions)
+    if wrong:
+        print("The evaluation's own files break a rule (evals/kb/dataset.py): nothing run.")
+        for line in wrong:
+            print(f"  - {line}")
+        return 2
+    try:
+        thresholds = _thresholds(args.thresholds, metrics.production_setting().threshold)
+    except ValueError as e:
+        print(f"--thresholds: {e}")
+        return 2
+
+    embedder = live = None
+    try:
+        if args.engine == "local":
+            embedder = engine.FastEmbedder(cache_dir=args.cache, local_files_only=args.offline)
+        elif args.engine == "qdrant":
+            live = engine.QdrantEngine()
+        result = build(snapshot, questions, thresholds, embedder=embedder, live=live, label=args.label)
+    except engine.EngineUnavailable as e:
+        print(f"The engine could not run: {e}")
+        return 2
+    except Exception as e:  # the live index refused or could not be reached: said, never a half report
+        if args.engine != "qdrant":
+            raise
+        print(f"The live index could not be read ({type(e).__name__}): nothing reported.")
+        return 2
+
+    code = 0
+    searched = result.get("production") is not None
+    if args.compare and searched:
+        other = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+        result["engines_apart"] = {"other": other.get("engine"),
+                                   **_engines_apart(result["scores"], other.get("scores") or {})}
+    if searched:
+        # The few numbers a later run is held to, kept in the report and printed below: a baseline file is these
+        # lines, whoever writes it.
+        current = result["numbers"] = report.baseline_of(result)
+        if args.baseline and Path(args.baseline).exists():
+            lines, worse = report.compare(json.loads(Path(args.baseline).read_text(encoding="utf-8")), current)
+            result["baseline"] = {"file": args.baseline, "lines": lines, "worse": worse}
+            code = 1 if worse else 0
+        elif args.baseline:
+            result["baseline"] = {"file": args.baseline, "worse": [],
+                                  "lines": [f"{args.baseline} does not exist yet: nothing to compare with"]}
+        if args.write_baseline:
+            Path(args.write_baseline).write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+
+    page = report.render(result, questions)
+    if result.get("engines_apart"):
+        apart = result["engines_apart"]
+        page += (f"\n### The two engines\n\nAgainst {apart['other']}: " + (
+            f"{apart['pairs']} similarities compared, the largest gap {apart['largest']}, the mean {apart['mean']}, "
+            f"{apart['over_0.02']} more than 0.02 apart.\n" if apart["pairs"] else "nothing in common to compare.\n"))
+    print(page)
+    OUT.mkdir(exist_ok=True)
+    path = OUT / f"kb_eval_{re.sub(r'[^A-Za-z0-9._-]', '_', args.label)}.json"
+    path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Report: {path}")
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as f:
+            f.write(page)
+    if searched:
+        print("This run's numbers (what --write-baseline writes): " + json.dumps(result["numbers"], sort_keys=True))
+    if code:
+        print("WORSE THAN THE BASELINE:")
+        for line in result["baseline"]["worse"]:
+            print(f"  - {line}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
