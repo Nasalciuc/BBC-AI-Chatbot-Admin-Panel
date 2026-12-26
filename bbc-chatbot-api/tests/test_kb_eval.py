@@ -74,7 +74,8 @@ class WordsEmbedder:
 
 class TestTheFilesKeepTheirRules:
     def test_the_snapshot_and_the_questions_in_the_repository_are_clean(self):
-        assert dataset.problems(dataset.load_snapshot(), dataset.load_questions()) == []
+        assert dataset.problems(dataset.load_corpus(), dataset.load_questions()) == []
+        assert dataset.snapshot_problems(dataset.load_snapshot()) == []
 
     def test_every_source_is_there_and_ids_say_which(self):
         questions = dataset.load_questions()
@@ -192,8 +193,55 @@ class TestTheFilesKeepTheirRules:
         assert 'order by id collate "C"' in sql and "where e.is_active" in sql
         doc = json.loads(dataset.SNAPSHOT.read_text(encoding="utf-8"))
         assert set(doc) == {"taken_at", "source", "fingerprint", "entries"}
-        assert all(set(e) == set(Entry.__dataclass_fields__) for e in doc["entries"])
+        assert all(set(e) == set(dataset._FILE_FIELDS) for e in doc["entries"])
         assert doc["fingerprint"] == dataset.fingerprint(dataset.load_snapshot().entries)
+        # The FAQ seeded beside the database's entries is no part of the file, nor of its fingerprint.
+        assert dataset.fingerprint(dataset.load_corpus().entries) == doc["fingerprint"]
+
+    def test_the_faq_a_script_wrote_into_the_index_is_part_of_what_is_searched(self):
+        """scripts/seed_faq.py put 29 answers straight into Qdrant (4 May 2026): in production's index, in no table.
+        The evaluation reads them out of the script (it is parsed, never run) and gives them the ids it gave them."""
+        faq = dataset.seeded_faq()
+        corpus = dataset.load_corpus()
+        assert len(faq) == 29 and all(e.origin == "seed_faq" and e.tunnel == "sales" for e in faq)
+        assert len(corpus.entries) == len(dataset.load_snapshot().entries) + 29
+        assert {e.origin for e in corpus.entries} == {"kb", "seed_faq"}
+        assert "FAQ: What is business class?" in corpus.by_title()
+        assert len({e.id for e in corpus.entries}) == len(corpus.entries)
+
+    def test_a_seeded_answer_has_the_id_the_script_gives_it(self, monkeypatch):
+        """The id is what ties an answer here to its point in the live index. The script's own function is the
+        reference: it is run here once, with its .env loading switched off."""
+        import importlib.util
+
+        import dotenv
+
+        monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
+        spec = importlib.util.spec_from_file_location("_seed_faq_under_test", dataset.SEED_FAQ)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert [(e.id, e.title, e.content) for e in dataset.seeded_faq()] == [
+            (module.generate_id(row["title"]), row["title"], row["content"]) for row in module.FAQ_ENTRIES]
+
+    def test_a_script_without_its_list_is_said_not_guessed(self, tmp_path):
+        other = tmp_path / "seed_faq.py"
+        other.write_text("ENTRIES = []\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="no longer defines FAQ_ENTRIES"):
+            dataset.seeded_faq(other)
+
+    def test_only_the_databases_entries_need_their_two_written_questions(self):
+        seeded = Entry(_id(50), "sales", "FAQ: Service fee?", "Q: Do you have a service fee?\nA: No.",
+                       origin="seed_faq")
+        corpus = Snapshot(SNAP.taken_at, SNAP.entries + (seeded,), SNAP.fingerprint)
+        found = dataset.question_problems(corpus, [])
+        assert not any("FAQ: Service fee?" in line for line in found)
+        assert any("entry 'How to Book': 0 written question(s)" in line for line in found)
+        assert dataset.snapshot_problems(corpus) == []            # and the fingerprint is the database's alone
+
+    def test_an_origin_that_is_not_one(self):
+        bad = Snapshot(SNAP.taken_at, SNAP.entries + (Entry(_id(51), "sales", "X", "y", origin="forum"),),
+                       SNAP.fingerprint)
+        assert any("origin 'forum'" in line for line in dataset.snapshot_problems(bad))
 
     def test_a_line_that_is_not_json_names_its_place(self, tmp_path):
         f = tmp_path / "q.jsonl"
@@ -380,7 +428,22 @@ class TestAgainstWhatProductionDelivered:
         questions = [_q("c1", "what are the fares")]
         result = metrics.evaluate(questions, {"c1": self.RANKINGS["c1"]}, SNAP, PROD)
         assert metrics.agreement(questions, result["outcomes"], self.RANKINGS, SNAP) == {
-            "known": 0, "same_count": 0, "same_side": 0, "different": []}
+            "known": 0, "same_count": 0, "same_side": 0, "different": [], "nothing_near": []}
+
+    def test_an_entry_production_delivered_that_nothing_known_is_near(self):
+        """"amman jordan" got an entry in production and the best score here is 0.27: no entry in any file is about
+        Amman, so the index holds one that is. A near miss (0.58) says nothing of the kind."""
+        questions = [_q("c1", "amman jordan", delivered=1), _q("c2", "what are the fares", delivered=1),
+                     _q("c3", "see salzburg", delivered=0)]
+        rankings = {"c1": _ranking(london=0.27, pricing=0.2, book=0.1),
+                    "c2": _ranking(pricing=0.58, book=0.3, london=0.1),
+                    "c3": _ranking(london=0.24, pricing=0.2, book=0.1)}
+        result = metrics.evaluate(questions, rankings, SNAP, PROD)
+        agreed = metrics.agreement(questions, result["outcomes"], rankings, SNAP)
+        assert agreed["nothing_near"] == ["c1"] and len(agreed["different"]) == 2
+        page = "\n".join(report._agreement_lines(agreed, {q.id: q for q in questions}))
+        assert "For 1 of the others production delivered an entry although nothing known here" in page
+        assert "scripts/auto_learn.py" in page and "--dump-index" in page
 
     def test_the_page_says_how_many_agree_and_lists_the_rest(self):
         result = {"engine": "test", "content": metrics.content_report(SNAP, self.QUESTIONS), "sweep": [],
@@ -408,10 +471,29 @@ class TestWhatIsAskedAgainstWhatTheKbHolds:
 
     def test_the_share_with_an_entry_and_the_ones_hidden_in_another_tunnel(self):
         content = metrics.content_report(SNAP, self.QUESTIONS)
-        assert content["entries"] == {"all": 5, "sales": 3, "support": 2}
+        assert content["entries"] == {"all": 5, "sales": 3, "support": 2} and content["index_only"] == {}
         assert (content["chat_questions"], content["chat_with_an_entry"]) == (7, 3)
+        assert content["chat_answered_by_the_database"] == 2
+        assert content["chat_answered_only_by_index_only"] == 0
         assert content["chat_with_an_entry_only_in_another_tunnel"] == 1
         assert content["chat_tunnels"] == {"sales": 7}
+
+    def test_where_the_answer_is_the_database_a_scripts_faq_or_another_tunnel(self):
+        fee = Entry(_id(60), "sales", "FAQ: Service fee?", "Q: Is there a fee?\nA: No.", origin="seed_faq")
+        corpus = Snapshot(SNAP.taken_at, SNAP.entries + (fee,), SNAP.fingerprint)
+        questions = [
+            _q("c1", "is there a fee", expect=["FAQ: Service fee?"]),                       # only the script's FAQ
+            _q("c2", "how do I book and is there a fee", expect=["How to Book", "FAQ: Service fee?"]),   # database
+            _q("c3", "refund policy", expect=["Refunds"]),                                  # another tunnel
+            _q("c4", "refunds and fees", expect=["Refunds", "FAQ: Service fee?"]),          # the FAQ is reachable
+        ]
+        content = metrics.content_report(corpus, questions)
+        assert content["entries"]["all"] == 5 and content["index_only"] == {"seed_faq": 1}
+        assert (content["chat_answered_by_the_database"], content["chat_answered_only_by_index_only"],
+                content["chat_with_an_entry_only_in_another_tunnel"]) == (1, 2, 1)
+        page = "\n".join(report._content_lines(content, None))
+        assert "1 FAQ answers that `scripts/seed_faq.py` wrote straight into the index" in page
+        assert "1 from the database's entries, 2 only from the script's FAQ, and 1 only from entries of another" in page
 
     def test_topics_nobody_wrote_an_entry_for_most_asked_first(self):
         content = metrics.content_report(SNAP, self.QUESTIONS)
@@ -420,6 +502,13 @@ class TestWhatIsAskedAgainstWhatTheKbHolds:
     def test_entries_real_questions_never_ask_for_written_ones_do_not_count(self):
         content = metrics.content_report(SNAP, self.QUESTIONS)
         assert content["entries_no_real_question_asks_for"] == ["Baggage", "How Pricing Works"]
+
+    def test_age_tests_and_amounts_are_said_of_the_databases_entries_only(self):
+        seeded = Entry(_id(61), "sales", "TEST seeded", "Costs $50.", origin="seed_faq")
+        corpus = Snapshot(SNAP.taken_at, SNAP.entries + (seeded,), SNAP.fingerprint)
+        content = metrics.content_report(corpus, [])
+        assert content["test_entries"] == [] and content["entries_stating_an_amount"] == []
+        assert "TEST seeded" not in content["entries_no_real_question_asks_for"]
 
     def test_age_test_entries_and_amounts(self):
         snapshot = Snapshot("2026-12-26", (
@@ -552,12 +641,63 @@ class TestProductionsOwnIndex:
             engine.QdrantEngine()
 
 
+class TestTheStandInForTheQdrantAddress:
+    """LocalQdrant answers the request production sends, so production's own search code can run on it."""
+
+    def _stand_in(self):
+        return engine.LocalQdrant(list(SNAP.entries), WordsEmbedder())
+
+    def test_productions_search_runs_on_it_unchanged(self, monkeypatch):
+        stand_in = self._stand_in()
+        monkeypatch.setattr(qdrant, "_get_client", lambda: stand_in)
+        monkeypatch.setattr(qdrant, "SCORE_THRESHOLD", 0.2)
+        before = dict(qdrant.QDRANT_HEALTH)
+        try:
+            found = qdrant._search_sync("book in the chat, by phone or by e-mail", tunnel="sales", limit=3)
+        finally:
+            qdrant.QDRANT_HEALTH.clear()
+            qdrant.QDRANT_HEALTH.update(before)
+        assert found[0]["id"] == BOOK.id and found[0]["title"] == "How to Book"
+        assert found[0]["content"] == BOOK.content and 0.2 <= found[0]["score"] <= 1.0001
+        assert stand_in.searches == 1
+
+    def test_the_tunnel_filter_and_the_limit_are_honoured(self):
+        stand_in = self._stand_in()
+        everything = stand_in.post("/collections/kb/points/query", json=qdrant.query_body("bags", None, 64)).json()
+        sales = stand_in.post("/collections/kb/points/query", json=qdrant.query_body("bags", "sales", 2)).json()
+        assert len(everything["result"]["points"]) == len(SNAP.entries)
+        assert [p["payload"]["tunnel"] for p in sales["result"]["points"]] == ["sales", "sales"]
+        scores = [p["score"] for p in everything["result"]["points"]]
+        assert scores == sorted(scores, reverse=True)
+
+    def test_it_ranks_as_the_evaluation_does(self):
+        """One model, one text for an entry, one cosine: the suite's search and the evaluation's cannot disagree."""
+        text = "a full refund within a day"
+        answer = self._stand_in().post("/x/points/query", json=qdrant.query_body(text, None, 64)).json()
+        ranking = engine.local_rankings(list(SNAP.entries), [text], WordsEmbedder())[0]
+        assert [(p["id"], round(p["score"], 9)) for p in answer["result"]["points"]] == [
+            (i, round(s, 9)) for i, s in ranking]
+
+    def test_a_threshold_in_the_request_is_honoured_too(self):
+        body = {**qdrant.query_body("refund", None, 64), "score_threshold": 0.99}
+        assert self._stand_in().post("/x/points/query", json=body).json() == {"result": {"points": []}}
+
+    def test_any_other_request_is_answered_with_nothing(self):
+        stand_in = self._stand_in()
+        for answer in (stand_in.post("/collections/kb/index", json={"field_name": "tunnel"}),
+                       stand_in.put("/collections/kb/points", json={}), stand_in.get("/collections/kb"),
+                       stand_in.delete("/collections/kb")):
+            answer.raise_for_status()
+            assert answer.json() == {"result": {}} and answer.status_code == 200
+        assert stand_in.searches == 0
+
+
 # ── the report and the run ───────────────────────────────────────
 
 
 @pytest.fixture
 def real_files():
-    return dataset.load_snapshot(), dataset.load_questions()
+    return dataset.load_corpus(), dataset.load_questions()
 
 
 class TestTheReport:
@@ -699,6 +839,31 @@ class TestTheCommand:
         monkeypatch.setattr(engine, "QdrantEngine", lambda: broken)
         assert run.main(["--engine", "qdrant"]) == 2
         assert "could not be read (ConnectionError)" in capsys.readouterr().out and not out.exists()
+
+    def test_the_live_index_can_be_written_out_whole(self, out, capsys, monkeypatch, tmp_path):
+        """What no file knows (the site's pages a script crawled into the index) can only be read from the index."""
+        corpus = dataset.load_corpus()
+        live = MagicMock()
+        live.name = "qdrant:test"
+        live.rankings.side_effect = lambda entries, texts: [[(e.id, 0.1) for e in entries] for _ in texts]
+        live.indexed.return_value = {
+            "b-chunk": {"title": "Amman", "content": "Flights to Amman.", "tunnel": "sales",
+                        "source": "website_crawl", "source_url": "https://buybusinessclass.com/amman",
+                        "crawled_at": "2026-05-04", "category_id": "routes"},
+            corpus.entries[0].id: {"title": corpus.entries[0].title, "content": corpus.entries[0].content,
+                                   "tunnel": corpus.entries[0].tunnel},
+        }
+        monkeypatch.setattr(engine, "QdrantEngine", lambda: live)
+        dump = tmp_path / "index.json"
+        assert run.main(["--engine", "qdrant", "--dump-index", str(dump)]) == 0
+        points = json.loads(dump.read_text(encoding="utf-8"))
+        assert [p["id"] for p in points] == sorted(p["id"] for p in points) and len(points) == 2
+        chunk = next(p for p in points if p["id"] == "b-chunk")
+        assert chunk == {"id": "b-chunk", "title": "Amman", "content": "Flights to Amman.", "tunnel": "sales",
+                         "source": "website_crawl", "source_url": "https://buybusinessclass.com/amman",
+                         "crawled_at": "2026-05-04"}
+        said = capsys.readouterr().out
+        assert "Index: 2 points written" in said and "In the index and not in the snapshot: 1." in said
 
     def test_the_baseline_is_written_then_held_to(self, out, capsys, monkeypatch, tmp_path):
         monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())

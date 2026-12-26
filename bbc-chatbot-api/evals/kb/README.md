@@ -5,8 +5,11 @@ clienții cu adevărat, și ce parte din ce întreabă ei există de fapt în KB
 
 ## Ce citește
 
-- **`kb_snapshot.json`**: KB-ul așa cum îl avea producția într-o zi, toate intrările active, cuvânt cu cuvânt. Este
-  exact ce întoarce `snapshot.sql`, salvat neschimbat.
+- **`kb_snapshot.json`**: KB-ul din baza de date, adică ce arată panoul de admin, așa cum îl avea producția într-o
+  zi: toate intrările active, cuvânt cu cuvânt. Este exact ce întoarce `snapshot.sql`, salvat neschimbat.
+- **`scripts/seed_faq.py`**: 29 de răspunsuri FAQ pe care un script le-a scris direct în indexul de căutare, pe
+  4 mai 2026. Nu sunt în nicio tabelă și nu apar în panoul de admin, dar căutarea din producție le livrează ca pe
+  orice intrare. Evaluarea le citește din lista scriptului (îl parsează, nu îl rulează) și caută peste amândouă.
 - **`questions.jsonl`**: mesaje, câte unul pe linie, fiecare cu intrările care îi răspund. Trei surse:
   - `chat`: un eșantion aleator din întrebările scrise de clienți, citite una câte una;
   - `prod_hit`: ce scrisese clientul când căutarea din producție a pus o intrare în fața modelului;
@@ -52,6 +55,22 @@ Că cele două dau aceleași scoruri e o presupunere, verificată în două felu
 motorul cu câte a livrat producția. Cu cheie: `--engine qdrant --label live`, apoi
 `python evals/kb/run.py --compare out/kb_eval_live.json`.
 
+## Ce e în index și nu e în niciun fișier
+
+Verificarea de mai sus a arătat că indexul din producție conține mai mult decât baza de date: întâi cele 29 de
+răspunsuri FAQ (cu ele, motorul local livrează cât producția la 49 din 62 de mesaje, față de 41 fără ele), apoi
+pagini ale site-ului, tăiate în bucăți de `scripts/auto_learn.py`. Producția a livrat câte o intrare la mesaje ca
+„amman jordan” sau „See Salzburg”, de care nicio intrare cunoscută nu e nici pe departe aproape.
+
+Bucățile de site nu sunt în niciun fișier. Se citesc doar din index:
+
+```bash
+QDRANT_URL=... QDRANT_API_KEY=... python evals/kb/run.py --engine qdrant --dump-index out/kb_index.json
+```
+
+Fișierul are fiecare punct din index, cu id, titlu, text, tunnel și sursă. E text al firmei (intrări de KB,
+răspunsuri FAQ, pagini proprii), fără date de clienți.
+
 ## Ce înseamnă rândurile
 
 Căutarea din producție are trei lucruri fixate în cod: caută doar în intrările din tunnel-ul chatului, cere un scor
@@ -89,3 +108,5 @@ legătură.
   restul doar acolo unde producția a livrat ceva.
 - **Dacă o intrare spune adevărul.** O intrare veche, găsită perfect, e tot veche. Pagina arată vârsta intrărilor,
   intrările de test, cele care conțin sume și perechile care spun aproape același lucru; textele le revede un om.
+- **Bucățile de site din index.** Până nu sunt citite din index (vezi mai sus), cifrele descriu căutarea peste
+  intrările cunoscute: baza de date și FAQ-ul scriptului.

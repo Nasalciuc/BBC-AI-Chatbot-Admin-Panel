@@ -37,17 +37,27 @@ def _counts_table(by_source: dict) -> list[str]:
 def _content_lines(content: dict, duplicates: Optional[list[dict]]) -> list[str]:
     n = content["chat_questions"]
     with_entry = content["chat_with_an_entry"]
-    hidden = content["chat_with_an_entry_only_in_another_tunnel"]
     entries = content["entries"]
     tunnels = ", ".join(f"{count} {name}" for name, count in entries.items() if name != "all")
+    seeded = content.get("index_only") or {}
     lines = [
         "### What clients ask and what the KB holds",
         "",
         "No search is involved in this part: it is true whatever the engine and the threshold.",
         "",
-        f"- The KB: {entries['all']} entries ({tunnels}), as production had it on {content['snapshot']}.",
-        f"- Of {n} questions from chats, {with_entry} ({_pct(with_entry, n)}) have an entry that answers them. For "
-        f"{hidden} of those the entry sits in another tunnel than the chat's, where the search does not look.",
+        f"- The KB in the database, which is what the admin panel shows: {entries['all']} entries ({tunnels}), as "
+        f"production had them on {content['snapshot']}.",
+    ]
+    if seeded.get("seed_faq"):
+        lines.append(f"- In the search index and in no table: {seeded['seed_faq']} FAQ answers that "
+                     "`scripts/seed_faq.py` wrote straight into the index (4 May 2026). Nobody can see or edit "
+                     "them in the admin panel, and the search delivers them like any entry.")
+    lines += [
+        f"- Of {n} questions from chats, {with_entry} ({_pct(with_entry, n)}) have an entry that answers them: "
+        f"{content['chat_answered_by_the_database']} from the database's entries, "
+        f"{content['chat_answered_only_by_index_only']} only from the script's FAQ, and "
+        f"{content['chat_with_an_entry_only_in_another_tunnel']} only from entries of another tunnel than the "
+        "chat's, where the search does not look.",
         "- The chats in the sample ran in: "
         + ", ".join(f"`{tunnel}` ({count})" for tunnel, count in content["chat_tunnels"].items()) + ".",
     ]
@@ -59,9 +69,10 @@ def _content_lines(content: dict, duplicates: Optional[list[dict]]) -> list[str]
     if fragments:
         lines.append(f"- {fragments} more are fragments: they mean something only after the message before them.")
     never = content["entries_no_real_question_asks_for"]
-    lines.append(f"- {len(never)} of {entries['all']} entries are asked for by no real question in the sample.")
+    lines.append(f"- {len(never)} of the database's {entries['all']} entries are asked for by no real question in "
+                 "the sample.")
     if content["newest_edit"]:
-        lines.append(f"- The newest edit of any entry is {content['newest_edit']}, "
+        lines.append(f"- The newest edit of any entry in the database is {content['newest_edit']}, "
                      f"{content['days_since_newest_edit']} days before the snapshot.")
     if content["test_entries"]:
         lines.append("- Test entries that clients can be answered from: "
@@ -130,6 +141,14 @@ def _agreement_lines(agreement: dict, questions: dict[str, Question]) -> list[st
              "delivered when a client wrote exactly these words (`prod_delivered`). At production's setting this "
              f"engine delivers exactly as many for {_of(agreement['same_count'], known)}, and agrees on whether "
              f"anything is delivered at all for {_of(agreement['same_side'], known)}."]
+    near = agreement.get("nothing_near") or []
+    if near:
+        lines += ["", f"For {len(near)} of the others production delivered an entry although nothing known here is "
+                      "anywhere near the message (this engine's best score is far under the threshold): the index "
+                      "holds entries that are in neither the database nor the FAQ script. The one script that "
+                      "writes other content into this index is `scripts/auto_learn.py` (the site's pages, in "
+                      "chunks); their words are in no file. `run.py --engine qdrant --dump-index` reads them "
+                      "from the index itself."]
     if agreement["different"]:
         lines += ["", "| message | production delivered | this engine delivers | its three best scores |",
                   "|---|---|---|---|"]

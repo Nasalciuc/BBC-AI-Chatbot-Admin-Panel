@@ -1,8 +1,14 @@
-"""The two files the evaluation reads, and the rules both must keep.
+"""What the evaluation reads, and the rules it must keep.
 
 kb_snapshot.json   the knowledge base as production had it on a day: every active entry, word for word. It is what
                    snapshot.sql returns, saved unchanged; its fingerprint is checked, so an entry is corrected in
                    the knowledge base and the file refreshed, never edited here.
+scripts/seed_faq.py   29 FAQ answers a script wrote straight into the search index on 4 May 2026. They are in no
+                   table and on no admin screen, and production's search delivers them (26 Dec 2026: adding them
+                   here took the engine's agreement with production from 41 to 49 of 62 messages). The search is
+                   measured over both: `load_corpus()`. An entry's `origin` says which it is.
+                   What is still missing is whatever scripts/auto_learn.py wrote: the site's pages, in chunks. Their
+                   words are in no file; `run.py --engine qdrant --dump-index` reads them from the index itself.
 questions.jsonl    messages asked of it, one JSON object a line, each saying which entries answer it:
                      source   chat      a random sample of the question-like messages clients wrote (read one by one)
                               prod_hit  what the client had written when production's search delivered an entry
@@ -23,9 +29,11 @@ must be too.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
@@ -33,6 +41,8 @@ from typing import Iterable, Optional
 HERE = Path(__file__).resolve().parent
 SNAPSHOT = HERE / "kb_snapshot.json"
 QUESTIONS = HERE / "questions.jsonl"
+SEED_FAQ = HERE.parent.parent / "scripts" / "seed_faq.py"
+ORIGINS = ("kb", "seed_faq")        # kb: public.kb_entries, what the admin panel shows | seed_faq: in the index only
 
 SOURCES = ("chat", "prod_hit", "written")
 REAL_SOURCES = ("chat", "prod_hit")
@@ -57,6 +67,10 @@ class Entry:
     category: str = ""
     updated: str = ""
     created: str = ""
+    origin: str = "kb"
+
+
+_FILE_FIELDS = ("id", "tunnel", "title", "content", "category", "updated", "created")      # what snapshot.sql prints
 
 
 @dataclass(frozen=True)
@@ -73,9 +87,10 @@ class Snapshot:
 
 
 def fingerprint(entries: Iterable[Entry]) -> str:
-    """What snapshot.sql computes in the database: the md5 of every entry's fields, in the order of their ids."""
+    """What snapshot.sql computes in the database: the md5 of every entry's fields, in the order of their ids. Only
+    the database's entries count: the FAQ a script wrote into the index is no part of the file."""
     lines = ["|".join((e.id, e.tunnel, e.title, e.content, e.category, e.updated, e.created))
-             for e in sorted(entries, key=lambda e: e.id)]
+             for e in sorted(entries, key=lambda e: e.id) if e.origin == "kb"]
     return hashlib.md5("\n".join(lines).encode("utf-8")).hexdigest()
 
 
@@ -96,9 +111,34 @@ def load_snapshot(path: Path = SNAPSHOT) -> Snapshot:
     doc = json.loads(Path(path).read_text(encoding="utf-8"))
     return Snapshot(
         taken_at=str(doc.get("taken_at", "")),
-        entries=tuple(Entry(**{k: str(e.get(k, "")) for k in Entry.__dataclass_fields__}) for e in doc["entries"]),
+        entries=tuple(Entry(**{k: str(e.get(k, "")) for k in _FILE_FIELDS}) for e in doc["entries"]),
         fingerprint=str(doc.get("fingerprint", "")),
     )
+
+
+def seeded_faq_id(title: str) -> str:
+    """The id scripts/seed_faq.py gives a FAQ answer in the index (its generate_id): a uuid made from the title."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"bbc-faq:{title}"))
+
+
+def seeded_faq(path: Path = SEED_FAQ) -> tuple[Entry, ...]:
+    """The FAQ answers scripts/seed_faq.py puts in the index, with the ids it gives them. Read out of the script's
+    own list, so there is one copy of their words; the script is parsed, never run (running it loads a .env and
+    is how the answers are written to Qdrant)."""
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "FAQ_ENTRIES" for t in node.targets):
+            rows = ast.literal_eval(node.value)
+            return tuple(Entry(id=seeded_faq_id(e["title"]), tunnel=e["tunnel"], title=e["title"],
+                               content=e["content"], category=str(e.get("category_id", "")), origin="seed_faq")
+                         for e in rows)
+    raise ValueError(f"{Path(path).name} no longer defines FAQ_ENTRIES: the FAQ seeded into the index is unknown")
+
+
+def load_corpus(path: Path = SNAPSHOT) -> Snapshot:
+    """Everything known to be in production's index: the database's entries and the FAQ seeded beside them."""
+    snapshot = load_snapshot(path)
+    return Snapshot(snapshot.taken_at, snapshot.entries + seeded_faq(), snapshot.fingerprint)
 
 
 def load_questions(path: Path = QUESTIONS) -> list[Question]:
@@ -145,6 +185,8 @@ def snapshot_problems(snapshot: Snapshot) -> list[str]:
         where = f"snapshot entry {e.title!r}"
         if not _UUID.fullmatch(e.id):
             found.append(f"{where}: id is not a uuid")
+        if e.origin not in ORIGINS:
+            found.append(f"{where}: origin {e.origin!r}")
         if e.tunnel not in TUNNELS:
             found.append(f"{where}: tunnel {e.tunnel!r}")
         if not e.title.strip() or not e.content.strip():
@@ -206,7 +248,8 @@ def question_problems(snapshot: Snapshot, questions: list[Question]) -> list[str
             for title in q.expect:
                 asked[title] = asked.get(title, 0) + 1
     for e in snapshot.entries:
-        if asked.get(e.title, 0) < WRITTEN_PER_ENTRY:
+        # The database's entries only: a seeded FAQ answer carries its own question, so it is found by it.
+        if e.origin == "kb" and asked.get(e.title, 0) < WRITTEN_PER_ENTRY:
             found.append(f"entry {e.title!r}: {asked.get(e.title, 0)} written question(s) expect it, "
                          f"{WRITTEN_PER_ENTRY} needed")
     return found
