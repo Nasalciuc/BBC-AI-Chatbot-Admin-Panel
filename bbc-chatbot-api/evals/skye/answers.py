@@ -92,7 +92,8 @@ def scenarios(doc: dict, questions: Sequence, *, model: str, kb: str, only: Opti
             "topic": question.topic, "kb_expected": list(question.expect),
             "source": f"{question.source} question {question.id} (evals/kb/questions.jsonl)",
             "init": {"metadata": {"site": doc.get("site", "bbc")}},
-            "steps": [{"say": question.text, "expect": expect}],
+            # measure_model: with the model on, the runner also counts whether the model wrote the reply.
+            "steps": [{"say": question.text, "expect": expect, "measure_model": True}],
         })
     return out
 
@@ -228,17 +229,36 @@ def to_read(results: Sequence[dict]) -> list[dict]:
 
 
 def summarize(results: Sequence[dict], *, label: str, model: str, kb: str, judge: bool,
-              cost: Optional[dict] = None, capped: int = 0) -> dict:
-    """The run's numbers (plain JSON), from what was played."""
+              cost: Optional[dict] = None, capped: int = 0, whole: bool = True) -> dict:
+    """The run's numbers (plain JSON), from what was played. `whole`: every question of the file was asked for
+    (no --only): only then can the run be called broken for having measured nothing."""
     played = [r for r in results if r.get("verdict") not in ("skipped", "capped")]
     return {
-        "label": label, "model": model, "kb": kb, "judge": judge,
+        "label": label, "model": model, "kb": kb, "judge": judge, "whole": whole,
         "questions": len(played), "capped": capped,
         "verdicts": {v: sum(1 for r in played if r.get("verdict") == v) for v in ("pass", "fail", "block")},
         "rates": rates(played), "judged": judged(played) if judge else None,
         "kb_search": kb_counts(played), "timings": timings(played), "to_read": to_read(played),
         "cost": cost,
     }
+
+
+def broken_run(summary: dict) -> list[str]:
+    """Why the run measured nothing, each in a sentence; empty when it measured what it set out to. A run that
+    could not ask the search, got no reply from the model or no reading from the judge has all its gates green and
+    is still no result. Not asked of a hand-picked few (--only): one greeting is rightly not searched."""
+    out = []
+    if not summary["questions"] or not summary.get("whole", True):
+        return out
+    if summary["kb"] == "local" and not summary["kb_search"]["states"].get("ok"):
+        # With the stand-in in place a real question is always searched: none searched means the search was never
+        # reached (the wiring, or every question taken for a greeting), not that the KB has no answer.
+        out.append("The KB search ran in no turn.")
+    if summary["model"] == "real" and not (summary["rates"].get("model_replied") or {}).get("kept"):
+        out.append("The model wrote no reply: every turn was answered by a template.")
+    if summary["judge"] and not (summary.get("judged") or {}).get("read"):
+        out.append("The second model read no reply.")
+    return out
 
 
 # ── The page ─────────────────────────────────────────────────────────────────
@@ -269,6 +289,8 @@ def render(summary: dict) -> str:
            if kb == "local" else "The KB search was off."))
     if summary.get("capped"):
         lines += ["", f"**Stopped at the cost cap:** {summary['capped']} question(s) were not played."]
+    for line in broken_run(summary):
+        lines += ["", f"**{line}** That is a broken run, not a result."]
     verdicts = summary["verdicts"]
     lines += ["", f"Turns that passed every gate: {verdicts['pass']} of {summary['questions']}"
               + (f" ({verdicts['fail']} failed, {verdicts['block']} blocked)."

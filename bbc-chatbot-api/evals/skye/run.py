@@ -403,7 +403,8 @@ async def play(client, scenario: dict, options: Optional[Options] = None) -> dic
             body["button"] = step["button"]
         headers = {"x-visitor-token": token} if token else {}
         resp = await client.post("/api/chat", json=body, headers=headers)
-        reply = resp.json().get("message", "") if resp.status_code == 200 else f"(HTTP {resp.status_code})"
+        answer = resp.json() if resp.status_code == 200 else {}
+        reply = answer.get("message", "") if resp.status_code == 200 else f"(HTTP {resp.status_code})"
         await asyncio.sleep(float(step.get("settle_s", 0.3)))     # the turn's background writes
         run = await _run_after(cid, runs_before) if wants_run and resp.status_code == 200 else None
         lead = _lead_of(cid)
@@ -414,6 +415,12 @@ async def play(client, scenario: dict, options: Optional[Options] = None) -> dic
         if resp.status_code != 200:
             # A turn the API failed is a failed step, whatever the lead and the CRM still show.
             outcomes.insert(0, Outcome("http_200", False, f"/api/chat answered HTTP {resp.status_code}", blocking=True))
+        if options.model == "real" and step.get("measure_model"):
+            # A reply a template wrote (the model failed, or the turn never asked it) says nothing of the model:
+            # counted beside the rules the model is measured on, so a run of fallbacks cannot pass for a result.
+            wrote = answer.get("type")
+            outcomes.append(Outcome("model_replied", wrote == "ai", "" if wrote == "ai" else
+                                    f"the reply is a template (type: {wrote or 'none'})", advisory=True))
         judged = None
         if options.judge_system and resp.status_code == 200 and reply.strip():
             # In a thread: the call blocks, and the API's background work shares this loop.
@@ -581,8 +588,7 @@ def main() -> int:
         if args.kb == "local":
             # The search is on, and its address is one nothing listens on: the stand-in answers in its place
             # (use_local_kb), and a search that ever went past it would fail in the open, not reach a server.
-            os.environ.update({"QDRANT_ENABLED": "true", "QDRANT_URL": "http://127.0.0.1:9",
-                               "QDRANT_API_KEY": "eval-local-stand-in"})
+            os.environ.update({"QDRANT_ENABLED": "true", "QDRANT_URL": "http://127.0.0.1:9", "QDRANT_API_KEY": "eval"})
         if args.model == "none":
             os.environ["ANTHROPIC_API_KEY"] = ""
         kb = local_kb(args.kb_cache, args.offline) if args.kb == "local" else None
@@ -619,30 +625,29 @@ def main() -> int:
         report = {"label": args.label, "suite": args.suite, "model": args.model, "kb": args.kb, "judge": args.judge,
                   "runs": args.runs, "at": datetime.now(timezone.utc).isoformat(),
                   "refused_hosts": sorted(set(refused)), "results": results}
-        never_searched = False
+        broken: list[str] = []
         if args.suite == "answers":
             summary = answers.summarize(
                 results, label=args.label, model=args.model, kb=args.kb, judge=args.judge,
                 cost=cost_report() if args.model == "real" else None,
-                capped=sum(1 for r in results if r["verdict"] == "capped"))
+                capped=sum(1 for r in results if r["verdict"] == "capped"), whole=args.only is None)
             report["summary"] = summary
             page = answers.render(summary)
             print("\n" + page)
             if args.summary:
                 with open(args.summary, "a", encoding="utf-8") as f:
                     f.write(page + "\n")
-            never_searched = args.kb == "local" and not summary["kb_search"]["states"].get("ok")
+            # A run that measured nothing is broken, not green (the page says so too).
+            broken = answers.broken_run(summary)
         path = OUT / f"skye_{'answers' if args.suite == 'answers' else 'suite'}_{args.label}.json"
         path.write_text(json.dumps(report, indent=2, default=str))
         print(f"\nReport: {path}")
         if args.model == "real":
             print(f"Model calls cost ${spent():.4f}.")
-        if never_searched:
-            # With the stand-in in place a real question is always searched: none searched means the search was
-            # never reached (the wiring, or every question taken for a greeting), not that the KB has no answer.
-            print("The KB search ran in no turn: that is a broken run, not a result.")
+        for line in broken:
+            print(f"{line} That is a broken run, not a result.")
         bad = [r for r in results if r["verdict"] in ("fail", "block", "capped")]
-        return 1 if bad or never_searched else 0
+        return 1 if bad or broken else 0
     except RuntimeError as e:
         print(f"The stack could not start: {e}")
         return 2

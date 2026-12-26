@@ -131,8 +131,13 @@ ANTHROPIC_API_KEY=<cheie de test> ... python evals/skye/run.py --suite answers -
 
 Fără model (`--model none`) se cer doar porțile: template-urile de rezervă nu spun nimic despre model. Rularea aceea
 dovedește că cele 40 de întrebări trec prin pipeline, prin căutare și prin gărzi fără eroare și că fiecare tură își
-păstrează urma. Cu `--kb local`, rularea pică și dacă în nicio tură nu s-a ajuns la căutare: asta e o rulare stricată,
-nu un rezultat.
+păstrează urma.
+
+**O rulare care n-a măsurat nimic pică**, chiar cu toate porțile verzi: cu `--kb local`, dacă în nicio tură nu s-a
+ajuns la căutare; cu `--model real`, dacă nicio replică n-a fost scrisă de model (toate au venit din template-uri, de
+pildă cu o cheie greșită); cu `--judge`, dacă al doilea model n-a citit nicio replică. Regula nu se aplică unei
+rulări cu `--only`. Cu modelul pornit, `model_replied` numără replicile scrise de model: o rulare cu multe
+template-uri de rezervă nu spune nimic despre model, oricât de bine ar arăta procentele.
 
 Grupurile din `answers.json` adaugă reguli măsurate: la o întrebare (`answer`) replica nu cere contactul; la „ești AI?”
 (`identity`) spune AI; la un preț cerut direct (`price`) pomenește consultantul, iar contactul poate fi cerut.

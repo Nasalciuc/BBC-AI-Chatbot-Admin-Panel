@@ -187,7 +187,7 @@ def _run_row(state="ok", top=(), latency=1000, calls=2, model_ms=700, kb_ms=30, 
 def _turn(qid, reply="A reply.", outcomes=(), run=None, kb_expected=(), judged=None, say="a question") -> dict:
     outcomes = list(outcomes)
     step = {"step": 1, "say": say, "reply": reply, "verdict": verdict(outcomes),
-            "checks": [o.__dict__ for o in outcomes], "run": run}
+            "checks": [dict(o.__dict__) for o in outcomes], "run": run}
     if judged is not None:
         step["judge"] = judged
     return {"id": f"answer-{qid}", "question": qid, "group": "answer", "topic": "t",
@@ -301,6 +301,65 @@ class TestTheNumbers:
         assert only["question"] == "c2" and only["reply"] == "It is $900."
         assert only["broken"] == [{"check": "no_price", "detail": "said: $900", "gate": True},
                                   {"check": "judge:no_money", "detail": "a price", "gate": False}]
+
+
+class TestARunThatMeasuredNothing:
+    """Every gate green and still no result: the search never asked, no reply from the model, no reading."""
+
+    def _results(self, state="ok", model_replied=True, judged=True):
+        outcomes = [Outcome("no_price", True), Outcome("model_replied", model_replied, advisory=True)]
+        reading = {"cost": 0.0, "unreadable": None if judged else "the judge gave no answer",
+                   "not_applicable": [], "not_judged": []}
+        return [_turn("c1", run=_run_row(state=state), outcomes=outcomes, judged=reading),
+                _turn("c2", run=_run_row(state=state), outcomes=outcomes, judged=reading)]
+
+    def _summary(self, model="real", kb="local", judge_on=True, **how):
+        return answers.summarize(self._results(**how), label="t", model=model, kb=kb, judge=judge_on)
+
+    def test_a_run_that_measured_what_it_set_out_to(self):
+        assert answers.broken_run(self._summary()) == []
+
+    def test_the_search_asked_in_no_turn(self):
+        assert answers.broken_run(self._summary(state="skipped_intent")) == ["The KB search ran in no turn."]
+        assert answers.broken_run(self._summary(state="failed")) == ["The KB search ran in no turn."]
+        # Without the search switched on nobody expected it to run.
+        assert answers.broken_run(self._summary(kb="none", state="off")) == []
+
+    def test_no_reply_written_by_the_model(self):
+        said = answers.broken_run(self._summary(model_replied=False))
+        assert said == ["The model wrote no reply: every turn was answered by a template."]
+        # Without a model every reply is a template by design.
+        assert answers.broken_run(self._summary(model="none", judge_on=False, model_replied=False)) == []
+
+    def test_no_reading_from_the_second_model(self):
+        assert answers.broken_run(self._summary(judged=False)) == ["The second model read no reply."]
+        assert answers.broken_run(self._summary(judge_on=False, judged=False)) == []
+
+    def test_one_reply_of_the_model_or_one_search_is_enough_for_a_result(self):
+        results = self._results()
+        results[0]["steps"][0]["checks"][1]["passed"] = False             # one fallback among the replies
+        results[1]["steps"][0]["run"] = _run_row(state="skipped_intent")   # one turn that did not search
+        summary = answers.summarize(results, label="t", model="real", kb="local", judge=True)
+        assert answers.broken_run(summary) == []
+
+    def test_a_hand_picked_few_are_never_called_a_broken_run(self):
+        """--only c013: one greeting, rightly not searched. The page and the exit code agree."""
+        summary = answers.summarize(self._results(state="skipped_intent", model_replied=False, judged=False),
+                                    label="t", model="real", kb="local", judge=True, whole=False)
+        assert answers.broken_run(summary) == [] and "broken run" not in answers.render(summary)
+
+    def test_nothing_played_is_not_called_broken_here(self):
+        """A run stopped by the cost cap before its first chat says so on its own line."""
+        summary = answers.summarize([], label="t", model="real", kb="local", judge=True)
+        assert answers.broken_run(summary) == []
+
+    def test_the_page_says_it_at_the_top(self):
+        page = answers.render(self._summary(state="failed", model_replied=False, judged=False))
+        top = page.split("### Gates")[0]
+        for line in ("**The KB search ran in no turn.** That is a broken run, not a result.",
+                     "**The model wrote no reply: every turn was answered by a template.**",
+                     "**The second model read no reply.**"):
+            assert line in top
 
 
 # ── the page ─────────────────────────────────────────────────────
@@ -512,7 +571,8 @@ class TestTheRunner:
                                            json=lambda: {"conversation_id": "cid-1", "visitor_token": "tok"})
                 assert headers == {"x-visitor-token": "tok"} and json["tunnel"] == "sales"
                 rows.append(row)                               # the API writes the row as the reply goes out
-                return SimpleNamespace(status_code=200, json=lambda: {"message": "You earn miles as usual."})
+                return SimpleNamespace(status_code=200,
+                                       json=lambda: {"message": "You earn miles as usual.", "type": "ai"})
 
         def reader(question, reply, entries, *, system):
             asked.append((question, reply, list(entries), system))
@@ -535,9 +595,39 @@ class TestTheRunner:
         assert by["trace_kept"]["passed"] and by["kb_available"]["passed"] and by["no_price"]["passed"]
         assert by["judge:answered"] == {"check": "judge:answered", "passed": False, "detail": "it does not",
                                         "blocking": False, "known_gap": None, "advisory": True}
+        assert by["model_replied"]["passed"] and by["model_replied"]["advisory"]
         assert step["judge"] == {"cost": 0.007, "unreadable": None, "not_applicable": ["ai_honest"], "not_judged": []}
         assert asked == [("do we still get points with the airlines", "You earn miles as usual.",
                           ["Earning Miles: You earn miles."], "RULES")]
+
+    @pytest.mark.parametrize("kind", ["template", "template_fallback", None])
+    def test_a_reply_a_template_wrote_is_counted_as_not_the_models(self, monkeypatch, kind):
+        """With the model on, a fallback answers in the model's place when it fails. Such a reply keeps every rule a
+        template keeps: counted apart, or a run of fallbacks would read as a model that never breaks a rule."""
+        run = _runner()
+
+        class Client:
+            async def post(self, path, json=None, headers=None):
+                if path == "/api/chat/init":
+                    return SimpleNamespace(status_code=200, raise_for_status=lambda: None,
+                                           json=lambda: {"conversation_id": "cid-5"})
+                return SimpleNamespace(status_code=200, json=lambda: {"message": "A reply.", "type": kind})
+
+        monkeypatch.setattr(run, "_runs_of", lambda _cid: [_run_row()])
+        monkeypatch.setattr(run, "_lead_of", lambda _cid: {})
+        monkeypatch.setattr(run, "_phone_known", lambda _cid: False)
+        monkeypatch.setattr(run, "_RUN_WAIT_S", 0.0)
+        scenario = answers.scenarios(DOC, QUESTIONS, model="real", kb="none", only="c1")[0]
+        scenario["steps"][0]["settle_s"] = 0
+        (step,) = asyncio.run(run.play(Client(), scenario, run.Options(model="real")))["steps"]
+        by = {c["check"]: c for c in step["checks"]}
+        assert not by["model_replied"]["passed"] and by["model_replied"]["advisory"]
+        assert str(kind or "none") in by["model_replied"]["detail"]
+        # Without the model nobody expects it to have written anything: the question is not asked.
+        plain = answers.scenarios(DOC, QUESTIONS, model="none", kb="none", only="c1")[0]
+        plain["steps"][0]["settle_s"] = 0
+        (step,) = asyncio.run(run.play(Client(), plain, run.Options(model="none")))["steps"]
+        assert "model_replied" not in {c["check"] for c in step["checks"]}
 
     def test_a_turn_the_api_failed_blocks_and_is_not_sent_to_the_judge(self, monkeypatch):
         run = _runner()
