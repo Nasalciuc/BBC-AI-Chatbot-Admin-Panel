@@ -911,6 +911,35 @@ class TestTheBaseline:
         far = Setting(filter_tunnel=True, threshold=0.8)
         assert sum(sum(row.values()) for row in metrics.may_flip(questions, rankings, SNAP, far).values()) == 0
 
+    def test_an_entry_a_hair_behind_the_third_place_hangs_on_the_threshold_too(self):
+        """CodeRabbit #343: unrelated 0.9, 0.8 and 0.5998, the entry that answers at 0.6001: found. At 0.5997 it is
+        fourth, a hair behind, and a count that looked only at the best three excused nothing: a regression was
+        reported for a change of 0.0004. Both runs must call the question one that may flip."""
+        q = _q("c1", "how do I book", expect=["How to Book"])
+        everything = Setting(filter_tunnel=False, threshold=0.6)
+        found = {"c1": _ranking(pricing=0.9, london=0.8, refund=0.5998, book=0.6001)}
+        fourth = {"c1": _ranking(pricing=0.9, london=0.8, refund=0.5998, book=0.5997)}
+        assert _judge(q, found["c1"], everything).result == "found"
+        assert _judge(q, fourth["c1"], everything).result == "outranked"
+        for rankings in (found, fourth):
+            assert metrics.may_flip([q], rankings, SNAP, everything)["chat"] == {"found": 1, "false_hit": 0}
+
+    def test_a_place_among_the_three_that_hangs_on_a_tie_may_flip_whatever_the_threshold(self):
+        q = _q("c1", "how do I book", expect=["How to Book"])
+        everything = Setting(filter_tunnel=False, threshold=0.6)
+        tied = {"c1": _ranking(pricing=0.9, london=0.8, refund=0.7005, book=0.7)}       # fourth by 0.0005
+        assert metrics.may_flip([q], tied, SNAP, everything)["chat"]["found"] == 1
+        clear = {"c1": _ranking(pricing=0.9, london=0.8, refund=0.5, book=0.7)}         # third, nothing near
+        assert metrics.may_flip([q], clear, SNAP, everything)["chat"]["found"] == 0
+
+    def test_a_false_hit_that_hangs_on_a_neighbour_is_counted_under_false_hits(self):
+        nothing = _q("c1", "what is your favourite colour")
+        everything = Setting(filter_tunnel=False, threshold=0.6)
+        rankings = {"c1": _ranking(book=0.6001, pricing=0.4, london=0.3)}
+        assert metrics.may_flip([nothing], rankings, SNAP, everything)["chat"] == {"found": 0, "false_hit": 1}
+        sure = {"c1": _ranking(book=0.75, pricing=0.6001, london=0.3)}                  # one false hit is certain
+        assert metrics.may_flip([nothing], sure, SNAP, everything)["chat"] == {"found": 0, "false_hit": 0}
+
     def test_an_entry_on_the_threshold_outside_the_best_three_or_hidden_by_the_filter_decides_nothing(self):
         refund = _q("c1", "refund policy", expect=["Refunds"])                   # a support entry, a sales chat
         rankings = {"c1": _ranking(refund=0.6, book=0.9, pricing=0.9, london=0.9, bags=0.1)}
@@ -1021,7 +1050,7 @@ class TestTheCommand:
 
     @pytest.mark.parametrize("error", [
         ValueError("questions.jsonl line 7: not JSON (Expecting value)"), FileNotFoundError("kb_snapshot.json"),
-        KeyError("entries"),
+        KeyError("entries"), AttributeError("'list' object has no attribute 'get'"),
     ])
     def test_a_file_that_cannot_be_read_is_exit_2_not_the_1_of_a_worse_run(self, out, capsys, monkeypatch, error):
         """Exit 1 means "worse than the baseline": a broken input must not read as a regression of the search
@@ -1057,6 +1086,62 @@ class TestTheCommand:
         assert run.main(["--label", "b", "--compare", str(out / "kb_eval_a.json")]) == 0
         said = capsys.readouterr().out
         assert "### The two engines" in said and "the largest gap 0.0" in said
+
+    @pytest.mark.parametrize("content, says", [
+        ("[]", "not an object"), ('"a string"', "not an object"), ("{not json", "not JSON"),
+    ])
+    def test_a_line_of_the_questions_file_that_is_no_object_is_said_in_words(self, tmp_path, content, says):
+        path = tmp_path / "questions.jsonl"
+        path.write_text('{"id": "c001", "source": "chat", "text": "hi"}\n' + content + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=f"questions.jsonl line 2: {says}"):
+            dataset.load_questions(path)
+
+    @pytest.mark.parametrize("content", ["[]", '{"entries": {}}', '{"entries": ["x"]}', '{"taken_at": "2026"}'])
+    def test_a_snapshot_of_another_shape_is_said_in_words(self, tmp_path, content):
+        path = tmp_path / "kb_snapshot.json"
+        path.write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError, match="kb_snapshot.json: not an object with a list of entries"):
+            dataset.load_snapshot(path)
+
+    @pytest.mark.parametrize("content", ["{not json", "[1, 2]", '"text"'])
+    def test_a_baseline_that_is_not_a_json_object_stops_the_run_before_it_starts(self, out, capsys, monkeypatch,
+                                                                                tmp_path, content):
+        """Read before anything is computed: a traceback at the end of a finished run exits 1, which CI reads as
+        "worse than the baseline" (CodeRabbit #343)."""
+        embedded = []
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: embedded.append(1) or WordsEmbedder())
+        base = tmp_path / "baseline.json"
+        base.write_text(content, encoding="utf-8")
+        assert run.main(["--baseline", str(base)]) == 2
+        assert "could not be read" in capsys.readouterr().out and embedded == [] and not out.exists()
+
+    def test_a_compare_file_that_cannot_be_read_stops_the_run_too(self, out, capsys, monkeypatch, tmp_path):
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())
+        assert run.main(["--compare", str(tmp_path / "no-such-run.json")]) == 2
+        assert "could not be read (FileNotFoundError" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("content", [
+        '{"strata": []}', '{"strata": {"chat": []}}', '{"strata": 7}', "{}",
+        '{"strata": {"chat": {"production": {"found": "2", "false_hit": 1}}}}',
+    ])
+    def test_a_baseline_without_its_numbers_is_refused_not_read_as_no_difference(self, out, capsys, monkeypatch,
+                                                                                tmp_path, content):
+        """An object, but no baseline: with a number missing, that number could get worse and the run would still
+        say "no difference"."""
+        embedded = []
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: embedded.append(1) or WordsEmbedder())
+        base = tmp_path / "baseline.json"
+        base.write_text(content, encoding="utf-8")
+        assert run.main(["--baseline", str(base)]) == 2
+        said = capsys.readouterr().out
+        assert "is not a baseline" in said and "WORSE THAN THE BASELINE" not in said and embedded == []
+
+    def test_the_repositorys_baseline_has_every_number(self):
+        kept = json.loads((Path(dataset.HERE) / "baseline.json").read_text(encoding="utf-8"))
+        assert report.baseline_problems(kept) == []
+        assert report.baseline_problems({"strata": {}})[0] == "strata.chat.production.found is not a whole number"
+        assert len(report.baseline_problems({"strata": {}})) == 12
+        assert report.baseline_problems([]) == ["no 'strata' object"]
 
     @pytest.mark.parametrize("bad", ["0.5,1.5", "-0.1", "abc", "nan", "0.3,NaN", "inf"])
     def test_a_threshold_that_is_not_a_similarity_is_refused(self, out, capsys, bad):

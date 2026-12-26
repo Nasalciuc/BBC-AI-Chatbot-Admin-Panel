@@ -223,6 +223,26 @@ def baseline_of(report: dict) -> dict:
             "strata": strata}
 
 
+def baseline_problems(baseline) -> list[str]:
+    """What a baseline file lacks to hold a run to anything; empty when it has every number. A baseline with a
+    number missing would let that number get worse unremarked: it is refused, not read as "no difference"."""
+    if not isinstance(baseline, dict) or not isinstance(baseline.get("strata"), dict):
+        return ["no 'strata' object"]
+    def inside(holder, name) -> dict:
+        value = holder.get(name)
+        return value if isinstance(value, dict) else {}
+
+    out = []
+    for key, _name in STRATA:
+        for variant in ("production", "no_filter"):
+            numbers = inside(inside(baseline["strata"], key), variant)
+            for metric in ("found", "false_hit"):
+                value = numbers.get(metric)
+                if not isinstance(value, int) or isinstance(value, bool):
+                    out.append(f"strata.{key}.{variant}.{metric} is not a whole number")
+    return out
+
+
 def compare(baseline: dict, current: dict, slack: Optional[dict] = None) -> tuple[list[str], list[str]]:
     """(what changed, in words; which of those are worse). Worse: fewer found, or more false hits, by more than
     the slack of that very number. `slack`: {search: {kind of question: {"found", "false_hit"}}}, how many

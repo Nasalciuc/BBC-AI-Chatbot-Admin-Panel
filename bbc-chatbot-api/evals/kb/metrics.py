@@ -135,22 +135,33 @@ def may_flip(questions: list[Question], rankings: dict[str, list[tuple[str, floa
     score on the threshold among the written questions excuses nothing among the chats' (CodeRabbit #343).
 
     A question hangs on the threshold when an entry that decides its outcome (one that answers it; or, for a
-    question nothing answers, one that has no business there) is among the best `limit` within the margin, and no
-    other such entry is clear above it."""
+    question nothing answers, one that has no business there) could reach the reply and could miss it:
+    - it could reach it: its score is no further than the margin under the threshold, and fewer than `limit`
+      entries are clear ahead of it (by more than the margin). An entry in fourth place, a hair behind the third,
+      counts: the same small change that moves a score across the threshold moves it across a neighbour too;
+    - and no such entry is sure to reach it: clear above the threshold, with fewer than `limit` entries within the
+      margin of it or ahead."""
     by_id = snapshot.by_id()
     out = {source: {"found": 0, "false_hit": 0} for source in SOURCES}
     for q in questions:
         if not worth(q.text):
             continue
         pool = [(by_id[i], score) for i, score in rankings[q.id]
-                if i in by_id and (not setting.filter_tunnel or by_id[i].tunnel == q.tunnel)][:setting.limit]
+                if i in by_id and (not setting.filter_tunnel or by_id[i].tunnel == q.tunnel)]
         if q.expect:
-            metric, deciding = "found", [score for entry, score in pool if entry.title in q.expect]
+            metric, decides = "found", lambda entry: entry.title in q.expect
         else:
-            metric, deciding = "false_hit", [score for entry, score in pool if entry.title not in q.allow]
-        clear = any(score > setting.threshold + margin for score in deciding)
-        on_it = any(abs(score - setting.threshold) <= margin for score in deciding)
-        if on_it and not clear:
+            metric, decides = "false_hit", lambda entry: entry.title not in q.allow
+        could = sure = False
+        for n, (entry, score) in enumerate(pool):
+            if not decides(entry):
+                continue
+            others = [s for m, (_e, s) in enumerate(pool) if m != n]
+            if score >= setting.threshold - margin and sum(1 for s in others if s > score + margin) < setting.limit:
+                could = True
+            if score > setting.threshold + margin and sum(1 for s in others if s >= score - margin) < setting.limit:
+                sure = True
+        if could and not sure:
             out[q.source][metric] += 1
     return out
 
