@@ -143,12 +143,16 @@ def _agreement_lines(agreement: dict, questions: dict[str, Question]) -> list[st
              f"anything is delivered at all for {_of(agreement['same_side'], known)}."]
     near = agreement.get("nothing_near") or []
     if near:
+        # Inferred, not seen: a count from the past is set against today's scores, and the entry production
+        # delivered is not known (CodeRabbit #343). Said as the likeliest explanation, with what would settle it.
         lines += ["", f"For {len(near)} of the others production delivered an entry although nothing known here is "
-                      "anywhere near the message (this engine's best score is far under the threshold): the index "
-                      "holds entries that are in neither the database nor the FAQ script. The one script that "
-                      "writes other content into this index is `scripts/auto_learn.py` (the site's pages, in "
-                      "chunks); their words are in no file. `run.py --engine qdrant --dump-index` reads them "
-                      "from the index itself."]
+                      "anywhere near the message (this engine's best score is far under the threshold). The "
+                      "likeliest explanation is that the index holds entries that are in neither the database nor "
+                      "the FAQ script: the one script that writes other content into this index is "
+                      "`scripts/auto_learn.py` (the site's pages, in chunks), and their words are in no file. It "
+                      "is not the only one possible: an entry whose words were different on the day production "
+                      "answered would look the same from here. `run.py --engine qdrant --dump-index` reads the "
+                      "index itself and settles it."]
     if agreement["different"]:
         lines += ["", "| message | production delivered | this engine delivers | its three best scores |",
                   "|---|---|---|---|"]
@@ -170,6 +174,14 @@ def render(report: dict, questions: list[Question]) -> str:
         setting = report["production"]["setting"]
         lines += ["", f"### The search as production runs it (the chat's tunnel only, threshold "
                       f"{setting['threshold']:.2f}, top {setting['limit']})", ""]
+        unknown = (report.get("index") or {}).get("not_in_snapshot") or 0
+        if unknown:
+            # The live index: its scores are production's, but the best three are picked here among the entries
+            # the snapshot knows. A point no file knows can take one of those places in production.
+            lines += [f"Over the entries known here only. The index holds {unknown} more point(s) that are in no "
+                      "file: in production they are searched too and can take a place among the three, so an "
+                      "entry counted as found below may not have reached the reply. Read these rows as what the "
+                      "known entries score, not as what production delivered.", ""]
         lines += _counts_table(report["production"]["by_source"])
         lines += ["", "### The same search over every entry (no tunnel filter)", ""]
         lines += _counts_table(report["no_filter"]["by_source"])
@@ -211,9 +223,31 @@ def baseline_of(report: dict) -> dict:
             "strata": strata}
 
 
-def compare(baseline: dict, current: dict, slack: int = 0) -> tuple[list[str], list[str]]:
+def baseline_problems(baseline) -> list[str]:
+    """What a baseline file lacks to hold a run to anything; empty when it has every number. A baseline with a
+    number missing would let that number get worse unremarked: it is refused, not read as "no difference"."""
+    if not isinstance(baseline, dict) or not isinstance(baseline.get("strata"), dict):
+        return ["no 'strata' object"]
+    def inside(holder, name) -> dict:
+        value = holder.get(name)
+        return value if isinstance(value, dict) else {}
+
+    out = []
+    for key, _name in STRATA:
+        for variant in ("production", "no_filter"):
+            numbers = inside(inside(baseline["strata"], key), variant)
+            for metric in ("found", "false_hit"):
+                value = numbers.get(metric)
+                if not isinstance(value, int) or isinstance(value, bool):
+                    out.append(f"strata.{key}.{variant}.{metric} is not a whole number")
+    return out
+
+
+def compare(baseline: dict, current: dict, slack: Optional[dict] = None) -> tuple[list[str], list[str]]:
     """(what changed, in words; which of those are worse). Worse: fewer found, or more false hits, by more than
-    `slack`: the number of scores sitting on the threshold, which another machine can put on its other side."""
+    the slack of that very number. `slack`: {search: {kind of question: {"found", "false_hit"}}}, how many
+    questions' outcome hangs on a score at the threshold (metrics.may_flip), which another machine can put on its
+    other side. A number with no slack is held to the baseline exactly."""
     lines, worse = [], []
     if baseline.get("engine") != current.get("engine"):
         lines.append(f"the baseline was made with {baseline.get('engine')}, this run with {current.get('engine')}")
@@ -228,7 +262,12 @@ def compare(baseline: dict, current: dict, slack: int = 0) -> tuple[list[str], l
                 if metric not in before or before[metric] == now[metric]:
                     continue
                 line = f"{name}, {said}: {said_metric} {before[metric]} -> {now[metric]}"
-                lines.append(line)
-                if (now[metric] - before[metric]) * bad > slack:
+                allowed = int((((slack or {}).get(variant) or {}).get(key) or {}).get(metric, 0))
+                by = (now[metric] - before[metric]) * bad
+                if by > allowed:
                     worse.append(line)
+                elif by > 0:
+                    line += (f" (not counted as worse: {allowed} question(s) of this kind hang on a score within "
+                             "0.002 of the threshold)")
+                lines.append(line)
     return lines, worse

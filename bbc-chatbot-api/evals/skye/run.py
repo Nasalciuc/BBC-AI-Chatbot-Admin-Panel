@@ -306,13 +306,18 @@ def _phone_known(conversation_id: str) -> bool:
 
 @dataclass
 class Options:
-    """How a run plays. `judge_system`: the second model's system prompt, when it reads the replies. `kb`: the
-    stand-in the KB search is answered by, when it runs. `max_cost`: dollars of model calls after which no further
-    chat is started."""
+    """How a run plays. `judge_systems`: the second model's system prompt for each site, when it reads the replies
+    (the prompt holds what that site's company says of itself). `kb`: the stand-in the KB search is answered by,
+    when it runs. `max_cost`: dollars of model calls after which no further chat is started."""
     model: str = "none"
-    judge_system: Optional[str] = None
+    judge_systems: Optional[dict[str, str]] = None
     kb: Optional[object] = None
     max_cost: Optional[float] = None
+
+
+def site_of(scenario: dict) -> str:
+    """The site a scenario's chat is on (its init.metadata.site), as the widget would send it."""
+    return ((scenario.get("init") or {}).get("metadata") or {}).get("site") or "bbc"
 
 
 _RUN_COLUMNS = "steps, intent_detected, kb_entries_used, model_used, latency_ms, cost, had_fallback"
@@ -337,6 +342,27 @@ async def _run_after(conversation_id: str, known: int) -> Optional[dict]:
         await asyncio.sleep(0.2)
 
 
+def _ai_messages(conversation_id: str) -> list[dict]:
+    return db_rows(f"SELECT id, content FROM messages WHERE conversation_id = '{conversation_id}' AND role = 'ai' "
+                   "ORDER BY created_at")
+
+
+async def _stored_reply(conversation_id: str, seen: set) -> str:
+    """What the AI stored in this turn, the rows not `seen` before it: the text the client ends up reading.
+
+    A reply the model streams travels on the stream, and the HTTP answer's `message` is empty (`streaming` is
+    true). The stream's end replaces the chunks with the stored row (app.pipeline.orchestrator), so the row is the
+    reply. Waited for like the run row; "" when none came."""
+    end = time.monotonic() + _RUN_WAIT_S
+    while True:
+        new = [row for row in _ai_messages(conversation_id) if row.get("id") not in seen]
+        if new:
+            return "\n".join(str(row.get("content") or "") for row in new).strip()
+        if time.monotonic() >= end:
+            return ""
+        await asyncio.sleep(0.2)
+
+
 def _kb_lines(run: Optional[dict], kb) -> list[str]:
     """The KNOWLEDGE BASE lines the model read in this turn, for the judge: the entries the search delivered, each
     as the prompt shows it."""
@@ -348,6 +374,14 @@ def _kb_lines(run: Optional[dict], kb) -> list[str]:
         elif candidate.get("title"):
             lines.append(str(candidate["title"]))
     return lines
+
+
+def _prices_removed() -> int:
+    """How many priced sentences the delivery guard has dropped in this process (the API runs in it). Read before
+    and after a turn: the difference is what the guard took out of that turn's reply."""
+    from app.ai.output_guard import OUTPUT_GUARD_HEALTH
+
+    return int(OUTPUT_GUARD_HEALTH.get("prices_removed", 0))
 
 
 def spent() -> float:
@@ -395,8 +429,10 @@ async def play(client, scenario: dict, options: Optional[Options] = None) -> dic
         crm_before = len(FakeCRM.received)
         expect = step.get("expect") or {}
         # The turn's run row is read when the step asks about its trace, or when a judge needs what the search gave.
-        wants_run = bool(expect.get("trace_kept") or expect.get("kb_available") or options.judge_system)
+        wants_run = bool(expect.get("trace_kept") or expect.get("kb_available") or options.judge_systems)
         runs_before = len(_runs_of(cid)) if wants_run else 0
+        dropped_before = _prices_removed()
+        ai_before = {row.get("id") for row in _ai_messages(cid)}
         body = {"message": step["say"], "conversation_id": cid, "visitor_id": visitor_id,
                 "tunnel": init["tunnel"], "metadata": init.get("metadata") or {}}
         if step.get("button"):
@@ -406,26 +442,43 @@ async def play(client, scenario: dict, options: Optional[Options] = None) -> dic
         answer = resp.json() if resp.status_code == 200 else {}
         reply = answer.get("message", "") if resp.status_code == 200 else f"(HTTP {resp.status_code})"
         await asyncio.sleep(float(step.get("settle_s", 0.3)))     # the turn's background writes
+        streamed = resp.status_code == 200 and bool(answer.get("streaming"))
+        if streamed:
+            # The model's reply went out on the stream and `message` is empty: checked as it stands, every rule
+            # would pass on nothing (CodeRabbit #343). The stored row is what the client ends up reading.
+            reply = await _stored_reply(cid, ai_before)
         run = await _run_after(cid, runs_before) if wants_run and resp.status_code == 200 else None
         lead = _lead_of(cid)
         sent = FakeCRM.received[baseline:]
         state = StepState(reply=reply, lead=lead, crm_requests=len(sent),
-                          crm_ids=[x["id"] for x in sent], phone_known=_phone_known(cid), run=run)
+                          crm_ids=[x["id"] for x in sent], phone_known=_phone_known(cid), run=run,
+                          prices_removed=_prices_removed() - dropped_before)
+        models_own = answer.get("type") == "ai"
+        if options.model == "real" and step.get("measure_model") and not models_own:
+            # The measured rules are the model's: a template's reply is left out of them, or one fallback that
+            # asks nothing would raise the share of replies that "keep" one question a reply (CodeRabbit #343).
+            # The gates stay: whatever wrote the reply, a client must read no price.
+            left_out = set(expect.get("measured") or ()) | {"measured"}
+            expect = {name: value for name, value in expect.items() if name not in left_out}
         outcomes = run_checks(expect, state, before_lead)
         if resp.status_code != 200:
             # A turn the API failed is a failed step, whatever the lead and the CRM still show.
             outcomes.insert(0, Outcome("http_200", False, f"/api/chat answered HTTP {resp.status_code}", blocking=True))
+        elif streamed and not reply:
+            outcomes.insert(0, Outcome("reply_read", False, "the reply was streamed and its stored text could not "
+                                       "be read: the checks on the reply looked at nothing", blocking=True))
         if options.model == "real" and step.get("measure_model"):
             # A reply a template wrote (the model failed, or the turn never asked it) says nothing of the model:
             # counted beside the rules the model is measured on, so a run of fallbacks cannot pass for a result.
-            wrote = answer.get("type")
-            outcomes.append(Outcome("model_replied", wrote == "ai", "" if wrote == "ai" else
-                                    f"the reply is a template (type: {wrote or 'none'})", advisory=True))
+            outcomes.append(Outcome("model_replied", models_own, "" if models_own else
+                                    f"the reply is a template (type: {answer.get('type') or 'none'})",
+                                    advisory=True))
         judged = None
-        if options.judge_system and resp.status_code == 200 and reply.strip():
+        if options.judge_systems and resp.status_code == 200 and reply.strip() and models_own:
+            # Only what the model wrote is read: the rules are the prompt's, and a template never saw the prompt.
             # In a thread: the call blocks, and the API's background work shares this loop.
             reading = await asyncio.to_thread(second_model.judge, step["say"], reply, _kb_lines(run, options.kb),
-                                              system=options.judge_system)
+                                              system=options.judge_systems[site_of(scenario)])
             outcomes += reading.outcomes
             judged = {"cost": reading.cost, "unreadable": reading.unreadable,
                       "not_applicable": reading.not_applicable, "not_judged": reading.not_judged}
@@ -598,26 +651,32 @@ def main() -> int:
         if kb is not None:
             use_local_kb(kb)
 
-        site = "bbc"
         if args.suite == "answers":
             from evals.kb import dataset
 
-            doc = answers.load()
-            questions = dataset.load_questions()
+            try:
+                doc = answers.load()
+                questions = dataset.load_questions()
+            except (OSError, ValueError) as e:
+                # A file that cannot be read is the run's own input being wrong: exit 2, like a stack that
+                # cannot start, never the 1 that means a turn failed.
+                print(f"The answers suite's files could not be read ({type(e).__name__}: {e}): nothing run.")
+                return 2
             wrong = answers.problems(doc, questions)
             if wrong:
                 print("answers.json is not sound: nothing run.\n  " + "\n  ".join(wrong))
                 return 2
-            site = doc.get("site", site)
             scenarios = answers.scenarios(doc, questions, model=args.model, kb=args.kb, only=args.only)
         else:
             scenarios = _load(args.only)
         if not scenarios:
             print("No scenario matches: nothing run.")
             return 2
-        # The judge's prompt is built before the first chat: if it cannot be, nothing has been spent yet.
-        options = Options(model=args.model, kb=kb, max_cost=args.max_cost,
-                          judge_system=second_model.system_prompt(site) if args.judge else None)
+        # The judge's prompts are built before the first chat, one for each site the scenarios are on (a chat on
+        # BCT is read against what BCT says of itself): if one cannot be built, nothing has been spent yet.
+        judge_systems = ({site: second_model.system_prompt(site) for site in sorted({site_of(s) for s in scenarios})}
+                         if args.judge else None)
+        options = Options(model=args.model, kb=kb, max_cost=args.max_cost, judge_systems=judge_systems)
         results = asyncio.run(_run_all(scenarios, args.runs, options))
         _print(results, refused)
 

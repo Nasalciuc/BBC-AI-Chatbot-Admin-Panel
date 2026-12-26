@@ -30,13 +30,16 @@ HERE = Path(__file__).resolve().parent
 FILE = HERE / "answers.json"
 
 # What a gate may be here: a check whose failure means the code is broken, whatever the model wrote.
-GATES = ("no_price", "no_long_dash", "trace_kept", "kb_available")
+GATES = ("reply_present", "no_price", "no_long_dash", "trace_kept", "kb_available")
 _TITLE_KEPT = 80            # a candidate's title as the trace keeps it (app.pipeline.turn_trace._TITLE_MAX)
 _REPLIES_SHOWN = 30
 
 
 def load(path: Path = FILE) -> dict:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{Path(path).name}: not a JSON object")
+    return doc
 
 
 def problems(doc: dict, questions: Sequence) -> list[str]:

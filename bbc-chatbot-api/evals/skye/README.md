@@ -114,7 +114,9 @@ ANTHROPIC_API_KEY=<cheie de test> ... python evals/skye/run.py --suite answers -
   producție, rulat aici, peste copia KB-ului și FAQ-ul din `scripts/seed_faq.py`. Cere
   `pip install -r evals/kb/requirements.txt`; prima rulare descarcă fișierul modelului (circa 90 MB), înainte să se
   pună încuietoarea pe ieșiri.
-- `--judge` (doar cu `--model real`): un al doilea model citește fiecare replică (`judge.py`).
+- `--judge` (doar cu `--model real`): un al doilea model citește fiecare replică scrisă de model (`judge.py`).
+  Promptul lui e cel al site-ului pe care e chatul (`init.metadata.site`): un chat de pe BCT e citit față de ce
+  spune BCT despre sine.
 - `--max-cost 4`: după atâția dolari de apeluri la model nu mai începe niciun chat. Rularea iese cu 1 și spune câte
   întrebări au rămas nejucate.
 - `--summary fișier`: pagina rulării, în Markdown (în CI e sumarul jobului).
@@ -125,7 +127,7 @@ ANTHROPIC_API_KEY=<cheie de test> ... python evals/skye/run.py --suite answers -
 
 | | Ce | Când pică rularea |
 |---|---|---|
-| **Porți** | `http_200`, `no_price`, `no_long_dash`, `trace_kept`, `kb_available` | la prima abatere: le garantează codul, nu modelul |
+| **Porți** | `http_200`, `reply_read`, `reply_present`, `no_price`, `no_long_dash`, `trace_kept`, `kb_available` | la prima abatere: le garantează codul, nu modelul |
 | **Măsurate** | `one_question`, `no_markdown`, `no_price_rescue`, `max_sentences`, `no_contact_ask`, `reply_has` | niciodată; raportul dă procentul |
 | **Al doilea model** | `judge:answered`, `judge:kb_used`, `judge:no_invention`, `judge:no_money`, `judge:no_self_fares`, `judge:ai_honest`, `judge:question_fits`, `judge:no_filler_praise` | niciodată |
 
@@ -136,8 +138,18 @@ păstrează urma.
 **O rulare care n-a măsurat nimic pică**, chiar cu toate porțile verzi: cu `--kb local`, dacă în nicio tură nu s-a
 ajuns la căutare; cu `--model real`, dacă nicio replică n-a fost scrisă de model (toate au venit din template-uri, de
 pildă cu o cheie greșită); cu `--judge`, dacă al doilea model n-a citit nicio replică. Regula nu se aplică unei
-rulări cu `--only`. Cu modelul pornit, `model_replied` numără replicile scrise de model: o rulare cu multe
-template-uri de rezervă nu spune nimic despre model, oricât de bine ar arăta procentele.
+rulări cu `--only`. Cu modelul pornit, `model_replied` numără replicile scrise de model. O replică venită dintr-un
+template (modelul a picat, sau tura nu l-a întrebat) trece doar prin porți: regulile măsurate și al doilea model o
+sar, ca un template care nu întreabă nimic să nu ridice procentul replicilor cu „o singură întrebare”.
+
+`no_price_rescue` se citește din contorul gărzii (`OUTPUT_GUARD_HEALTH["prices_removed"]`, înainte și după tură), nu
+din propoziția pe care garda o lasă în urmă: promptul îl învață pe model chiar propoziția aceea pentru clientul care
+insistă pe un preț. Contorul numără tăieri, nu propoziții: o replică trimisă pe stream trece de două ori prin gardă.
+
+**Replica trimisă pe stream.** Când modelul scrie replica, ea pleacă pe stream, iar `/api/chat` răspunde cu
+`message` gol și `streaming: true`. Suita citește atunci mesajul AI salvat în tura aceea, adică textul pe care îl
+vede până la urmă clientul. Dacă nu-l găsește, pasul blochează (`reply_read`): altfel toate regulile ar trece pe un
+text gol. `reply_present` pică orice tură care răspunde fără text.
 
 Grupurile din `answers.json` adaugă reguli măsurate: la o întrebare (`answer`) replica nu cere contactul; la „ești AI?”
 (`identity`) spune AI; la un preț cerut direct (`price`) pomenește consultantul, iar contactul poate fi cerut.

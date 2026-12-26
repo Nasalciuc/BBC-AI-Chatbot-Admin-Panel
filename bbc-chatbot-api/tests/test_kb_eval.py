@@ -602,22 +602,50 @@ def _answer(payload):
     return resp
 
 
+def _collection(points: int):
+    """A client whose collection says it holds `points` points."""
+    client = MagicMock()
+    client.get.return_value = _answer({"result": {"points_count": points}})
+    return client
+
+
 class TestProductionsOwnIndex:
     def test_it_sends_the_request_production_sends_without_the_tunnel_filter(self):
-        client = MagicMock()
+        client = _collection(3)
         client.post.return_value = _answer({"result": {"points": [{"id": BOOK.id, "score": 0.7},
                                                                   {"id": REFUND.id, "score": 0.9},
                                                                   {"id": "gone", "score": 0.95}]}})
         rankings = engine.QdrantEngine(client).rankings(list(SNAP.entries), ["how do I book"])
         url, body = client.post.call_args.args[0], client.post.call_args.kwargs["json"]
         assert url.endswith("/points/query")
-        assert body == qdrant.query_body("how do I book", None, 64) and "filter" not in body
+        # Production's own request, but for the points' words: an id and a score are all a ranking needs.
+        assert body == {**qdrant.query_body("how do I book", None, 64), "with_payload": False}
+        assert "filter" not in body and body["query"] == qdrant.query_body("how do I book", "sales", 3)["query"]
         assert rankings[0][:2] == [(REFUND.id, 0.9), (BOOK.id, 0.7)]
         # An entry the index does not hold cannot be found; a point the snapshot does not know is not an entry.
         assert dict(rankings[0])[BAGS.id] == -1.0 and "gone" not in dict(rankings[0])
 
-    def test_an_entry_that_is_not_indexed_is_never_delivered(self):
+    def test_every_point_of_the_collection_is_asked_for_so_no_known_entry_falls_off_the_list(self):
+        """The index holds more than the entries known here (the site's pages). Asking for as many points as there
+        are known entries let 64 of those push a known entry off the answer, and it read as "not indexed" whatever
+        it scored (CodeRabbit #343)."""
+        client = _collection(412)
+        client.post.return_value = _answer({"result": {"points": []}})
+        live = engine.QdrantEngine(client)
+        live.rankings(list(SNAP.entries), ["a", "b"])
+        assert [c.kwargs["json"]["limit"] for c in client.post.call_args_list] == [412, 412]
+        assert client.get.call_count == 1 and client.get.call_args.args[0].endswith("/collections/kb_entries")
+        assert live.point_count() == 412 and client.get.call_count == 1          # asked once
+
+    def test_a_collection_that_will_not_say_its_size_is_an_index_that_cannot_be_read(self):
         client = MagicMock()
+        client.get.return_value.raise_for_status.side_effect = ConnectionError("refused")
+        with pytest.raises(ConnectionError):
+            engine.QdrantEngine(client).rankings([BOOK], ["how do I book"])
+        client.post.assert_not_called()
+
+    def test_an_entry_that_is_not_indexed_is_never_delivered(self):
+        client = _collection(0)
         client.post.return_value = _answer({"result": {"points": []}})
         ranking = engine.QdrantEngine(client).rankings([BOOK], ["how do I book"])[0]
         assert _judge(_q("c1", "how do I book", expect=["How to Book"]), ranking,
@@ -825,24 +853,103 @@ class TestTheBaseline:
         lines, worse = report.compare(base, report.baseline_of(self._report(6, 1)))
         assert len(lines) == 12 and worse == []
 
-    def test_a_difference_no_larger_than_the_scores_on_the_threshold_is_not_worse(self):
-        """A score of 0.5999 on one processor can be 0.6001 on another: that many deliveries may move."""
+    def test_a_difference_is_excused_only_where_a_question_hangs_on_the_threshold(self):
+        """A score of 0.5999 on one processor can be 0.6001 on another: the one number it can move may differ by
+        one. Every other number is held to the baseline exactly."""
         base = report.baseline_of(self._report(5, 2))
-        lines, worse = report.compare(base, report.baseline_of(self._report(4, 3)), slack=1)
-        assert len(lines) == 12 and worse == []
-        lines, worse = report.compare(base, report.baseline_of(self._report(3, 4)), slack=1)
+        slack = {"production": {"chat": {"found": 1, "false_hit": 0}}}
+        lines, worse = report.compare(base, report.baseline_of(self._report(4, 3)), slack=slack)
+        excused = [line for line in lines if "not counted as worse" in line]
+        assert len(lines) == 12 and len(worse) == 11 and len(excused) == 1
+        assert excused[0].startswith("from chats (random sample), as production searches: found 5 -> 4")
+        assert "1 question(s) of this kind hang on a score within 0.002 of the threshold" in excused[0]
+        # One question on the threshold excuses one, not two.
+        lines, worse = report.compare(base, report.baseline_of(self._report(3, 4)), slack=slack)
         assert len(worse) == 12
 
-    def test_scores_on_the_threshold_are_counted_once_a_candidate(self):
-        questions = [_q("c1", "what are the fares"), _q("c2", "refund", tunnel="support")]
-        rankings = {"c1": _ranking(pricing=0.5995, book=0.6015, london=0.61, refund=0.6, bags=0.1),
-                    "c2": _ranking(refund=0.599, bags=0.3, pricing=0.9, book=0.9, london=0.9)}
-        # c1, its own tunnel: book and pricing (london is clear of the threshold). c1, every entry: book again
-        # (counted once) and refund, which takes pricing's place among the best three. c2: refund in its own
-        # tunnel; with every entry searched three others are ahead of it, so it cannot reach a reply.
-        assert metrics.on_the_threshold(questions, rankings, SNAP, 0.6) == 4
-        assert metrics.on_the_threshold(questions, rankings, SNAP, 0.6, margin=0.0001) == 1      # refund, at 0.6
-        assert metrics.on_the_threshold(questions, rankings, SNAP, 0.8) == 0
+    def test_a_score_on_the_threshold_among_the_written_questions_excuses_nothing_among_the_chats(self):
+        """CodeRabbit #343: with one count for the whole run, a written question's candidate at 0.6001 let the
+        chats' found go from 2 to 1 unremarked."""
+        base = report.baseline_of(self._report(5, 2))
+        slack = {"production": {"written": {"found": 3, "false_hit": 3}},
+                 "no_filter": {"written": {"found": 3, "false_hit": 3}}}
+        _lines, worse = report.compare(base, report.baseline_of(self._report(4, 3)), slack=slack)
+        assert len(worse) == 8 and not any(line.startswith("written") for line in worse)
+        assert "from chats (random sample), as production searches: found 5 -> 4" in worse
+
+    def test_a_better_number_needs_no_excuse(self):
+        base = report.baseline_of(self._report(5, 2))
+        slack = {"production": {"chat": {"found": 1, "false_hit": 1}}}
+        lines, worse = report.compare(base, report.baseline_of(self._report(6, 1)), slack=slack)
+        assert worse == [] and not any("not counted as worse" in line for line in lines)
+
+    def test_what_may_flip_is_counted_for_its_own_kind_of_question_and_its_own_number(self):
+        questions = [
+            # answerable, its entry on the threshold: found may flip
+            _q("c1", "how do I book", expect=["How to Book"]),
+            # answerable, one entry on the threshold and another clear above it: found either way
+            _q("c2", "how do I book now", expect=["How to Book", "How Pricing Works"]),
+            # nothing answers it, an unrelated entry on the threshold: a false hit may flip
+            _q("c3", "what is your favourite colour"),
+            # nothing answers it, the entry on the threshold is on its subject: clean either way
+            _q("c4", "what are the fares", allow=["How Pricing Works"]),
+            # a written question: counted under its own source
+            _q("w1", "book in the chat", expect=["How to Book"], source="written"),
+            # a button tap is never searched: nothing hangs on its scores
+            _q("c5", "ok thanks", expect=["How to Book"]),
+        ]
+        near = _ranking(book=0.6005, pricing=0.3, london=0.2)
+        rankings = {"c1": near, "c2": _ranking(book=0.5995, pricing=0.9, london=0.2),
+                    "c3": _ranking(london=0.601, book=0.2, pricing=0.1),
+                    "c4": _ranking(pricing=0.5999, book=0.2, london=0.1), "w1": near, "c5": near}
+        assert metrics.may_flip(questions, rankings, SNAP, PROD) == {
+            "chat": {"found": 1, "false_hit": 1}, "prod_hit": {"found": 0, "false_hit": 0},
+            "written": {"found": 1, "false_hit": 0}}
+        # A narrower margin, or a threshold nowhere near: nothing hangs.
+        assert sum(sum(row.values()) for row in metrics.may_flip(questions, rankings, SNAP, PROD,
+                                                                 margin=0.0001).values()) == 0
+        far = Setting(filter_tunnel=True, threshold=0.8)
+        assert sum(sum(row.values()) for row in metrics.may_flip(questions, rankings, SNAP, far).values()) == 0
+
+    def test_an_entry_a_hair_behind_the_third_place_hangs_on_the_threshold_too(self):
+        """CodeRabbit #343: unrelated 0.9, 0.8 and 0.5998, the entry that answers at 0.6001: found. At 0.5997 it is
+        fourth, a hair behind, and a count that looked only at the best three excused nothing: a regression was
+        reported for a change of 0.0004. Both runs must call the question one that may flip."""
+        q = _q("c1", "how do I book", expect=["How to Book"])
+        everything = Setting(filter_tunnel=False, threshold=0.6)
+        found = {"c1": _ranking(pricing=0.9, london=0.8, refund=0.5998, book=0.6001)}
+        fourth = {"c1": _ranking(pricing=0.9, london=0.8, refund=0.5998, book=0.5997)}
+        assert _judge(q, found["c1"], everything).result == "found"
+        assert _judge(q, fourth["c1"], everything).result == "outranked"
+        for rankings in (found, fourth):
+            assert metrics.may_flip([q], rankings, SNAP, everything)["chat"] == {"found": 1, "false_hit": 0}
+
+    def test_a_place_among_the_three_that_hangs_on_a_tie_may_flip_whatever_the_threshold(self):
+        q = _q("c1", "how do I book", expect=["How to Book"])
+        everything = Setting(filter_tunnel=False, threshold=0.6)
+        tied = {"c1": _ranking(pricing=0.9, london=0.8, refund=0.7005, book=0.7)}       # fourth by 0.0005
+        assert metrics.may_flip([q], tied, SNAP, everything)["chat"]["found"] == 1
+        clear = {"c1": _ranking(pricing=0.9, london=0.8, refund=0.5, book=0.7)}         # third, nothing near
+        assert metrics.may_flip([q], clear, SNAP, everything)["chat"]["found"] == 0
+
+    def test_a_false_hit_that_hangs_on_a_neighbour_is_counted_under_false_hits(self):
+        nothing = _q("c1", "what is your favourite colour")
+        everything = Setting(filter_tunnel=False, threshold=0.6)
+        rankings = {"c1": _ranking(book=0.6001, pricing=0.4, london=0.3)}
+        assert metrics.may_flip([nothing], rankings, SNAP, everything)["chat"] == {"found": 0, "false_hit": 1}
+        sure = {"c1": _ranking(book=0.75, pricing=0.6001, london=0.3)}                  # one false hit is certain
+        assert metrics.may_flip([nothing], sure, SNAP, everything)["chat"] == {"found": 0, "false_hit": 0}
+
+    def test_an_entry_on_the_threshold_outside_the_best_three_or_hidden_by_the_filter_decides_nothing(self):
+        refund = _q("c1", "refund policy", expect=["Refunds"])                   # a support entry, a sales chat
+        rankings = {"c1": _ranking(refund=0.6, book=0.9, pricing=0.9, london=0.9, bags=0.1)}
+        assert metrics.may_flip([refund], rankings, SNAP, PROD)["chat"] == {"found": 0, "false_hit": 0}
+        # Without the filter it is searched, and three entries are ahead of it: it cannot reach a reply.
+        everything = Setting(filter_tunnel=False, threshold=0.6)
+        assert metrics.may_flip([refund], rankings, SNAP, everything)["chat"] == {"found": 0, "false_hit": 0}
+        # Among the best three, it decides.
+        rankings = {"c1": _ranking(refund=0.6, book=0.9, pricing=0.9, london=0.3, bags=0.1)}
+        assert metrics.may_flip([refund], rankings, SNAP, everything)["chat"] == {"found": 1, "false_hit": 0}
 
     def test_another_engine_or_another_threshold_is_said(self):
         base = report.baseline_of(self._report(5, 2))
@@ -912,6 +1019,49 @@ class TestTheCommand:
                          "crawled_at": "2026-05-04"}
         said = capsys.readouterr().out
         assert "Index: 2 points written" in said and "In the index and not in the snapshot: 1." in said
+        # The live page says what its rows are: the known entries' scores, not what production delivered.
+        assert "Over the entries known here only. The index holds 1 more point(s) that are in no file" in said
+
+    def test_the_dump_goes_into_a_folder_that_is_not_there_yet(self, out, capsys, monkeypatch, tmp_path):
+        """`--dump-index out/kb_index.json` on a fresh checkout: out/ does not exist until the report is written,
+        and the failed write was said to be an index that could not be read (CodeRabbit #343)."""
+        live = MagicMock()
+        live.name = "qdrant:test"
+        live.rankings.side_effect = lambda entries, texts: [[(e.id, 0.1) for e in entries] for _ in texts]
+        live.indexed.return_value = {"x1": {"title": "T", "content": "C", "tunnel": "sales"}}
+        monkeypatch.setattr(engine, "QdrantEngine", lambda: live)
+        dump = tmp_path / "not" / "there" / "yet" / "index.json"
+        assert run.main(["--engine", "qdrant", "--dump-index", str(dump)]) == 0
+        assert json.loads(dump.read_text(encoding="utf-8"))[0]["id"] == "x1"
+
+    def test_a_dump_that_cannot_be_written_is_said_as_that_not_as_an_index_that_cannot_be_read(
+            self, out, capsys, monkeypatch, tmp_path):
+        live = MagicMock()
+        live.name = "qdrant:test"
+        live.rankings.side_effect = lambda entries, texts: [[(e.id, 0.1) for e in entries] for _ in texts]
+        live.indexed.return_value = {"x1": {"title": "T"}}
+        monkeypatch.setattr(engine, "QdrantEngine", lambda: live)
+        in_the_way = tmp_path / "a-file"
+        in_the_way.write_text("x", encoding="utf-8")
+        assert run.main(["--engine", "qdrant", "--dump-index", str(in_the_way / "index.json")]) == 2
+        said = capsys.readouterr().out
+        assert "The index was read, but" in said and "could not be written" in said
+        assert "could not be read (" not in said
+
+    @pytest.mark.parametrize("error", [
+        ValueError("questions.jsonl line 7: not JSON (Expecting value)"), FileNotFoundError("kb_snapshot.json"),
+        KeyError("entries"), AttributeError("'list' object has no attribute 'get'"),
+    ])
+    def test_a_file_that_cannot_be_read_is_exit_2_not_the_1_of_a_worse_run(self, out, capsys, monkeypatch, error):
+        """Exit 1 means "worse than the baseline": a broken input must not read as a regression of the search
+        (CodeRabbit #343)."""
+        def broken():
+            raise error
+
+        monkeypatch.setattr(dataset, "load_questions", broken)
+        assert run.main(["--engine", "none"]) == 2
+        said = capsys.readouterr().out
+        assert "could not be read" in said and type(error).__name__ in said and not out.exists()
 
     def test_the_baseline_is_written_then_held_to(self, out, capsys, monkeypatch, tmp_path):
         monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())
@@ -937,7 +1087,63 @@ class TestTheCommand:
         said = capsys.readouterr().out
         assert "### The two engines" in said and "the largest gap 0.0" in said
 
-    @pytest.mark.parametrize("bad", ["0.5,1.5", "-0.1", "abc"])
+    @pytest.mark.parametrize("content, says", [
+        ("[]", "not an object"), ('"a string"', "not an object"), ("{not json", "not JSON"),
+    ])
+    def test_a_line_of_the_questions_file_that_is_no_object_is_said_in_words(self, tmp_path, content, says):
+        path = tmp_path / "questions.jsonl"
+        path.write_text('{"id": "c001", "source": "chat", "text": "hi"}\n' + content + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=f"questions.jsonl line 2: {says}"):
+            dataset.load_questions(path)
+
+    @pytest.mark.parametrize("content", ["[]", '{"entries": {}}', '{"entries": ["x"]}', '{"taken_at": "2026"}'])
+    def test_a_snapshot_of_another_shape_is_said_in_words(self, tmp_path, content):
+        path = tmp_path / "kb_snapshot.json"
+        path.write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError, match="kb_snapshot.json: not an object with a list of entries"):
+            dataset.load_snapshot(path)
+
+    @pytest.mark.parametrize("content", ["{not json", "[1, 2]", '"text"'])
+    def test_a_baseline_that_is_not_a_json_object_stops_the_run_before_it_starts(self, out, capsys, monkeypatch,
+                                                                                tmp_path, content):
+        """Read before anything is computed: a traceback at the end of a finished run exits 1, which CI reads as
+        "worse than the baseline" (CodeRabbit #343)."""
+        embedded = []
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: embedded.append(1) or WordsEmbedder())
+        base = tmp_path / "baseline.json"
+        base.write_text(content, encoding="utf-8")
+        assert run.main(["--baseline", str(base)]) == 2
+        assert "could not be read" in capsys.readouterr().out and embedded == [] and not out.exists()
+
+    def test_a_compare_file_that_cannot_be_read_stops_the_run_too(self, out, capsys, monkeypatch, tmp_path):
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())
+        assert run.main(["--compare", str(tmp_path / "no-such-run.json")]) == 2
+        assert "could not be read (FileNotFoundError" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("content", [
+        '{"strata": []}', '{"strata": {"chat": []}}', '{"strata": 7}', "{}",
+        '{"strata": {"chat": {"production": {"found": "2", "false_hit": 1}}}}',
+    ])
+    def test_a_baseline_without_its_numbers_is_refused_not_read_as_no_difference(self, out, capsys, monkeypatch,
+                                                                                tmp_path, content):
+        """An object, but no baseline: with a number missing, that number could get worse and the run would still
+        say "no difference"."""
+        embedded = []
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: embedded.append(1) or WordsEmbedder())
+        base = tmp_path / "baseline.json"
+        base.write_text(content, encoding="utf-8")
+        assert run.main(["--baseline", str(base)]) == 2
+        said = capsys.readouterr().out
+        assert "is not a baseline" in said and "WORSE THAN THE BASELINE" not in said and embedded == []
+
+    def test_the_repositorys_baseline_has_every_number(self):
+        kept = json.loads((Path(dataset.HERE) / "baseline.json").read_text(encoding="utf-8"))
+        assert report.baseline_problems(kept) == []
+        assert report.baseline_problems({"strata": {}})[0] == "strata.chat.production.found is not a whole number"
+        assert len(report.baseline_problems({"strata": {}})) == 12
+        assert report.baseline_problems([]) == ["no 'strata' object"]
+
+    @pytest.mark.parametrize("bad", ["0.5,1.5", "-0.1", "abc", "nan", "0.3,NaN", "inf"])
     def test_a_threshold_that_is_not_a_similarity_is_refused(self, out, capsys, bad):
         assert run.main(["--engine", "none", "--thresholds", bad]) == 2
         assert "--thresholds" in capsys.readouterr().out

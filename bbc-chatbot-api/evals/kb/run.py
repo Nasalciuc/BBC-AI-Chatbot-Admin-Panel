@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -44,10 +45,23 @@ THRESHOLDS = [round(0.30 + 0.05 * i, 2) for i in range(11)]          # 0.30 … 
 
 
 def _thresholds(text: str, production: float) -> list[float]:
-    values = sorted({round(float(part), 4) for part in text.split(",") if part.strip()} | {round(production, 4)})
-    if not values or values[0] < 0 or values[-1] > 1:
+    asked = [float(part) for part in text.split(",") if part.strip()]
+    # "nan" is a float, compares false with everything and is no JSON: said here, not found in the report.
+    if not all(math.isfinite(value) and 0 <= value <= 1 for value in asked):
         raise ValueError("thresholds are cosine similarities between 0 and 1")
-    return values
+    return sorted({round(value, 4) for value in asked} | {round(production, 4)})
+
+
+# What a file of the evaluation's own can raise when it is missing, not JSON, of another shape, or lacks a field.
+_INPUT_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, SyntaxError)
+
+
+def _json_file(path: str) -> dict:
+    """A JSON file that must hold an object (a baseline, another run's report)."""
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path}: not a JSON object")
+    return doc
 
 
 def _score_table(rankings: dict[str, list[tuple[str, float]]]) -> dict[str, dict[str, float]]:
@@ -95,9 +109,11 @@ def build(snapshot: dataset.Snapshot, questions: list[dataset.Question], thresho
     else:
         return result
     production = metrics.production_setting()
+    result["may_flip"] = {}
     for name, setting in (("production", production),
                           ("no_filter", metrics.Setting(False, production.threshold, production.limit))):
         evaluated = metrics.evaluate(questions, rankings, snapshot, setting)
+        result["may_flip"][name] = metrics.may_flip(questions, rankings, snapshot, setting)
         if name == "production":
             result["noisy"] = metrics.noisy_entries(evaluated["outcomes"])
             result["agreement"] = metrics.agreement(questions, evaluated["outcomes"], rankings, snapshot,
@@ -105,8 +121,6 @@ def build(snapshot: dataset.Snapshot, questions: list[dataset.Question], thresho
         evaluated["outcomes"] = [asdict(o) for o in evaluated["outcomes"]]
         result[name] = evaluated
     result["sweep"] = metrics.sweep(questions, rankings, snapshot, thresholds, production.limit)
-    result["on_the_threshold"] = metrics.on_the_threshold(questions, rankings, snapshot, production.threshold,
-                                                          production.limit)
     result["scores"] = _score_table(rankings)
     return result
 
@@ -127,7 +141,19 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     # Everything known to be in production's index: the database's entries and the FAQ a script seeded beside them.
-    snapshot, questions = dataset.load_corpus(), dataset.load_questions()
+    try:
+        snapshot, questions = dataset.load_corpus(), dataset.load_questions()
+        # The two files a run is set against, read before anything is computed: one that is not JSON must not
+        # end a finished run with a traceback, whose exit code CI reads as "worse than the baseline".
+        baseline = _json_file(args.baseline) if args.baseline and Path(args.baseline).exists() else None
+        if baseline is not None and report.baseline_problems(baseline):
+            raise ValueError(f"{args.baseline} is not a baseline: " + "; ".join(report.baseline_problems(baseline)[:3]))
+        other = _json_file(args.compare) if args.compare else None
+    except _INPUT_ERRORS as e:
+        # A file missing, not JSON, of another shape or without a field it must have: the evaluation's own input
+        # is wrong. Exit 2, as for a rule broken; 1 is kept for a run worse than the baseline.
+        print(f"The evaluation's own files could not be read ({type(e).__name__}: {e}): nothing run.")
+        return 2
     wrong = dataset.problems(snapshot, questions)
     if wrong:
         print("The evaluation's own files break a rule (evals/kb/dataset.py): nothing run.")
@@ -153,9 +179,16 @@ def main(argv=None) -> int:
             points = [{"id": point_id, **{k: payload.get(k) for k in
                                          ("title", "content", "tunnel", "source", "source_url", "crawled_at")}}
                       for point_id, payload in sorted(live.indexed().items())]
-            Path(args.dump_index).write_text(json.dumps(points, indent=2, ensure_ascii=False) + "\n",
-                                             encoding="utf-8")
-            print(f"Index: {len(points)} points written to {args.dump_index}")
+            dump = Path(args.dump_index)
+            try:
+                dump.parent.mkdir(parents=True, exist_ok=True)       # out/ is not there on a fresh checkout
+                dump.write_text(json.dumps(points, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            except OSError as e:
+                # The index was read; it is the file that could not be written. Said as that, not as an index
+                # that could not be reached.
+                print(f"The index was read, but {dump} could not be written ({type(e).__name__}: {e}).")
+                return 2
+            print(f"Index: {len(points)} points written to {dump}")
     except engine.EngineUnavailable as e:
         print(f"The engine could not run: {e}")
         return 2
@@ -167,23 +200,26 @@ def main(argv=None) -> int:
 
     code = 0
     searched = result.get("production") is not None
-    if args.compare and searched:
-        other = json.loads(Path(args.compare).read_text(encoding="utf-8"))
-        result["engines_apart"] = {"other": other.get("engine"),
-                                   **_engines_apart(result["scores"], other.get("scores") or {})}
+    current = None
+    try:
+        if other is not None and searched:
+            result["engines_apart"] = {"other": other.get("engine"),
+                                       **_engines_apart(result["scores"], other.get("scores") or {})}
+        if searched:
+            # The few numbers a later run is held to, kept in the report and printed below: a baseline file is
+            # these lines, whoever writes it.
+            current = result["numbers"] = report.baseline_of(result)
+            if baseline is not None:
+                lines, worse = report.compare(baseline, current, slack=result["may_flip"])
+                result["baseline"] = {"file": args.baseline, "lines": lines, "worse": worse}
+                code = 1 if worse else 0
+    except _INPUT_ERRORS as e:
+        # An object, but not a baseline's or a report's inside: still this run's input being wrong, exit 2.
+        print(f"--baseline or --compare holds something else than a run's numbers ({type(e).__name__}: {e}): "
+              "nothing reported.")
+        return 2
     if searched:
-        # The few numbers a later run is held to, kept in the report and printed below: a baseline file is these
-        # lines, whoever writes it.
-        current = result["numbers"] = report.baseline_of(result)
-        if args.baseline and Path(args.baseline).exists():
-            lines, worse = report.compare(json.loads(Path(args.baseline).read_text(encoding="utf-8")), current,
-                                          slack=result["on_the_threshold"])
-            if result["on_the_threshold"]:
-                lines.append(f"{result['on_the_threshold']} score(s) sit within 0.002 of the threshold: a difference "
-                             "of that many deliveries is not counted as worse")
-            result["baseline"] = {"file": args.baseline, "lines": lines, "worse": worse}
-            code = 1 if worse else 0
-        elif args.baseline:
+        if baseline is None and args.baseline:
             result["baseline"] = {"file": args.baseline, "worse": [],
                                   "lines": [f"{args.baseline} does not exist yet: nothing to compare with"]}
         if args.write_baseline:

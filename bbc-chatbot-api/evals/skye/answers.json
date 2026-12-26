@@ -9,7 +9,7 @@
     "with_model: rules asked only of the model's own replies, and measured, never a gate. A group adds its own."
   ],
   "site": "bbc",
-  "expect": {"no_price": true, "no_long_dash": true, "trace_kept": true},
+  "expect": {"reply_present": true, "no_price": true, "no_long_dash": true, "trace_kept": true},
   "with_kb": {"kb_available": true},
   "with_model": {"one_question": true, "no_markdown": true, "no_price_rescue": true, "max_sentences": 4},
   "groups": {

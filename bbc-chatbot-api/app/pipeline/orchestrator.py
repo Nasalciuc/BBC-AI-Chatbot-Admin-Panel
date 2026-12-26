@@ -335,6 +335,18 @@ async def _legs_not_saved_reply(cid: str, legs, lang: Optional[str], *, multi_ci
     return None
 
 
+def _log_unfinished_trace(cid: str, why: str) -> None:
+    """A turn cut short writes no pipeline_runs row, so its trace would go with it: the steps it finished, with
+    their times, are logged instead. The step it was in is the first one missing. These are the slowest turns of
+    all (the timeout is the longest a turn can take), and the row's own trace never holds them.
+
+    Nothing a client wrote is in a trace (app.pipeline.turn_trace). Never raises."""
+    try:
+        logger.error(f"[{cid}] The turn's trace up to the {why}: {turn_trace.snapshot()}")
+    except Exception as e:  # noqa: BLE001 — broad on purpose: a log line never costs the fallback reply
+        logger.warning(f"[{cid}] The unfinished turn's trace could not be logged: {type(e).__name__}")
+
+
 async def _persist_fallback_reply(cid: str, text: str, reason: str) -> None:
     """Failure handlers MUST leave a trace the visitor and the admin can see.
 
@@ -452,6 +464,7 @@ async def process_message(
             f"[{cid}] Pipeline timeout ({settings.pipeline_timeout}s)",
             exc_info=True,
         )
+        _log_unfinished_trace(cid, "timeout")
         fallback = get_template("ai_fallback", tunnel, visitor) or (
             "Let me connect you with a specialist right away."
         )
@@ -466,6 +479,7 @@ async def process_message(
     except Exception as e:
         cid = conversation_id or "unknown"
         logger.error(f"[{cid}] Pipeline fatal error: {e}", exc_info=True)
+        _log_unfinished_trace(cid, "fatal error")
         fallback = get_template("ai_fallback", tunnel, visitor) or (
             "Let me connect you with a specialist right away."
         )

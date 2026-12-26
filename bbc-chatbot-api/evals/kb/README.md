@@ -39,7 +39,8 @@ python evals/kb/run.py                      # modelul din producție, rulat aici
 Pagina (Markdown) apare în terminal, iar raportul complet în `out/kb_eval_<label>.json` (ignorat de git). Codul de
 ieșire: 0; 1 dacă s-a dat `--baseline` și rularea e mai slabă decât el; 2 dacă n-a putut rula.
 
-În CI rulează workflow-ul `evals`, la fiecare PR care atinge căutarea, pipeline-ul, promptul sau fișierele de aici.
+În CI rulează workflow-ul `evals`, la fiecare PR care atinge API-ul, migrațiile sau fișierele de aici, și în fiecare
+noapte.
 Pagina apare în sumarul rulării.
 
 ## Cele două motoare
@@ -48,7 +49,10 @@ Pagina apare în sumarul rulării.
   fastembed. Fără secrete, fără apel în producție. Măsoară căutarea cum ar fi cu textele de azi ale KB-ului.
 - **`qdrant`**: indexul din producție, întrebat cu cererea pe care o trimite producția (`app.db.qdrant.query_body`).
   Cere `QDRANT_URL` și `QDRANT_API_KEY`, doar citește, o cerere pe întrebare. Arată în plus ce diferă între index și
-  instantaneu. Pentru CI se pune o cheie Qdrant numai de citire.
+  instantaneu. Pentru CI se pune o cheie Qdrant numai de citire. Cere scorul fiecărui punct din colecție, nu doar al
+  primelor câteva, ca un punct necunoscut aici să nu scoată din listă o intrare cunoscută. Rândurile lui spun cât
+  punctează **intrările cunoscute**: un punct din index care nu e în niciun fișier poate lua în producție unul din
+  cele trei locuri, iar pagina nu are cum să arate asta (o spune singură, sub titlu).
 
 Că cele două dau aceleași scoruri e o presupunere, verificată în două feluri. Fără nicio cheie: pagina are secțiunea
 „Does this engine search as production does”, care compară, pentru mesajele la care se știe, câte intrări livrează
@@ -57,12 +61,14 @@ motorul cu câte a livrat producția. Cu cheie: `--engine qdrant --label live`, 
 
 ## Ce e în index și nu e în niciun fișier
 
-Verificarea de mai sus a arătat că indexul din producție conține mai mult decât baza de date: întâi cele 29 de
-răspunsuri FAQ (cu ele, motorul local livrează cât producția la 49 din 62 de mesaje, față de 41 fără ele), apoi
-pagini ale site-ului, tăiate în bucăți de `scripts/auto_learn.py`. Producția a livrat câte o intrare la mesaje ca
-„amman jordan” sau „See Salzburg”, de care nicio intrare cunoscută nu e nici pe departe aproape.
+Verificarea de mai sus a arătat că indexul din producție conține mai mult decât baza de date. Sigur: cele 29 de
+răspunsuri FAQ din `scripts/seed_faq.py` (cu ele, motorul local livrează cât producția la 49 din 62 de mesaje, față
+de 41 fără ele). Cel mai probabil, și pagini ale site-ului, tăiate în bucăți de `scripts/auto_learn.py`: producția
+a livrat câte o intrare la mesaje ca „amman jordan” sau „See Salzburg”, de care nicio intrare cunoscută nu e nici pe
+departe aproape. Partea asta e o deducție, nu ceva văzut: aceeași imagine ar da-o și o intrare al cărei text era
+altul în ziua în care a răspuns producția.
 
-Bucățile de site nu sunt în niciun fișier. Se citesc doar din index:
+Bucățile de site, dacă sunt acolo, nu sunt în niciun fișier. Se citesc doar din index, și tot așa se lămurește:
 
 ```bash
 QDRANT_URL=... QDRANT_API_KEY=... python evals/kb/run.py --engine qdrant --dump-index out/kb_index.json
@@ -99,6 +105,11 @@ legătură.
    dispărută, intrări noi fără cele două întrebări scrise.
 3. Dacă cifrele se schimbă cu bună știință, baseline-ul se rescrie:
    `python evals/kb/run.py --write-baseline evals/kb/baseline.json`.
+
+O cifră poate diferi de baseline fără să fie socotită regres doar acolo unde o întrebare atârnă de un scor aflat la
+0,002 de prag: aritmetica modelului diferă în ultimele zecimale de la un procesor la altul. Toleranța se numără
+separat pentru fiecare fel de întrebare, fiecare căutare și fiecare cifră; un scor pe prag la întrebările scrise nu
+scuză nimic la cele din chaturi.
 
 ## Ce nu măsoară
 

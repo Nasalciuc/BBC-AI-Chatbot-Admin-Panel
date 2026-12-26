@@ -13,12 +13,19 @@ where it came from. The title and the source are there because the index holds m
 (FAQ answers and pages of the site that scripts wrote straight into it, 26 Dec 2026): an id alone does not say what
 the model was handed, and those have no row to look the id up in.
 
+Which turns keep one. Only a turn that reaches the pipeline's end writes a pipeline_runs row, as before the trace
+existed, so only those keep a trace there. A turn that answers and leaves early (a "no" to the summary, a callback
+reply, a goodbye) writes none. Neither does a turn that times out or crashes: its trace is logged instead, with the
+steps it finished (app.pipeline.orchestrator._log_unfinished_trace). The times read from the rows are therefore
+those of turns that finished: the slowest of all, the ones cut at the timeout, are in the log, not in the table.
+
 Every function here is a no-op outside a turn (a job, a test that calls one step), and none raises: a trace is a
 measurement, never a reason for a reply to fail.
 """
 from __future__ import annotations
 
 import contextvars
+import math
 import re
 import threading
 import time
@@ -96,8 +103,13 @@ class TurnTrace:
                 else:
                     entry_id, score = candidate[0], candidate[1]
                     title = source = None
-                row = {"id": str(entry_id)[:64], "score": round(float(score), 4)}
+                # The score as the search gave it, not rounded: 0.59999 is under a threshold of 0.6 and rounds to
+                # 0.6. Whoever reads the trace must reach the decision the search reached (CodeRabbit #343).
+                row = {"id": str(entry_id)[:64], "score": float(score)}
             except (TypeError, ValueError, IndexError, KeyError):  # noqa: silent — an unreadable candidate is left out
+                continue
+            if not math.isfinite(row["score"]):
+                # NaN is no JSON: one such score would cost the turn its whole run row.
                 continue
             if title:
                 row["title"] = str(title)[:_TITLE_MAX]

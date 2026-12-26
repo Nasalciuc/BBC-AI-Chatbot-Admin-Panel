@@ -109,6 +109,11 @@ class Question:
 
 def load_snapshot(path: Path = SNAPSHOT) -> Snapshot:
     doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    # The shape is said here, in words: a list where an object should be would otherwise surface as an
+    # AttributeError three lines down, which no caller expects of a file that is merely wrong.
+    if not isinstance(doc, dict) or not isinstance(doc.get("entries"), list) \
+            or not all(isinstance(e, dict) for e in doc["entries"]):
+        raise ValueError(f"{Path(path).name}: not an object with a list of entries, each an object")
     return Snapshot(
         taken_at=str(doc.get("taken_at", "")),
         entries=tuple(Entry(**{k: str(e.get(k, "")) for k in _FILE_FIELDS}) for e in doc["entries"]),
@@ -150,6 +155,8 @@ def load_questions(path: Path = QUESTIONS) -> list[Question]:
             row = json.loads(line)
         except ValueError as e:
             raise ValueError(f"{Path(path).name} line {n}: not JSON ({e})") from e
+        if not isinstance(row, dict):
+            raise ValueError(f"{Path(path).name} line {n}: not an object")
         delivered = row.get("prod_delivered")
         out.append(Question(
             id=str(row.get("id", "")), source=str(row.get("source", "")), text=str(row.get("text", "")),
