@@ -21,6 +21,12 @@
 -- steps, so ms.kb_search is only the wait left). kb.top: the best candidates, with the title and the source the
 -- index holds for each (the index has more than public.kb_entries: FAQ answers and pages of the site that scripts
 -- wrote straight into it, so an id alone cannot be looked up). No name, e-mail, phone or word a client wrote.
+-- Scores are kept as the search gave them, not rounded: 0.59999 is under a threshold of 0.6.
+--
+-- Which turns have one: those that reach the pipeline's end, the only ones that ever wrote a row here. A turn that
+-- answers and leaves early (a "no" to the summary, a callback reply, a goodbye) writes no row, and neither does one
+-- that times out or crashes: its trace goes to the log (app.pipeline.orchestrator._log_unfinished_trace). The times
+-- read from this column are those of turns that finished.
 --
 -- No row is rewritten (a nullable column without a default is metadata only); lock_timeout: gives up after 5 s
 -- instead of queueing every reply's insert behind a long transaction that holds the table.

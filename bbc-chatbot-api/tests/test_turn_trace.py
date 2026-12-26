@@ -124,9 +124,27 @@ class TestWhatTheSearchSaw:
         turn_trace.kb_searched(0.6, [("e1", 0.61234567), ("e2", 0.6), ("e3", 0.5999), ("e4", 0.2)])
         assert turn_trace.snapshot()["kb"] == {
             "state": "ok", "threshold": 0.6, "used": 2,
-            "top": [{"id": "e1", "score": 0.6123}, {"id": "e2", "score": 0.6}, {"id": "e3", "score": 0.5999},
+            "top": [{"id": "e1", "score": 0.61234567}, {"id": "e2", "score": 0.6}, {"id": "e3", "score": 0.5999},
                     {"id": "e4", "score": 0.2}],
         }
+
+    def test_a_score_just_under_the_threshold_is_not_rounded_onto_it(self, turn):
+        """0.59999 is refused by the search and rounds to 0.6: a rounded trace would say the model was handed an
+        entry it never saw (CodeRabbit #343). Whoever reads the trace reaches the search's own decision."""
+        turn_trace.kb_searched(0.6, [("e1", 0.59999), ("e2", 0.5999999999), ("e3", 0.6)])
+        kb = turn_trace.snapshot()["kb"]
+        assert [c["score"] for c in kb["top"]] == [0.59999, 0.5999999999, 0.6]
+        assert kb["used"] == 1
+        assert [c["id"] for c in kb["top"] if c["score"] >= kb["threshold"]] == ["e3"]
+
+    def test_a_score_that_is_no_json_number_is_left_out(self, turn):
+        """NaN in a jsonb column is a refused insert: the turn would lose its whole run row for one candidate."""
+        import json
+
+        turn_trace.kb_searched(0.6, [("e1", float("nan")), ("e2", float("inf")), ("e3", 0.7)])
+        kb = turn_trace.snapshot()["kb"]
+        assert kb["top"] == [{"id": "e3", "score": 0.7}] and kb["used"] == 1
+        json.dumps(turn_trace.snapshot(), allow_nan=False)
 
     def test_a_search_that_found_nothing_is_ok_with_no_candidates_not_a_missing_search(self, turn):
         turn_trace.kb_searched(0.6, [])
@@ -720,6 +738,69 @@ class TestThePipelineStoresTheTrace:
             response = await orchestrator.process_message(CONV, "hello", "sales", VISITOR)
         assert response.type == "template_fallback"
         assert turn_trace.current() is None
+
+    @pytest.mark.asyncio
+    async def test_a_turn_that_crashes_leaves_the_steps_it_finished_in_the_log(self, caplog):
+        """No row is written for a turn cut short, so its trace goes to the log: which steps it finished and how
+        long each took. The step it died in is the first one missing."""
+        from app.pipeline import orchestrator
+
+        async def dies_in_generate(*_a, **_k):
+            turn_trace.mark("setup", time.perf_counter() - 0.040)
+            turn_trace.mark("intent", time.perf_counter() - 0.300)
+            turn_trace.model_call(280)
+            turn_trace.kb_state("skipped_intent")
+            raise RuntimeError("boom in generate")
+
+        with (
+            patch.object(orchestrator, "_pipeline", side_effect=dies_in_generate),
+            patch.object(orchestrator.conversation_service, "add_message", new_callable=AsyncMock,
+                         return_value={"id": "fb-1"}),
+            caplog.at_level("ERROR"),
+        ):
+            response = await orchestrator.process_message(CONV, "a client's own words", "sales", VISITOR)
+        assert response.type == "template_fallback"
+        (line,) = [r.getMessage() for r in caplog.records if "trace up to the fatal error" in r.getMessage()]
+        assert CONV in line and "'setup': 4" in line and "'intent': 30" in line
+        assert "'calls': 1" in line and "'state': 'skipped_intent'" in line
+        assert "generate" not in line                     # the step it never finished
+        assert "a client's own words" not in line         # nothing the client wrote is in a trace
+
+    @pytest.mark.asyncio
+    async def test_a_turn_that_times_out_leaves_them_too(self, caplog):
+        from app.pipeline import orchestrator
+
+        async def hangs_in_generate(*_a, **_k):
+            turn_trace.mark("setup", time.perf_counter() - 0.050)
+            turn_trace.mark("extraction", time.perf_counter() - 0.120)
+            await asyncio.sleep(5)
+
+        with (
+            patch.object(orchestrator, "_pipeline", side_effect=hangs_in_generate),
+            patch.object(orchestrator.settings, "pipeline_timeout", 0.05),
+            patch.object(orchestrator.conversation_service, "add_message", new_callable=AsyncMock,
+                         return_value={"id": "fb-2"}),
+            caplog.at_level("ERROR"),
+        ):
+            response = await orchestrator.process_message(CONV, "hello", "sales", VISITOR)
+        assert response.type == "template_fallback" and turn_trace.current() is None
+        (line,) = [r.getMessage() for r in caplog.records if "trace up to the timeout" in r.getMessage()]
+        assert "'setup': 5" in line and "'extraction': 12" in line and "generate" not in line
+
+    @pytest.mark.asyncio
+    async def test_a_trace_that_cannot_be_logged_never_costs_the_fallback_reply(self, caplog):
+        from app.pipeline import orchestrator
+
+        with (
+            patch.object(orchestrator, "_pipeline", new_callable=AsyncMock, side_effect=RuntimeError("boom")),
+            patch.object(orchestrator.turn_trace, "snapshot", side_effect=ValueError("bad trace")),
+            patch.object(orchestrator.conversation_service, "add_message", new_callable=AsyncMock,
+                         return_value={"id": "fb-3"}) as stored,
+            caplog.at_level("WARNING"),
+        ):
+            response = await orchestrator.process_message(CONV, "hello", "sales", VISITOR)
+        assert response.type == "template_fallback" and stored.await_count == 1
+        assert "could not be logged: ValueError" in caplog.text and "bad trace" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_the_pipeline_called_on_its_own_stores_the_row_without_a_trace(self):
