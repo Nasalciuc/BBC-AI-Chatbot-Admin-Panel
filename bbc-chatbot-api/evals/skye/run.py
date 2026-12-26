@@ -16,11 +16,19 @@ httpx or requests is refused unless its host is local or the model's; and the ru
 resolves outside localhost. With --model none (the default) no model is called: Skye answers from its templates,
 which is how a turn without the model reads. --model real calls Claude with ANTHROPIC_API_KEY (a test key).
 
+Two suites (--suite):
+- scenarios (the default): the chats of scenarios/, step by step.
+- answers: real questions, each the first message of a chat (answers.json, answers.py). With --kb local the KB
+  search runs too: production's own search code, answered on this machine by the model production names, over the
+  snapshot of the KB (evals/kb). With --judge a second model reads each reply (judge.py; needs --model real).
+  --max-cost stops the run once the model calls have cost that many dollars. --summary writes the page.
+
 Usage (from bbc-chatbot-api/):
   POSTGREST_BIN=/path/to/postgrest PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres \\
       python evals/skye/run.py [--model none|real] [--runs 3] [--only 4126] [--label master]
+      python evals/skye/run.py --suite answers --kb local [--model real --judge --max-cost 4] [--summary FILE]
 Writes out/skye_suite_<label>.json (gitignored) and prints a table; exits 1 when a step fails or blocks (a known gap
-does not count), 2 when the stack cannot start.
+and a measured rule do not count), 2 when the stack cannot start.
 """
 
 from __future__ import annotations
@@ -40,6 +48,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -50,6 +59,8 @@ API = HERE.parent.parent
 sys.path.insert(0, str(API))
 sys.path.insert(0, str(HERE))
 
+import answers  # noqa: E402
+import judge as second_model  # noqa: E402
 from checks import StepState, run_checks, verdict  # noqa: E402
 
 DB_NAME = "skye_eval"
@@ -293,10 +304,80 @@ def _phone_known(conversation_id: str) -> bool:
     return bool(rows and rows[0].get("visitor_phone"))
 
 
-async def play(client, scenario: dict) -> dict:
+@dataclass
+class Options:
+    """How a run plays. `judge_system`: the second model's system prompt, when it reads the replies. `kb`: the
+    stand-in the KB search is answered by, when it runs. `max_cost`: dollars of model calls after which no further
+    chat is started."""
+    model: str = "none"
+    judge_system: Optional[str] = None
+    kb: Optional[object] = None
+    max_cost: Optional[float] = None
+
+
+_RUN_COLUMNS = "steps, intent_detected, kb_entries_used, model_used, latency_ms, cost, had_fallback"
+_RUN_WAIT_S = 6.0
+
+
+def _runs_of(conversation_id: str) -> list[dict]:
+    return db_rows(f"SELECT {_RUN_COLUMNS} FROM pipeline_runs WHERE conversation_id = '{conversation_id}' "
+                   "ORDER BY created_at")
+
+
+async def _run_after(conversation_id: str, known: int) -> Optional[dict]:
+    """The pipeline_runs row of the turn just played. The API writes it in the background after the reply went
+    out, so it is waited for; None when it never came."""
+    end = time.monotonic() + _RUN_WAIT_S
+    while True:
+        rows = _runs_of(conversation_id)
+        if len(rows) > known:
+            return rows[-1]
+        if time.monotonic() >= end:
+            return None
+        await asyncio.sleep(0.2)
+
+
+def _kb_lines(run: Optional[dict], kb) -> list[str]:
+    """The KNOWLEDGE BASE lines the model read in this turn, for the judge: the entries the search delivered, each
+    as the prompt shows it."""
+    lines = []
+    for candidate in answers.delivered(run):
+        entry = kb.entry(candidate.get("id")) if kb is not None else None
+        if entry is not None:
+            lines.append(second_model.as_shown(entry.title, entry.content))
+        elif candidate.get("title"):
+            lines.append(str(candidate["title"]))
+    return lines
+
+
+def spent() -> float:
+    """What the model calls of this process have cost so far: the replies, the classifier, the judge.
+
+    The larger of the ledger's two counts. The tally by task is the whole story, but it is kept only while the
+    ledger is on (AI_LEDGER_ENABLED); the budget's own count is kept always, and starts again at midnight UTC.
+    The cost cap reads this: with one of the two off or reset, the other still stops the run."""
+    from app.ai import ledger
+
+    by_task = sum(row["cost_usd"] for row in ledger.LEDGER_HEALTH["by_task"].values())
+    budget = ledger.today_cost() + sum(ledger.task_cost_today(task) for task in ledger.OUTSIDE_CHAT_BUDGET)
+    return round(max(by_task, budget), 6)
+
+
+def cost_report() -> dict:
+    from app.ai.ledger import LEDGER_HEALTH
+
+    return {"total": spent(), "by_task": {k: dict(v) for k, v in LEDGER_HEALTH["by_task"].items()},
+            "by_model": {k: dict(v) for k, v in LEDGER_HEALTH["by_model"].items()}}
+
+
+_PASSED_ON = ("question", "group", "topic", "kb_expected")      # what an answers scenario says of its question
+
+
+async def play(client, scenario: dict, options: Optional[Options] = None) -> dict:
     """The scenario's chat, step by step: what Skye answered, the lead after it, and each check."""
     from checks import Outcome
 
+    options = options or Options()
     visitor_id = f"eval-{uuid.uuid4().hex[:12]}"
     init = dict(scenario.get("init") or {})
     init.setdefault("tunnel", "sales")
@@ -312,29 +393,55 @@ async def play(client, scenario: dict) -> dict:
     baseline = len(FakeCRM.received)
     for i, step in enumerate(scenario["steps"], 1):
         crm_before = len(FakeCRM.received)
+        expect = step.get("expect") or {}
+        # The turn's run row is read when the step asks about its trace, or when a judge needs what the search gave.
+        wants_run = bool(expect.get("trace_kept") or expect.get("kb_available") or options.judge_system)
+        runs_before = len(_runs_of(cid)) if wants_run else 0
         body = {"message": step["say"], "conversation_id": cid, "visitor_id": visitor_id,
                 "tunnel": init["tunnel"], "metadata": init.get("metadata") or {}}
         if step.get("button"):
             body["button"] = step["button"]
         headers = {"x-visitor-token": token} if token else {}
         resp = await client.post("/api/chat", json=body, headers=headers)
-        reply = resp.json().get("message", "") if resp.status_code == 200 else f"(HTTP {resp.status_code})"
+        answer = resp.json() if resp.status_code == 200 else {}
+        reply = answer.get("message", "") if resp.status_code == 200 else f"(HTTP {resp.status_code})"
         await asyncio.sleep(float(step.get("settle_s", 0.3)))     # the turn's background writes
+        run = await _run_after(cid, runs_before) if wants_run and resp.status_code == 200 else None
         lead = _lead_of(cid)
         sent = FakeCRM.received[baseline:]
         state = StepState(reply=reply, lead=lead, crm_requests=len(sent),
-                          crm_ids=[x["id"] for x in sent], phone_known=_phone_known(cid))
-        outcomes = run_checks(step.get("expect") or {}, state, before_lead)
+                          crm_ids=[x["id"] for x in sent], phone_known=_phone_known(cid), run=run)
+        outcomes = run_checks(expect, state, before_lead)
         if resp.status_code != 200:
             # A turn the API failed is a failed step, whatever the lead and the CRM still show.
             outcomes.insert(0, Outcome("http_200", False, f"/api/chat answered HTTP {resp.status_code}", blocking=True))
-        steps_out.append({
+        if options.model == "real" and step.get("measure_model"):
+            # A reply a template wrote (the model failed, or the turn never asked it) says nothing of the model:
+            # counted beside the rules the model is measured on, so a run of fallbacks cannot pass for a result.
+            wrote = answer.get("type")
+            outcomes.append(Outcome("model_replied", wrote == "ai", "" if wrote == "ai" else
+                                    f"the reply is a template (type: {wrote or 'none'})", advisory=True))
+        judged = None
+        if options.judge_system and resp.status_code == 200 and reply.strip():
+            # In a thread: the call blocks, and the API's background work shares this loop.
+            reading = await asyncio.to_thread(second_model.judge, step["say"], reply, _kb_lines(run, options.kb),
+                                              system=options.judge_system)
+            outcomes += reading.outcomes
+            judged = {"cost": reading.cost, "unreadable": reading.unreadable,
+                      "not_applicable": reading.not_applicable, "not_judged": reading.not_judged}
+        record = {
             "step": i, "say": step["say"], "reply": reply, "verdict": verdict(outcomes),
             "crm_sent_this_step": len(FakeCRM.received) - crm_before,
             "checks": [o.__dict__ for o in outcomes],
-        })
+        }
+        if wants_run:
+            record["run"] = run
+        if judged is not None:
+            record["judge"] = judged
+        steps_out.append(record)
         before_lead = lead
-    return {"id": scenario["id"], "source": scenario.get("source", ""), "steps": steps_out}
+    return {"id": scenario["id"], "source": scenario.get("source", ""),
+            **{k: scenario[k] for k in _PASSED_ON if k in scenario}, "steps": steps_out}
 
 
 def summarize(result: dict) -> str:
@@ -359,7 +466,7 @@ def _load(only: Optional[str]) -> list[dict]:
     return scenarios
 
 
-async def _run_all(scenarios: list[dict], runs: int, model: str) -> list[dict]:
+async def _run_all(scenarios: list[dict], runs: int, options: Options) -> list[dict]:
     import httpx
 
     from app.main import app
@@ -371,14 +478,20 @@ async def _run_all(scenarios: list[dict], runs: int, model: str) -> list[dict]:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
         for scenario in scenarios:
-            if scenario.get("needs_model") == "real" and model != "real":
+            if scenario.get("needs_model") == "real" and options.model != "real":
                 # Without the model Skye answers from its fallback templates, which never reach a summary to confirm:
                 # this chat can only be read with the model.
                 results.append({"id": scenario["id"], "source": scenario.get("source", ""), "run": 0,
                                 "verdict": "skipped", "reason": "needs --model real", "steps": []})
                 continue
             for run in range(1, runs + 1):
-                res = await play(client, scenario)
+                if options.max_cost is not None and spent() >= options.max_cost:
+                    # Money is the one thing a run cannot give back: no further chat is started.
+                    results.append({"id": scenario["id"], "source": scenario.get("source", ""), "run": run,
+                                    "verdict": "capped", "steps": [],
+                                    "reason": f"${spent():.2f} spent, the cap is ${options.max_cost:.2f}"})
+                    continue
+                res = await play(client, scenario, options)
                 res["run"] = run
                 res["verdict"] = summarize(res)
                 results.append(res)
@@ -387,15 +500,16 @@ async def _run_all(scenarios: list[dict], runs: int, model: str) -> list[dict]:
 
 def _print(results: list[dict], refused: list[str]) -> None:
     for res in results:
-        if res["verdict"] == "skipped":
-            print(f"\n{res['id']}: SKIPPED ({res['reason']})")
+        if res["verdict"] in ("skipped", "capped"):
+            print(f"\n{res['id']}: {res['verdict'].upper()} ({res['reason']})")
             continue
         print(f"\n{res['id']} (run {res['run']}): {res['verdict'].upper()}")
         for s in res["steps"]:
             print(f"  {s['step']}. «{s['say'][:60]}» → {s['verdict']}")
             for c in s["checks"]:
                 if not c["passed"]:
-                    mark = "known gap" if c["known_gap"] else ("BLOCK" if c["blocking"] else "fail")
+                    mark = ("known gap" if c["known_gap"] else "measured" if c.get("advisory")
+                            else "BLOCK" if c["blocking"] else "fail")
                     print(f"       [{mark}] {c['check']}: {c['detail']}")
                 elif c["known_gap"]:
                     print(f"       [now passes, was a known gap] {c['check']}")
@@ -403,11 +517,41 @@ def _print(results: list[dict], refused: list[str]) -> None:
         print(f"\nRequests refused by the outbound lock: {sorted(set(refused))}")
 
 
+def local_kb(cache_dir: Optional[str], offline: bool):
+    """The KB search's far end, on this machine: the model production names, run here, over the snapshot of the KB
+    and the FAQ seeded beside it (evals/kb). Built before the outbound lock goes on: a first run downloads the
+    model's file. Raises evals.kb.engine.EngineUnavailable (a RuntimeError) when it cannot be."""
+    from evals.kb import dataset, engine
+
+    corpus = dataset.load_corpus()
+    return engine.LocalQdrant(corpus.entries, engine.FastEmbedder(cache_dir=cache_dir, local_files_only=offline))
+
+
+def use_local_kb(stand_in) -> None:
+    """Every KB search the API makes is answered by the stand-in: production's own search code (its request, its
+    threshold, its trace), another far end. The run stops if the API's settings would not search at all."""
+    from app.db import qdrant
+    from config.settings import settings
+
+    if not (settings.qdrant_enabled and settings.qdrant_url):
+        raise RuntimeError("the API's settings have the KB search off (QDRANT_ENABLED, QDRANT_URL): not run")
+    qdrant._get_client = lambda: stand_in
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--suite", choices=("scenarios", "answers"), default="scenarios")
     ap.add_argument("--model", choices=("none", "real"), default="none")
+    ap.add_argument("--kb", choices=("none", "local"), default="none",
+                    help="local: the KB search runs, answered on this machine (needs evals/kb/requirements.txt)")
+    ap.add_argument("--kb-cache", default=None, help="where the embedding model's file is kept (--kb local)")
+    ap.add_argument("--offline", action="store_true", help="never download the embedding model (--kb local)")
+    ap.add_argument("--judge", action="store_true", help="a second model reads each reply (needs --model real)")
+    ap.add_argument("--max-cost", type=float, default=None,
+                    help="dollars of model calls after which no further chat is started")
+    ap.add_argument("--summary", default=None, help="append the answers suite's page (Markdown) to this file")
     ap.add_argument("--runs", type=int, default=1)
-    ap.add_argument("--only", default=None, help="run the scenarios whose id contains this")
+    ap.add_argument("--only", default=None, help="run the scenarios (or questions) whose id contains this")
     ap.add_argument("--label", default="local")
     args = ap.parse_args()
 
@@ -417,6 +561,9 @@ def main() -> int:
         return 2
     if args.model == "real" and not os.environ.get("ANTHROPIC_API_KEY", "").strip():
         print("--model real needs ANTHROPIC_API_KEY (a test key): nothing run.")
+        return 2
+    if args.judge and args.model != "real":
+        print("--judge reads the model's replies: it needs --model real. Nothing run.")
         return 2
 
     tmp = Path(tempfile.mkdtemp(prefix="skye-eval-"))
@@ -438,28 +585,69 @@ def main() -> int:
             # The harness is an HTTP tool (python-httpx) on the chat's routes: the tool_client jail would refuse it.
             "FAIL2BAN_ENFORCE": "false",
         })
+        if args.kb == "local":
+            # The search is on, and its address is one nothing listens on: the stand-in answers in its place
+            # (use_local_kb), and a search that ever went past it would fail in the open, not reach a server.
+            os.environ.update({"QDRANT_ENABLED": "true", "QDRANT_URL": "http://127.0.0.1:9", "QDRANT_API_KEY": "eval"})
         if args.model == "none":
             os.environ["ANTHROPIC_API_KEY"] = ""
+        kb = local_kb(args.kb_cache, args.offline) if args.kb == "local" else None
         allowed = set(LOCAL_HOSTS) | (MODEL_HOSTS if args.model == "real" else set())
         refused = install_outbound_guard(allowed)
         point_crm_at(fake)
+        if kb is not None:
+            use_local_kb(kb)
 
-        scenarios = _load(args.only)
+        site = "bbc"
+        if args.suite == "answers":
+            from evals.kb import dataset
+
+            doc = answers.load()
+            questions = dataset.load_questions()
+            wrong = answers.problems(doc, questions)
+            if wrong:
+                print("answers.json is not sound: nothing run.\n  " + "\n  ".join(wrong))
+                return 2
+            site = doc.get("site", site)
+            scenarios = answers.scenarios(doc, questions, model=args.model, kb=args.kb, only=args.only)
+        else:
+            scenarios = _load(args.only)
         if not scenarios:
             print("No scenario matches: nothing run.")
             return 2
-        results = asyncio.run(_run_all(scenarios, args.runs, args.model))
+        # The judge's prompt is built before the first chat: if it cannot be, nothing has been spent yet.
+        options = Options(model=args.model, kb=kb, max_cost=args.max_cost,
+                          judge_system=second_model.system_prompt(site) if args.judge else None)
+        results = asyncio.run(_run_all(scenarios, args.runs, options))
         _print(results, refused)
 
         OUT.mkdir(exist_ok=True)
-        report = {"label": args.label, "model": args.model, "runs": args.runs,
-                  "at": datetime.now(timezone.utc).isoformat(), "refused_hosts": sorted(set(refused)),
-                  "results": results}
-        path = OUT / f"skye_suite_{args.label}.json"
+        report = {"label": args.label, "suite": args.suite, "model": args.model, "kb": args.kb, "judge": args.judge,
+                  "runs": args.runs, "at": datetime.now(timezone.utc).isoformat(),
+                  "refused_hosts": sorted(set(refused)), "results": results}
+        broken: list[str] = []
+        if args.suite == "answers":
+            summary = answers.summarize(
+                results, label=args.label, model=args.model, kb=args.kb, judge=args.judge,
+                cost=cost_report() if args.model == "real" else None,
+                capped=sum(1 for r in results if r["verdict"] == "capped"), whole=args.only is None)
+            report["summary"] = summary
+            page = answers.render(summary)
+            print("\n" + page)
+            if args.summary:
+                with open(args.summary, "a", encoding="utf-8") as f:
+                    f.write(page + "\n")
+            # A run that measured nothing is broken, not green (the page says so too).
+            broken = answers.broken_run(summary)
+        path = OUT / f"skye_{'answers' if args.suite == 'answers' else 'suite'}_{args.label}.json"
         path.write_text(json.dumps(report, indent=2, default=str))
         print(f"\nReport: {path}")
-        bad = [r for r in results if r["verdict"] in ("fail", "block")]
-        return 1 if bad else 0
+        if args.model == "real":
+            print(f"Model calls cost ${spent():.4f}.")
+        for line in broken:
+            print(f"{line} That is a broken run, not a result.")
+        bad = [r for r in results if r["verdict"] in ("fail", "block", "capped")]
+        return 1 if bad or broken else 0
     except RuntimeError as e:
         print(f"The stack could not start: {e}")
         return 2
