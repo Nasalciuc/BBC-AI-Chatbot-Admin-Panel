@@ -211,8 +211,9 @@ def baseline_of(report: dict) -> dict:
             "strata": strata}
 
 
-def compare(baseline: dict, current: dict) -> tuple[list[str], list[str]]:
-    """(what changed, in words; which of those are worse). Worse: fewer found, or more false hits."""
+def compare(baseline: dict, current: dict, slack: int = 0) -> tuple[list[str], list[str]]:
+    """(what changed, in words; which of those are worse). Worse: fewer found, or more false hits, by more than
+    `slack`: the number of scores sitting on the threshold, which another machine can put on its other side."""
     lines, worse = [], []
     if baseline.get("engine") != current.get("engine"):
         lines.append(f"the baseline was made with {baseline.get('engine')}, this run with {current.get('engine')}")
@@ -228,6 +229,6 @@ def compare(baseline: dict, current: dict) -> tuple[list[str], list[str]]:
                     continue
                 line = f"{name}, {said}: {said_metric} {before[metric]} -> {now[metric]}"
                 lines.append(line)
-                if (now[metric] - before[metric]) * bad > 0:
+                if (now[metric] - before[metric]) * bad > slack:
                     worse.append(line)
     return lines, worse

@@ -796,6 +796,25 @@ class TestTheBaseline:
         lines, worse = report.compare(base, report.baseline_of(self._report(6, 1)))
         assert len(lines) == 12 and worse == []
 
+    def test_a_difference_no_larger_than_the_scores_on_the_threshold_is_not_worse(self):
+        """A score of 0.5999 on one processor can be 0.6001 on another: that many deliveries may move."""
+        base = report.baseline_of(self._report(5, 2))
+        lines, worse = report.compare(base, report.baseline_of(self._report(4, 3)), slack=1)
+        assert len(lines) == 12 and worse == []
+        lines, worse = report.compare(base, report.baseline_of(self._report(3, 4)), slack=1)
+        assert len(worse) == 12
+
+    def test_scores_on_the_threshold_are_counted_once_a_candidate(self):
+        questions = [_q("c1", "what are the fares"), _q("c2", "refund", tunnel="support")]
+        rankings = {"c1": _ranking(pricing=0.5995, book=0.6015, london=0.61, refund=0.6, bags=0.1),
+                    "c2": _ranking(refund=0.599, bags=0.3, pricing=0.9, book=0.9, london=0.9)}
+        # c1, its own tunnel: book and pricing (london is clear of the threshold). c1, every entry: book again
+        # (counted once) and refund, which takes pricing's place among the best three. c2: refund in its own
+        # tunnel; with every entry searched three others are ahead of it, so it cannot reach a reply.
+        assert metrics.on_the_threshold(questions, rankings, SNAP, 0.6) == 4
+        assert metrics.on_the_threshold(questions, rankings, SNAP, 0.6, margin=0.0001) == 1      # refund, at 0.6
+        assert metrics.on_the_threshold(questions, rankings, SNAP, 0.8) == 0
+
     def test_another_engine_or_another_threshold_is_said(self):
         base = report.baseline_of(self._report(5, 2))
         now = {**report.baseline_of(self._report(5, 2)), "engine": "other", "threshold": 0.5}

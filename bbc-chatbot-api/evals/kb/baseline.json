@@ -1,0 +1,37 @@
+{
+  "engine": "fastembed:sentence-transformers/all-MiniLM-L6-v2",
+  "threshold": 0.6,
+  "limit": 3,
+  "strata": {
+    "chat": {
+      "production": {
+        "found": 2,
+        "false_hit": 1
+      },
+      "no_filter": {
+        "found": 2,
+        "false_hit": 1
+      }
+    },
+    "prod_hit": {
+      "production": {
+        "found": 5,
+        "false_hit": 7
+      },
+      "no_filter": {
+        "found": 5,
+        "false_hit": 9
+      }
+    },
+    "written": {
+      "production": {
+        "found": 9,
+        "false_hit": 0
+      },
+      "no_filter": {
+        "found": 25,
+        "false_hit": 0
+      }
+    }
+  }
+}
