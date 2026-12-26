@@ -7,6 +7,9 @@
 name: evals
 
 on:
+  # SCRATCH BRANCH ONLY (never merged): lets the workflow run on a push, before a pull request exists.
+  push:
+    branches: ['ci/evals-scratch']
   pull_request:
     paths:
       - 'bbc-chatbot-api/evals/**'
