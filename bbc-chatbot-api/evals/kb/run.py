@@ -13,7 +13,8 @@ Usage (from bbc-chatbot-api/):
   python evals/kb/run.py --compare out/kb_eval_live.json      # how far the two engines' scores are from each other
 
 Prints the page (Markdown), writes out/kb_eval_<label>.json (gitignored). Exit code: 0; 1 when --baseline is given
-and this run is worse than it; 2 when it could not run (a file breaks a rule, the engine is not available).
+and this run is worse than it, and for nothing else; 2 when it could not run (a file breaks a rule, the engine is
+not available or fails halfway, an option cannot be honoured, an error nobody foresaw).
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import math
 import os
 import re
 import sys
+import traceback
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -126,6 +128,20 @@ def build(snapshot: dataset.Snapshot, questions: list[dataset.Question], thresho
 
 
 def main(argv=None) -> int:
+    """0, 1 or 2 (the module's docstring). 1 says one thing only: this run is worse than the baseline. An error
+    nobody foresaw (the model failing halfway through the questions, a bug in here) is a 2, with its traceback:
+    left to Python it would end the process with 1, and the workflow would read a crash as a search that got
+    worse (CodeRabbit #343)."""
+    try:
+        return _run(argv)
+    except Exception as e:  # noqa: silent — a CLI: the traceback and the reason are printed, the exit code is 2
+        traceback.print_exc()
+        print(f"The evaluation stopped on an error it did not foresee ({type(e).__name__}: {str(e)[:300]}): "
+              "nothing reported.")
+        return 2
+
+
+def _run(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--engine", choices=("local", "qdrant", "none"), default="local")
     ap.add_argument("--label", default="local")
@@ -152,6 +168,8 @@ def main(argv=None) -> int:
         print("--dump-index writes what production's index holds: it needs --engine qdrant. Nothing run.")
         return 2
 
+    baseline = other = None
+    writes_it = False
     # Everything known to be in production's index: the database's entries and the FAQ a script seeded beside them.
     try:
         snapshot, questions = dataset.load_corpus(), dataset.load_questions()
@@ -161,7 +179,6 @@ def main(argv=None) -> int:
         # with exit 0. The one run that may name a file that does not exist yet is the one that writes it.
         writes_it = bool(args.baseline and args.write_baseline
                          and Path(args.write_baseline).resolve() == Path(args.baseline).resolve())
-        baseline = None
         if args.baseline and not (writes_it and not Path(args.baseline).exists()):
             baseline = _json_file(args.baseline)
         if baseline is not None and report.baseline_problems(baseline):
@@ -212,13 +229,14 @@ def main(argv=None) -> int:
         return 2
     except Exception as e:  # the live index refused or could not be reached: said, never a half report
         if args.engine != "qdrant":
-            raise
+            raise           # the local model failing halfway, or a bug: main() says it, with the traceback, as a 2
         print(f"The live index could not be read ({type(e).__name__}): nothing reported.")
         return 2
 
     code = 0
     searched = result.get("production") is not None
     current = None
+    lower = False
     try:
         if other is not None and searched:
             result["engines_apart"] = {"other": other.get("engine"),
@@ -231,21 +249,16 @@ def main(argv=None) -> int:
                 lines, worse = report.compare(baseline, current, slack=result["may_flip"])
                 result["baseline"] = {"file": args.baseline, "lines": lines, "worse": worse}
                 code = 1 if worse else 0
+                # With no tolerance at all: is any number of this run under the baseline's (see the write below).
+                lower = bool(report.compare(baseline, current)[1])
     except _INPUT_ERRORS as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
         # An object, but not a baseline's or a report's inside: still this run's input being wrong, exit 2.
         print(f"--baseline or --compare holds something else than a run's numbers ({type(e).__name__}: {e}): "
               "nothing reported.")
         return 2
-    if searched:
-        if baseline is None and args.baseline:
-            result["baseline"] = {"file": args.baseline, "worse": [],
-                                  "lines": [f"{args.baseline} does not exist yet: nothing to compare with"]}
-        if args.write_baseline:
-            try:
-                Path(args.write_baseline).write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
-            except OSError as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
-                print(f"The baseline could not be written to {args.write_baseline} ({type(e).__name__}: {e}).")
-                return 2
+    if searched and baseline is None and args.baseline:
+        result["baseline"] = {"file": args.baseline, "worse": [],
+                              "lines": [f"{args.baseline} does not exist yet: nothing to compare with"]}
 
     page = report.render(result, questions)
     if result.get("engines_apart"):
@@ -266,6 +279,23 @@ def main(argv=None) -> int:
         # The page is printed above; it is the files that could not be kept. Not the 1 of a worse run.
         print(f"The report or the summary could not be written ({type(e).__name__}: {e}).")
         return 2
+    # The baseline last, once the run's own record is kept: a run that ends with 2 has replaced nothing.
+    if searched and args.write_baseline and writes_it and lower:
+        # A number under the very file it would replace: the file stays, or the next run would be held to the
+        # lower numbers and pass. That holds for a difference the tolerance excuses too: written back each time,
+        # it would let the reference slide down one excused step after another. Accepting lower numbers is a
+        # decision, taken by writing the baseline without comparing.
+        why = ("this run is worse than it" if code else
+               "a number of this run is under its own, within what another machine may differ by, and a "
+               "reference is not moved by its own tolerance")
+        print(f"{args.write_baseline} is left as it was: {why}. To accept these numbers as the new baseline, "
+              "run with --write-baseline alone.")
+    elif searched and args.write_baseline:
+        try:
+            Path(args.write_baseline).write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+        except OSError as e:  # noqa: silent — a CLI: the reason is printed, the exit code is 2
+            print(f"The baseline could not be written to {args.write_baseline} ({type(e).__name__}: {e}).")
+            return 2
     if searched:
         print("This run's numbers (what --write-baseline writes): " + json.dumps(result["numbers"], sort_keys=True))
     if code:

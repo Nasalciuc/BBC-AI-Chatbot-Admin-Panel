@@ -37,8 +37,10 @@ python evals/kb/run.py                      # modelul din producție, rulat aici
 ```
 
 Pagina (Markdown) apare în terminal, iar raportul complet în `out/kb_eval_<label>.json` (ignorat de git). Codul de
-ieșire: 0; 1 dacă s-a dat `--baseline` și rularea e mai slabă decât el; 2 dacă n-a putut rula sau un fișier al ei e
-greșit. Un `--baseline` numit care nu există, care nu e JSON sau căruia îi lipsește o cifră dă 2, nu „nicio
+ieșire: 0; 1 dacă s-a dat `--baseline` și rularea e mai slabă decât el, și doar atunci; 2 dacă n-a putut rula sau un
+fișier al ei e greșit. Orice eroare dă 2, și una neprevăzută (modelul care cade la jumătate, un bug aici), cu
+traceback-ul ei: lăsată în seama lui Python ar ieși cu 1, iar CI ar citi o cădere drept „căutarea a slăbit”.
+Un `--baseline` numit care nu există, care nu e JSON sau căruia îi lipsește o cifră dă 2, nu „nicio
 diferență”; doar rularea care îl scrie (`--write-baseline` pe același fișier) îl poate numi înainte să existe. La
 fel o opțiune pe care rularea n-o poate onora: `--baseline`, `--write-baseline` sau `--compare` cu `--engine none`
 (fără căutare nu există cifre) și `--dump-index` fără `--engine qdrant`.
@@ -109,6 +111,12 @@ legătură.
    dispărută, intrări noi fără cele două întrebări scrise.
 3. Dacă cifrele se schimbă cu bună știință, baseline-ul se rescrie:
    `python evals/kb/run.py --write-baseline evals/kb/baseline.json`.
+
+Baseline-ul se scrie ultimul, după raport și sumar: o rulare care se termină cu 2 n-a înlocuit nimic. Cu
+`--baseline` și `--write-baseline` pe același fișier, fișierul e rescris doar dacă nicio cifră a rulării nu e sub a
+lui. O rulare mai slabă nu-și scrie cifrele peste reperul la care e ținută (următoarea ar trece), și nici una
+iertată de toleranță: scrisă înapoi de fiecare dată, toleranța ar coborî reperul pas cu pas. Cifre mai mici se
+acceptă doar scriind baseline-ul fără comparație, ca la punctul 3.
 
 O cifră poate diferi de baseline fără să fie socotită regres doar acolo unde o întrebare atârnă de un scor aflat la
 0,002 de prag: aritmetica modelului diferă în ultimele zecimale de la un procesor la altul. Toleranța se numără

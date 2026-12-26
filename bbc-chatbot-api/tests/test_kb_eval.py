@@ -1125,6 +1125,95 @@ class TestTheCommand:
         said = capsys.readouterr().out
         assert "WORSE THAN THE BASELINE" in said and "without the tunnel filter: found" in said
 
+    def test_a_worse_run_never_replaces_the_file_it_is_held_to(self, out, capsys, monkeypatch, tmp_path):
+        """CodeRabbit #343: with --baseline and --write-baseline on one file, a worse run ended with 1 and left
+        its own numbers in the file, so the next run was held to the worse numbers and passed."""
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())
+        base, other = tmp_path / "baseline.json", tmp_path / "other.json"
+        assert run.main(["--write-baseline", str(base)]) == 0
+        mine = json.loads(base.read_text(encoding="utf-8"))
+        better = json.loads(base.read_text(encoding="utf-8"))
+        better["strata"]["written"]["no_filter"]["found"] += 5     # a past that found more than this run does
+        base.write_text(json.dumps(better), encoding="utf-8")
+        capsys.readouterr()
+        assert run.main(["--baseline", str(base), "--write-baseline", str(base)]) == 1
+        said = capsys.readouterr().out
+        assert "WORSE THAN THE BASELINE" in said and "is left as it was: this run is worse than it" in said
+        assert json.loads(base.read_text(encoding="utf-8")) == better
+        assert run.main(["--baseline", str(base)]) == 1            # and the next run is still held to it
+        # Another file is no reference of this run: written, whatever the comparison said.
+        assert run.main(["--baseline", str(base), "--write-baseline", str(other)]) == 1
+        assert json.loads(other.read_text(encoding="utf-8")) == mine
+        # Accepting the numbers is a decision: the baseline written without comparing.
+        assert run.main(["--write-baseline", str(base)]) == 0
+        assert json.loads(base.read_text(encoding="utf-8")) == mine
+        # A run that is no worse rewrites the file it is held to, as before.
+        assert run.main(["--baseline", str(base), "--write-baseline", str(base)]) == 0
+        assert json.loads(base.read_text(encoding="utf-8")) == mine
+        # And one that is better moves it up.
+        fewer = json.loads(base.read_text(encoding="utf-8"))
+        fewer["strata"]["written"]["no_filter"]["found"] -= 1      # a past that found less than this run does
+        base.write_text(json.dumps(fewer), encoding="utf-8")
+        assert run.main(["--baseline", str(base), "--write-baseline", str(base)]) == 0
+        assert json.loads(base.read_text(encoding="utf-8")) == mine
+
+    def test_a_difference_the_tolerance_excuses_does_not_move_the_reference_either(self, out, capsys, monkeypatch,
+                                                                                    tmp_path):
+        """Not worse (the questions hang on the threshold), so the run ends with 0. Written back each time, the
+        excused step would become the new reference, and the next excused step would start from there."""
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())
+        monkeypatch.setattr(metrics, "may_flip", lambda *a, **k: {
+            source: {"found": 5, "false_hit": 0} for source in metrics.SOURCES})
+        base = tmp_path / "baseline.json"
+        assert run.main(["--write-baseline", str(base)]) == 0
+        better = json.loads(base.read_text(encoding="utf-8"))
+        better["strata"]["written"]["no_filter"]["found"] += 3     # three more than this run finds; five may flip
+        base.write_text(json.dumps(better), encoding="utf-8")
+        capsys.readouterr()
+        assert run.main(["--baseline", str(base), "--write-baseline", str(base)]) == 0
+        said = capsys.readouterr().out
+        assert "not counted as worse" in said and "WORSE THAN THE BASELINE" not in said
+        assert "is left as it was: a number of this run is under its own" in said
+        assert json.loads(base.read_text(encoding="utf-8")) == better
+
+    def test_the_baseline_is_written_last_so_a_run_that_ends_with_2_has_replaced_nothing(self, out, capsys,
+                                                                                         monkeypatch, tmp_path):
+        """CodeRabbit #343: the baseline was replaced first, and a report that then could not be written ended
+        the run with 2 over a baseline already new."""
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())
+        in_the_way = tmp_path / "a-file"
+        in_the_way.write_text("x", encoding="utf-8")
+        base = tmp_path / "baseline.json"
+        assert run.main(["--write-baseline", str(base), "--summary", str(in_the_way / "summary.md")]) == 2
+        assert "could not be written (NotADirectoryError" in capsys.readouterr().out and not base.exists()
+        base.write_text("kept", encoding="utf-8")
+        monkeypatch.setattr(run, "OUT", in_the_way / "out")
+        assert run.main(["--write-baseline", str(base)]) == 2
+        assert base.read_text(encoding="utf-8") == "kept"
+
+    def test_the_model_failing_halfway_is_exit_2_with_its_traceback_never_the_1_of_a_worse_run(
+            self, out, capsys, monkeypatch, tmp_path):
+        """CodeRabbit #343: an error out of the local run went up as it was, Python ended the process with 1,
+        and 1 is what the workflow reads as "worse than the baseline"."""
+        class Halfway(WordsEmbedder):
+            def embed(self, texts):
+                raise RuntimeError("the ONNX session was lost")
+
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: Halfway())
+        base = tmp_path / "baseline.json"
+        assert run.main(["--write-baseline", str(base)]) == 2
+        said = capsys.readouterr()
+        assert "did not foresee (RuntimeError: the ONNX session was lost): nothing reported." in said.out
+        assert "Traceback" in said.err and "the ONNX session was lost" in said.err
+        assert "WORSE THAN THE BASELINE" not in said.out and not out.exists() and not base.exists()
+
+    def test_a_bug_in_the_evaluation_itself_is_a_2_as_well(self, out, capsys, monkeypatch):
+        """Whatever it is: no error may leave with the exit code that means the search got worse."""
+        monkeypatch.setattr(report, "render", lambda result, questions: {}["no such key"])
+        assert run.main(["--engine", "none"]) == 2
+        said = capsys.readouterr()
+        assert "did not foresee (KeyError" in said.out and "Traceback" in said.err and not out.exists()
+
     def test_two_runs_scores_can_be_set_side_by_side(self, out, capsys, monkeypatch, tmp_path):
         monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())
         assert run.main(["--label", "a"]) == 0
