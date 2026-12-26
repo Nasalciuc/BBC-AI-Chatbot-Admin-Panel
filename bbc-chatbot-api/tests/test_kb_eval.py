@@ -940,6 +940,33 @@ class TestTheBaseline:
         sure = {"c1": _ranking(book=0.75, pricing=0.6001, london=0.3)}                  # one false hit is certain
         assert metrics.may_flip([nothing], sure, SNAP, everything)["chat"] == {"found": 0, "false_hit": 0}
 
+    def test_entries_that_decide_alike_changing_places_excuse_nothing(self):
+        """CodeRabbit #343: four unrelated entries tied at 0.7. Whichever three are picked, a wrong entry is
+        delivered: a certain false hit, and no change of 0.002 makes it clean. Counted entry by entry, each had
+        three neighbours within the margin and none was "sure"."""
+        nothing = _q("c1", "what is your favourite colour")
+        everything = Setting(filter_tunnel=False, threshold=0.6)
+        tied = {"c1": _ranking(book=0.7, pricing=0.7, london=0.7, refund=0.7, bags=0.2)}
+        assert _judge(nothing, tied["c1"], everything).result == "false_hit"
+        assert metrics.may_flip([nothing], tied, SNAP, everything)["chat"] == {"found": 0, "false_hit": 0}
+        # The same for a question with several entries that answer it: one of them is always delivered.
+        several = _q("c2", "how do I book", expect=["How to Book", "How Pricing Works", "NYC to London", "Refunds"])
+        assert _judge(several, tied["c1"], everything).result == "found"
+        assert metrics.may_flip([several], {"c2": tied["c1"]}, SNAP, everything)["chat"] == {
+            "found": 0, "false_hit": 0}
+
+    def test_an_unrelated_entry_that_can_take_the_place_keeps_the_tolerance(self):
+        """What must not be lost with the fix above: an entry of the other kind a hair away can still change the
+        outcome, and then the question does hang."""
+        q = _q("c1", "how do I book", expect=["How to Book"])
+        everything = Setting(filter_tunnel=False, threshold=0.6)
+        rankings = {"c1": _ranking(pricing=0.9, london=0.8, refund=0.7005, book=0.7)}
+        assert metrics.may_flip([q], rankings, SNAP, everything)["chat"]["found"] == 1
+        # A question nothing answers: the one unrelated entry sits on the threshold, the others are allowed.
+        allowed = _q("c2", "what are the fares", allow=["How Pricing Works", "NYC to London"])
+        rankings = {"c2": _ranking(pricing=0.9, london=0.8, book=0.6005, refund=0.2)}
+        assert metrics.may_flip([allowed], rankings, SNAP, everything)["chat"] == {"found": 0, "false_hit": 1}
+
     def test_an_entry_on_the_threshold_outside_the_best_three_or_hidden_by_the_filter_decides_nothing(self):
         refund = _q("c1", "refund policy", expect=["Refunds"])                   # a support entry, a sales chat
         rankings = {"c1": _ranking(refund=0.6, book=0.9, pricing=0.9, london=0.9, bags=0.1)}
@@ -1114,6 +1141,41 @@ class TestTheCommand:
         base.write_text(content, encoding="utf-8")
         assert run.main(["--baseline", str(base)]) == 2
         assert "could not be read" in capsys.readouterr().out and embedded == [] and not out.exists()
+
+    def test_a_baseline_that_is_named_and_not_there_is_an_error_not_a_gate_switched_off(self, out, capsys,
+                                                                                        monkeypatch, tmp_path):
+        """CodeRabbit #343: a mistyped --baseline path skipped the comparison and the run ended with 0."""
+        embedded = []
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: embedded.append(1) or WordsEmbedder())
+        missing = tmp_path / "basline.json"
+        assert run.main(["--baseline", str(missing)]) == 2
+        assert "could not be read (FileNotFoundError" in capsys.readouterr().out and embedded == []
+        # Writing another file does not excuse it either.
+        assert run.main(["--baseline", str(missing), "--write-baseline", str(tmp_path / "other.json")]) == 2
+        assert not (tmp_path / "other.json").exists()
+
+    def test_the_run_that_writes_the_baseline_may_name_it_before_it_exists(self, out, capsys, monkeypatch,
+                                                                         tmp_path):
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())
+        (tmp_path / "sub").mkdir()
+        base = tmp_path / "sub" / ".." / "baseline.json"            # the same file, spelled another way
+        assert run.main(["--baseline", str(tmp_path / "baseline.json"), "--write-baseline", str(base)]) == 0
+        assert "does not exist yet: nothing to compare with" in capsys.readouterr().out
+        assert report.baseline_problems(json.loads((tmp_path / "baseline.json").read_text(encoding="utf-8"))) == []
+
+    def test_a_baseline_that_cannot_be_written_is_exit_2_with_the_reason(self, out, capsys, monkeypatch, tmp_path):
+        monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())
+        in_the_way = tmp_path / "a-file"
+        in_the_way.write_text("x", encoding="utf-8")
+        assert run.main(["--write-baseline", str(in_the_way / "baseline.json")]) == 2
+        assert "could not be written" in capsys.readouterr().out
+
+    def test_a_report_or_a_summary_that_cannot_be_written_is_exit_2_not_a_worse_run(self, out, capsys, tmp_path):
+        in_the_way = tmp_path / "a-file"
+        in_the_way.write_text("x", encoding="utf-8")
+        assert run.main(["--engine", "none", "--summary", str(in_the_way / "summary.md")]) == 2
+        said = capsys.readouterr().out
+        assert "## KB search evaluation" in said and "could not be written (NotADirectoryError" in said
 
     def test_a_compare_file_that_cannot_be_read_stops_the_run_too(self, out, capsys, monkeypatch, tmp_path):
         monkeypatch.setattr(engine, "FastEmbedder", lambda **kwargs: WordsEmbedder())

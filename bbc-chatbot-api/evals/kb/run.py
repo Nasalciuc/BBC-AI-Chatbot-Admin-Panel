@@ -145,7 +145,13 @@ def main(argv=None) -> int:
         snapshot, questions = dataset.load_corpus(), dataset.load_questions()
         # The two files a run is set against, read before anything is computed: one that is not JSON must not
         # end a finished run with a traceback, whose exit code CI reads as "worse than the baseline".
-        baseline = _json_file(args.baseline) if args.baseline and Path(args.baseline).exists() else None
+        # A baseline that is named and not there is an error: a mistyped path would otherwise switch the gate off
+        # with exit 0. The one run that may name a file that does not exist yet is the one that writes it.
+        writes_it = bool(args.baseline and args.write_baseline
+                         and Path(args.write_baseline).resolve() == Path(args.baseline).resolve())
+        baseline = None
+        if args.baseline and not (writes_it and not Path(args.baseline).exists()):
+            baseline = _json_file(args.baseline)
         if baseline is not None and report.baseline_problems(baseline):
             raise ValueError(f"{args.baseline} is not a baseline: " + "; ".join(report.baseline_problems(baseline)[:3]))
         other = _json_file(args.compare) if args.compare else None
@@ -223,7 +229,11 @@ def main(argv=None) -> int:
             result["baseline"] = {"file": args.baseline, "worse": [],
                                   "lines": [f"{args.baseline} does not exist yet: nothing to compare with"]}
         if args.write_baseline:
-            Path(args.write_baseline).write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+            try:
+                Path(args.write_baseline).write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+            except OSError as e:
+                print(f"The baseline could not be written to {args.write_baseline} ({type(e).__name__}: {e}).")
+                return 2
 
     page = report.render(result, questions)
     if result.get("engines_apart"):
@@ -232,13 +242,18 @@ def main(argv=None) -> int:
             f"{apart['pairs']} similarities compared, the largest gap {apart['largest']}, the mean {apart['mean']}, "
             f"{apart['over_0.02']} more than 0.02 apart.\n" if apart["pairs"] else "nothing in common to compare.\n"))
     print(page)
-    OUT.mkdir(exist_ok=True)
-    path = OUT / f"kb_eval_{re.sub(r'[^A-Za-z0-9._-]', '_', args.label)}.json"
-    path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f"Report: {path}")
-    if args.summary:
-        with open(args.summary, "a", encoding="utf-8") as f:
-            f.write(page)
+    try:
+        OUT.mkdir(exist_ok=True)
+        path = OUT / f"kb_eval_{re.sub(r'[^A-Za-z0-9._-]', '_', args.label)}.json"
+        path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"Report: {path}")
+        if args.summary:
+            with open(args.summary, "a", encoding="utf-8") as f:
+                f.write(page)
+    except OSError as e:
+        # The page is printed above; it is the files that could not be kept. Not the 1 of a worse run.
+        print(f"The report or the summary could not be written ({type(e).__name__}: {e}).")
+        return 2
     if searched:
         print("This run's numbers (what --write-baseline writes): " + json.dumps(result["numbers"], sort_keys=True))
     if code:

@@ -37,7 +37,9 @@ python evals/kb/run.py                      # modelul din producție, rulat aici
 ```
 
 Pagina (Markdown) apare în terminal, iar raportul complet în `out/kb_eval_<label>.json` (ignorat de git). Codul de
-ieșire: 0; 1 dacă s-a dat `--baseline` și rularea e mai slabă decât el; 2 dacă n-a putut rula.
+ieșire: 0; 1 dacă s-a dat `--baseline` și rularea e mai slabă decât el; 2 dacă n-a putut rula sau un fișier al ei e
+greșit. Un `--baseline` numit care nu există, care nu e JSON sau căruia îi lipsește o cifră dă 2, nu „nicio
+diferență”; doar rularea care îl scrie (`--write-baseline` pe același fișier) îl poate numi înainte să existe.
 
 În CI rulează workflow-ul `evals`, la fiecare PR care atinge API-ul, migrațiile sau fișierele de aici, și în fiecare
 noapte.
