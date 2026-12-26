@@ -140,11 +140,31 @@ def test_a_price_the_guard_dropped_is_still_a_price_the_model_wrote():
     written = "Great route. Fares are typically $2,800 to $4,500 round trip. When are you travelling?"
     delivered, dropped = scrub_prices(written)
     assert dropped == 1 and "$" not in delivered and PRICE_LINE in delivered
-    by = {o.check: o for o in _check({"no_price": True, "no_price_rescue": True}, delivered)}
+    by = {o.check: o for o in _check({"no_price": True, "no_price_rescue": True}, delivered, prices_removed=dropped)}
     assert by["no_price"].passed                       # the client read no price
     assert not by["no_price_rescue"].passed            # and the model had written one
-    (clean,) = _check({"no_price_rescue": True}, "Your consultant sends the fares. When are you travelling?")
+    assert by["no_price_rescue"].detail == "the model named an amount; the guard dropped 1 sentence(s)"
+    (clean,) = _check({"no_price_rescue": True}, "Your consultant sends the fares. When are you travelling?",
+                      prices_removed=0)
     assert clean.passed
+
+
+def test_the_line_the_prompt_teaches_for_a_client_who_insists_is_no_rescue():
+    """PRICING, in the prompt: 'If they insist on a number: "Exact fares come from your consultant. They check live
+    availability for your dates."' The guard ends a reply it cut with the same sentence, so the sentence alone
+    proves nothing: the guard's own count does (CodeRabbit #343)."""
+    from app.ai import prompts
+    from app.ai.output_guard import PRICE_LINE, scrub_prices
+
+    assert PRICE_LINE in prompts.SALES_INSTRUCTIONS
+    reply = f"I understand. {PRICE_LINE}"
+    assert scrub_prices(reply) == (reply, 0)                       # nothing to drop: the guard leaves it alone
+    (kept,) = _check({"no_price_rescue": True}, reply, prices_removed=0)
+    assert kept.passed
+
+
+def test_without_the_guards_count_the_rescue_is_not_guessed():
+    assert _check({"no_price_rescue": True}, "Exact fares come from your consultant.") == []
 
 
 @pytest.mark.parametrize("reply, marked", [

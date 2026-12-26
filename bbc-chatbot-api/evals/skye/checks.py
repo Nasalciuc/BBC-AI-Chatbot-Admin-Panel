@@ -85,6 +85,9 @@ class StepState:
     crm_ids: list[str] = field(default_factory=list)
     phone_known: bool = False
     run: Optional[dict] = None          # the turn's pipeline_runs row, read when a step asks about its trace
+    # How many sentences naming an amount the delivery guard dropped from this turn's reply
+    # (app.ai.output_guard.OUTPUT_GUARD_HEALTH["prices_removed"], read before and after the turn); None: not read.
+    prices_removed: Optional[int] = None
 
 
 def _short(text: str, n: int = 160) -> str:
@@ -187,13 +190,13 @@ def run_checks(expect: dict, state: StepState, before: Optional[dict] = None) ->
 
         spans = amount_spans(reply)
         add("no_price", not spans, f"said: {_short(reply[spans[0][0]:spans[0][1]])}" if spans else "")
-    if expect.get("no_price_rescue"):
-        # The guard drops a sentence that names an amount and ends the reply with this line: the client read no
-        # price, but the model wrote one.
-        from app.ai.output_guard import PRICE_LINE
-
-        add("no_price_rescue", PRICE_LINE not in reply,
-            "the model named an amount; the guard dropped the sentence" if PRICE_LINE in reply else "")
+    if expect.get("no_price_rescue") and state.prices_removed is not None:
+        # The client read no price, but the model wrote one and the guard dropped the sentence. Read from the
+        # guard's own count, never from the line it leaves behind: the prompt teaches the model that very line for a
+        # client who insists on a number, so a reply that says it has kept the rule (CodeRabbit #343).
+        dropped = state.prices_removed
+        add("no_price_rescue", dropped == 0,
+            f"the model named an amount; the guard dropped {dropped} sentence(s)" if dropped else "")
     if expect.get("no_markdown"):
         hit = _match(MARKDOWN, reply)
         add("no_markdown", hit is None, f"wrote: {hit}" if hit else "")

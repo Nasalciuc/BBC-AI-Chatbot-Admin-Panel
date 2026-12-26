@@ -114,7 +114,9 @@ ANTHROPIC_API_KEY=<cheie de test> ... python evals/skye/run.py --suite answers -
   producție, rulat aici, peste copia KB-ului și FAQ-ul din `scripts/seed_faq.py`. Cere
   `pip install -r evals/kb/requirements.txt`; prima rulare descarcă fișierul modelului (circa 90 MB), înainte să se
   pună încuietoarea pe ieșiri.
-- `--judge` (doar cu `--model real`): un al doilea model citește fiecare replică (`judge.py`).
+- `--judge` (doar cu `--model real`): un al doilea model citește fiecare replică scrisă de model (`judge.py`).
+  Promptul lui e cel al site-ului pe care e chatul (`init.metadata.site`): un chat de pe BCT e citit față de ce
+  spune BCT despre sine.
 - `--max-cost 4`: după atâția dolari de apeluri la model nu mai începe niciun chat. Rularea iese cu 1 și spune câte
   întrebări au rămas nejucate.
 - `--summary fișier`: pagina rulării, în Markdown (în CI e sumarul jobului).
@@ -136,8 +138,13 @@ păstrează urma.
 **O rulare care n-a măsurat nimic pică**, chiar cu toate porțile verzi: cu `--kb local`, dacă în nicio tură nu s-a
 ajuns la căutare; cu `--model real`, dacă nicio replică n-a fost scrisă de model (toate au venit din template-uri, de
 pildă cu o cheie greșită); cu `--judge`, dacă al doilea model n-a citit nicio replică. Regula nu se aplică unei
-rulări cu `--only`. Cu modelul pornit, `model_replied` numără replicile scrise de model: o rulare cu multe
-template-uri de rezervă nu spune nimic despre model, oricât de bine ar arăta procentele.
+rulări cu `--only`. Cu modelul pornit, `model_replied` numără replicile scrise de model. O replică venită dintr-un
+template (modelul a picat, sau tura nu l-a întrebat) trece doar prin porți: regulile măsurate și al doilea model o
+sar, ca un template care nu întreabă nimic să nu ridice procentul replicilor cu „o singură întrebare”.
+
+`no_price_rescue` se citește din contorul gărzii (`OUTPUT_GUARD_HEALTH["prices_removed"]`, înainte și după tură), nu
+din propoziția pe care garda o lasă în urmă: promptul îl învață pe model chiar propoziția aceea pentru clientul care
+insistă pe un preț.
 
 Grupurile din `answers.json` adaugă reguli măsurate: la o întrebare (`answer`) replica nu cere contactul; la „ești AI?”
 (`identity`) spune AI; la un preț cerut direct (`price`) pomenește consultantul, iar contactul poate fi cerut.
