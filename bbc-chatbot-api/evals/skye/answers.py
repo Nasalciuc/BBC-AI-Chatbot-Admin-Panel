@@ -174,7 +174,12 @@ def percentile(values: Sequence[float], share: float) -> Optional[float]:
 
 def timings(results: Sequence[dict]) -> dict:
     """Where the turns' time went: for each step of the trace, for the whole turn, for the model's calls and for
-    the search itself, the median and the 90th percentile in ms; and the model calls a turn."""
+    the search itself, the median and the 90th percentile in ms; and the model calls a turn.
+
+    The steps come in the pipeline's own order (app.pipeline.turn_trace.STEPS), then any step added since: a jsonb
+    column gives its keys back in an order of its own."""
+    from app.pipeline import turn_trace
+
     series: dict[str, list[float]] = {}
     calls: list[float] = []
     order: list[str] = []
@@ -198,6 +203,7 @@ def timings(results: Sequence[dict]) -> dict:
             series.setdefault("the search itself (inside kb_search)", []).append(kb["ms"])
         if isinstance(run.get("latency_ms"), (int, float)):
             series.setdefault("whole turn", []).append(run["latency_ms"])
+    order = [n for n in turn_trace.STEPS if n in order] + [n for n in order if n not in turn_trace.STEPS]
     names = order + [n for n in ("the search itself (inside kb_search)", "model calls (inside the steps)",
                                  "whole turn") if n in series]
     return {
@@ -306,7 +312,12 @@ def render(summary: dict) -> str:
                      f"{search['answerable']}; the model was handed such an entry in {search['answer_delivered']}.")
 
     times = summary["timings"]
-    if times["steps"]:
+    if times["steps"] and model != "real":
+        whole = next((row["median_ms"] for row in times["steps"] if row["step"] == "whole turn"), None)
+        lines += ["", "### Where a turn's time went", "",
+                  f"The trace was kept on {times['turns']} turns. Its times are not shown: without the model's "
+                  f"calls a turn is over in {_ms(whole)} ms here, which says nothing of a real one."]
+    elif times["steps"]:
         lines += ["", "### Where a turn's time went", "",
                   f"From the trace of {times['turns']} turns (pipeline_runs.steps), in milliseconds. These are this "
                   "machine's times, with a local database and a local search: they show which step weighs, not "

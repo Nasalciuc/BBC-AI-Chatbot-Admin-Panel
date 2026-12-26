@@ -257,8 +257,21 @@ class TestTheNumbers:
         assert by["the search itself (inside kb_search)"]["turns"] == 2       # the turn that did not search has none
         assert times["model_calls_median"] == 2 and times["model_calls_max"] == 4
         # The pipeline's steps first, in its own order; then the parts measured inside them; the whole turn last.
+        from app.pipeline import turn_trace
+
         names = [row["step"] for row in times["steps"]]
-        assert names[:3] == ["setup", "intent", "extraction"] and names[-1] == "whole turn"
+        assert names[:len(turn_trace.STEPS)] == list(turn_trace.STEPS) and names[-1] == "whole turn"
+
+    def test_the_steps_keep_the_pipelines_order_whatever_order_the_database_gave_them_in(self):
+        """A jsonb column gives its keys back shortest first: "crm" came before "setup" in the first page."""
+        from app.pipeline import turn_trace
+
+        run = _run_row()
+        shuffled = dict(sorted(run["steps"]["ms"].items(), key=lambda pair: (len(pair[0]), pair[0])))
+        assert list(shuffled) != list(turn_trace.STEPS)
+        run["steps"]["ms"] = {**shuffled, "a_step_added_later": 5}
+        names = [row["step"] for row in answers.timings([_turn("c1", run=run)])["steps"]]
+        assert names[:len(turn_trace.STEPS) + 1] == list(turn_trace.STEPS) + ["a_step_added_later"]
 
     def test_no_trace_at_all_gives_no_timings_rather_than_zeros(self):
         assert answers.timings([_turn("c1", run=None)]) == {
@@ -362,6 +375,9 @@ class TestThePage:
         page = answers.render(_summary(model="none", judge_on=False))
         assert "No model was called" in page and "nothing about the model" in page
         assert "### What the run cost" not in page and "### A second model's reading" not in page
+        # A turn without the model's calls takes no time worth a table: the page says the trace was kept, no more.
+        assert "The trace was kept on 2 turns." in page and "says nothing of a real one" in page
+        assert "| generate |" not in page and "90th percentile" not in page
 
     def test_the_times_are_said_to_be_this_machines(self):
         page = answers.render(_summary())
